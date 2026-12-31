@@ -4,286 +4,118 @@ import ast
 import fs
 import mem
 import scanner
+import sync.stdatomic
+
+$if linux && !freestanding && !syscalls {
+	#include <pthread.h>
+
+	fn C.pthread_key_create(key &C.pthread_key_t, dtor voidptr) i32
+	fn C.pthread_getspecific(key C.pthread_key_t) voidptr
+	fn C.pthread_setspecific(key C.pthread_key_t, val voidptr) i32
+}
 
 const released_text_fs = fs.OsFS{
 	case_sensitive: true
 }
 
-const err_cache_shards = 64
-const err_cache_slots_per_shard = 64
-const err_cache_max_file_bytes = 2 * 1024 * 1024
-const err_cache_shard_max_bytes = 4 * 1024 * 1024
+const err_win_slots = 4
+const err_win_bytes = 8192
+const err_win_view_max = 4096
 
-struct ErrorFileEntry {
+struct ErrorWindowSlot {
 mut:
-	path_ptr  &u8 = unsafe { nil }
-	path_len  int
-	path_hash u32
-	data_ptr  &u8 = unsafe { nil }
-	data_len  int
+	buf       &u8 = unsafe { nil }
+	file_id   mem.FileId
+	file_name string // populated only when file_id == mem.nil_file_id
+	text_len  int
+	start     int
+	len       int
 	stamp     u64
+	bom_off   i8 = -1 // -1 unknown, 0 none/preserved, 3 UTF-8 BOM stripped
 }
 
-struct ErrorFileShard {
+struct ErrorWindowRing {
 mut:
-	load_lock   u32
-	spin_lock   u32
-	clock       u64
-	total_bytes int
-	used        int
-	slots       [64]ErrorFileEntry
+	clock u64
+	slots [4]ErrorWindowSlot
 }
 
-struct ErrorFileCache {
-mut:
-	shards [64]ErrorFileShard
-}
-
-struct ErrFileCacheHolder {
-mut:
-	ptr u64
-}
-
-const g_err_file_cache_holder = &ErrFileCacheHolder{}
-
-@[noinline; unsafe]
-fn init_err_file_cache_slow() &ErrorFileCache {
-	raw := mem.alloc_noscan_raw(uint(sizeof(ErrorFileCache)))
-	if isnil(raw) {
-		return unsafe { nil }
-	}
-	unsafe {
-		C.memset(raw, 0, uint(sizeof(ErrorFileCache)))
-	}
-	cand := u64(voidptr(raw))
-	mut holder := unsafe { g_err_file_cache_holder }
-	if mem.atomic_cas_acq_rel_u64(&holder.ptr, 0, cand) {
-		return unsafe { &ErrorFileCache(raw) }
-	}
-	unsafe {
-		mem.free_noscan(raw)
-	}
-	return unsafe { &ErrorFileCache(voidptr(mem.atomic_load_acq_u64(&holder.ptr))) }
-}
-
-@[inline; unsafe]
-fn get_err_file_cache() &ErrorFileCache {
-	p := mem.atomic_load_acq_u64(&g_err_file_cache_holder.ptr)
-	if _likely_(p != 0) {
-		return unsafe { &ErrorFileCache(voidptr(p)) }
-	}
-	return unsafe { init_err_file_cache_slow() }
-}
-
-@[inline]
-fn hash_err_path(s string) u32 {
-	mut h := u32(2166136261)
-	for i in 0 .. s.len {
-		h ^= u32(s[i])
-		h *= u32(16777619)
-	}
-	return h
-}
-
-@[inline]
-fn err_path_eq(p &u8, s string) bool {
-	if isnil(p) {
-		return false
-	}
-	return unsafe { C.memcmp(p, s.str, s.len) == 0 }
-}
-
-fn (mut cache ErrorFileCache) skip_trivia_cached_hit(file_name string, expected_len int, pos int) (bool, int) {
-	h := hash_err_path(file_name)
-	sh_idx := int(h & u32(err_cache_shards - 1))
-	mut sh := unsafe { &cache.shards[sh_idx] }
-	mem.spin_lock(&sh.spin_lock)
-	limit := sh.used
-	for i in 0 .. limit {
-		mut e := unsafe { &sh.slots[i] }
-		if e.path_hash == h && e.data_len == expected_len && e.path_len == file_name.len
-			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
-			sh.clock++
-			e.stamp = sh.clock
-			txt := unsafe { tos(e.data_ptr, e.data_len) }
-			res := skip_trivia(txt, pos)
-			mem.spin_unlock(&sh.spin_lock)
-			return true, res
-		}
-	}
-	mem.spin_unlock(&sh.spin_lock)
-	return false, pos
-}
-
-fn (mut cache ErrorFileCache) copy_cached_window(file_name string, expected_len int, start_pos int, want int, mut tc ErrorTextCache) (bool, int) {
-	if tc.win_cap < want + 1 {
-		next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
-		if !isnil(tc.win_buf) {
-			unsafe {
-				mem.free_noscan(tc.win_buf)
-			}
-		}
-		tc.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
-		if isnil(tc.win_buf) {
-			tc.win_cap = 0
-			return false, 0
-		}
-		tc.win_cap = next_cap
-	}
-	h := hash_err_path(file_name)
-	sh_idx := int(h & u32(err_cache_shards - 1))
-	mut sh := unsafe { &cache.shards[sh_idx] }
-	mem.spin_lock(&sh.spin_lock)
-	limit := sh.used
-	for i in 0 .. limit {
-		mut e := unsafe { &sh.slots[i] }
-		if e.path_hash == h && e.data_len == expected_len && e.path_len == file_name.len
-			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
-			sh.clock++
-			e.stamp = sh.clock
-			unsafe {
-				C.memcpy(tc.win_buf, e.data_ptr + start_pos, want)
-				tc.win_buf[want] = 0
-			}
-			mem.spin_unlock(&sh.spin_lock)
-			return true, want
-		}
-	}
-	mem.spin_unlock(&sh.spin_lock)
-	return false, 0
-}
-
-fn (mut cache ErrorFileCache) copy_cached_full_text(file_name string, expected_len int) ?string {
-	buf := unsafe { &u8(mem.alloc_noscan_raw(uint(expected_len + 1))) }
-	if isnil(buf) {
-		return none
-	}
-	h := hash_err_path(file_name)
-	sh_idx := int(h & u32(err_cache_shards - 1))
-	mut sh := unsafe { &cache.shards[sh_idx] }
-	mem.spin_lock(&sh.spin_lock)
-	limit := sh.used
-	for i in 0 .. limit {
-		mut e := unsafe { &sh.slots[i] }
-		if e.path_hash == h && e.data_len == expected_len && e.path_len == file_name.len
-			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
-			sh.clock++
-			e.stamp = sh.clock
-			unsafe {
-				C.memcpy(buf, e.data_ptr, expected_len)
-				buf[expected_len] = 0
-			}
-			mem.spin_unlock(&sh.spin_lock)
-			return unsafe { tos(buf, expected_len) }
-		}
-	}
-	mem.spin_unlock(&sh.spin_lock)
-	unsafe {
-		mem.free_noscan(buf)
-	}
-	return none
-}
-
-fn (mut cache ErrorFileCache) insert_file(file_name string, data_ptr &u8, data_len int) {
-	if data_len <= 0 || data_len > err_cache_max_file_bytes || isnil(data_ptr) {
-		if !isnil(data_ptr) {
-			unsafe {
-				mem.free_noscan(data_ptr)
-			}
-		}
+fn free_error_window_ring(r &ErrorWindowRing) {
+	if isnil(r) {
 		return
 	}
-	h := hash_err_path(file_name)
-	sh_idx := int(h & u32(err_cache_shards - 1))
-	pbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(file_name.len + 1))) }
-	if isnil(pbuf) {
-		unsafe {
-			mem.free_noscan(data_ptr)
-		}
-		return
-	}
-	unsafe {
-		C.memcpy(pbuf, file_name.str, file_name.len)
-		pbuf[file_name.len] = 0
-	}
-	mut sh := unsafe { &cache.shards[sh_idx] }
-	mem.spin_lock(&sh.spin_lock)
-	limit := sh.used
-	// Check if another worker populated the same entry while we read from disk.
-	for i in 0 .. limit {
-		e := unsafe { &sh.slots[i] }
-		if e.path_hash == h && e.data_len == data_len && e.path_len == file_name.len
-			&& !isnil(e.data_ptr) && err_path_eq(e.path_ptr, file_name) {
-			mem.spin_unlock(&sh.spin_lock)
+	mut ring := unsafe { r }
+	for i in 0 .. err_win_slots {
+		if !isnil(ring.slots[i].buf) {
 			unsafe {
-				mem.free_noscan(pbuf)
-				mem.free_noscan(data_ptr)
-			}
-			return
-		}
-	}
-	// Evict oldest entries while total bytes exceed shard cap, then choose target slot.
-	for sh.total_bytes + data_len > err_cache_shard_max_bytes {
-		mut oldest_i := -1
-		mut oldest_stamp := u64(0xffffffffffffffff)
-		for i in 0 .. limit {
-			e := unsafe { &sh.slots[i] }
-			if !isnil(e.data_ptr) && e.stamp < oldest_stamp {
-				oldest_stamp = e.stamp
-				oldest_i = i
+				mem.free_noscan(ring.slots[i].buf)
 			}
 		}
-		if oldest_i < 0 {
-			break
-		}
-		mut ev := unsafe { &sh.slots[oldest_i] }
-		sh.total_bytes -= ev.data_len
-		unsafe {
-			mem.free_noscan(ev.path_ptr)
-			mem.free_noscan(ev.data_ptr)
-			*ev = ErrorFileEntry{}
+		if ring.slots[i].file_name.len > 0 {
+			unsafe {
+				ring.slots[i].file_name.free()
+			}
 		}
 	}
-	mut target_i := -1
-	mut oldest_stamp := u64(0xffffffffffffffff)
-	for i in 0 .. limit {
-		e := unsafe { &sh.slots[i] }
-		if isnil(e.data_ptr) {
-			target_i = i
-			break
-		}
-		if e.stamp < oldest_stamp {
-			oldest_stamp = e.stamp
-			target_i = i
-		}
-	}
-	if target_i < 0 || (!isnil(sh.slots[target_i].data_ptr) && limit < err_cache_slots_per_shard) {
-		if limit < err_cache_slots_per_shard {
-			target_i = limit
-			sh.used = limit + 1
-		}
-	}
-	mut slot := unsafe { &sh.slots[target_i] }
-	if !isnil(slot.data_ptr) {
-		sh.total_bytes -= slot.data_len
-		unsafe {
-			mem.free_noscan(slot.path_ptr)
-			mem.free_noscan(slot.data_ptr)
-		}
-	}
-	sh.clock++
 	unsafe {
-		*slot = ErrorFileEntry{
-			path_ptr:  pbuf
-			path_len:  file_name.len
-			path_hash: h
-			data_ptr:  data_ptr
-			data_len:  data_len
-			stamp:     sh.clock
+		mem.free_noscan(voidptr(ring))
+	}
+}
+
+$if linux && !freestanding && !syscalls {
+	struct ErrWinTlsState {
+	mut:
+		init_state u32
+		key        C.pthread_key_t
+	}
+
+	const g_err_win_tls = &ErrWinTlsState{}
+
+	fn err_win_tls_dtor(ptr voidptr) {
+		if !isnil(ptr) {
+			free_error_window_ring(unsafe { &ErrorWindowRing(ptr) })
 		}
 	}
-	sh.total_bytes += data_len
-	mem.spin_unlock(&sh.spin_lock)
+
+	@[noinline; unsafe]
+	fn get_err_win_tls_ring() &ErrorWindowRing {
+		mut st := unsafe { g_err_win_tls }
+		for {
+			cur := stdatomic.load_u32(&st.init_state)
+			if cur == 2 {
+				break
+			}
+			if cur == 0 && stdatomic.compare_and_swap_u32(&st.init_state, 0, 1) {
+				rc := unsafe { C.pthread_key_create(&st.key, voidptr(err_win_tls_dtor)) }
+				stdatomic.store_u32(&st.init_state, if rc == 0 { u32(2) } else { u32(3) })
+				if rc != 0 {
+					return unsafe { nil }
+				}
+				break
+			}
+			if cur == 3 {
+				return unsafe { nil }
+			}
+		}
+		ptr := unsafe { C.pthread_getspecific(st.key) }
+		if !isnil(ptr) {
+			return unsafe { &ErrorWindowRing(ptr) }
+		}
+		raw := mem.alloc_noscan_raw(uint(sizeof(ErrorWindowRing)))
+		if isnil(raw) {
+			return unsafe { nil }
+		}
+		unsafe {
+			C.memset(raw, 0, uint(sizeof(ErrorWindowRing)))
+		}
+		if unsafe { C.pthread_setspecific(st.key, raw) } != 0 {
+			unsafe {
+				mem.free_noscan(raw)
+			}
+			return unsafe { nil }
+		}
+		return unsafe { &ErrorWindowRing(raw) }
+	}
 }
 
 struct ReleasedTextHolder {
@@ -293,12 +125,14 @@ mut:
 
 pub struct ErrorTextCache {
 pub mut:
-	file_id   mem.FileId
-	text      string
-	win_buf   &u8 = unsafe { nil }
-	win_cap   int
-	win_start int
-	win_len   int
+	file_id       mem.FileId
+	text          string
+	win_buf       &u8 = unsafe { nil }
+	win_cap       int
+	win_start     int
+	win_len       int
+	borrowed_ring bool
+	ring          &ErrorWindowRing = unsafe { nil }
 }
 
 @[inline]
@@ -309,362 +143,634 @@ pub fn (mut c ErrorTextCache) free() {
 		}
 		c.text = ''
 	}
-	if !isnil(c.win_buf) {
-		unsafe {
-			mem.free_noscan(c.win_buf)
-		}
-		c.win_buf = unsafe { nil }
+	if !c.borrowed_ring && !isnil(c.ring) {
+		free_error_window_ring(c.ring)
 	}
+	c.ring = unsafe { nil }
+	c.win_buf = unsafe { nil }
 	c.win_cap = 0
 	c.win_start = 0
 	c.win_len = 0
 	c.file_id = mem.nil_file_id
 }
 
-fn (mut c ErrorTextCache) read_window(file_name string, expected_text_len int, start_pos int, min_len int) (bool, int) {
-	$if linux && !freestanding && !syscalls {
-		if file_name.len == 0 || expected_text_len <= 0 || start_pos < 0
-			|| start_pos >= expected_text_len {
-			return false, 0
+pub fn (c &ErrorTextCache) ring_allocated_bytes() int {
+	if isnil(c.ring) {
+		return 0
+	}
+	mut total := 0
+	for i in 0 .. err_win_slots {
+		if !isnil(c.ring.slots[i].buf) {
+			total += err_win_bytes
 		}
-		rem := expected_text_len - start_pos
-		mut want := if min_len > 4096 { min_len } else { 4096 }
-		if want > rem {
-			want = rem
+	}
+	return total
+}
+
+pub fn (c &ErrorTextCache) ring_filled_slots() int {
+	if isnil(c.ring) {
+		return 0
+	}
+	mut n := 0
+	for i in 0 .. err_win_slots {
+		if c.ring.slots[i].len > 0 {
+			n++
 		}
-		if expected_text_len <= err_cache_max_file_bytes {
-			mut gcache := unsafe { get_err_file_cache() }
-			if !isnil(gcache) {
-				ok_hit, got_hit := gcache.copy_cached_window(file_name, expected_text_len,
-					start_pos, want, mut c)
-				if ok_hit {
-					return true, got_hit
-				}
-				sh_idx := int(hash_err_path(file_name) & u32(err_cache_shards - 1))
-				mut sh := unsafe { &gcache.shards[sh_idx] }
-				mem.spin_lock(&sh.load_lock)
-				ok_hit2, got_hit2 := gcache.copy_cached_window(file_name, expected_text_len,
-					start_pos, want, mut c)
-				if ok_hit2 {
-					mem.spin_unlock(&sh.load_lock)
-					return true, got_hit2
-				}
-				fd2 := int(unsafe {
-					C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
-						voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
-				})
-				if fd2 < 0 {
-					mem.spin_unlock(&sh.load_lock)
-					return false, 0
-				}
-				want_read := expected_text_len + 1
-				fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
-				if !isnil(fbuf) {
-					mut total := 0
-					for total <= expected_text_len {
-						nr := int(unsafe {
-							C.syscall(C.SYS_read, voidptr(i64(fd2)), voidptr(fbuf + total),
-								voidptr(i64(want_read - total)))
-						})
-						if nr < 0 {
-							if C.errno == C.EINTR {
-								continue
-							}
-							total = -1
-							break
-						}
-						if nr == 0 {
-							break
-						}
-						total += nr
-						if total == expected_text_len && nr == expected_text_len {
-							break
-						}
-					}
-					unsafe {
-						C.syscall(C.SYS_close, voidptr(i64(fd2)))
-					}
-					if total != expected_text_len {
-						unsafe {
-							mem.free_noscan(fbuf)
-						}
-						mem.spin_unlock(&sh.load_lock)
-						return false, 0
-					}
-					unsafe {
-						fbuf[expected_text_len] = 0
-					}
-					if c.win_cap < want + 1 {
-						next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
-						if !isnil(c.win_buf) {
-							unsafe {
-								mem.free_noscan(c.win_buf)
-							}
-						}
-						c.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
-						if isnil(c.win_buf) {
-							c.win_cap = 0
-							unsafe {
-								mem.free_noscan(fbuf)
-							}
-							mem.spin_unlock(&sh.load_lock)
-							return false, 0
-						}
-						c.win_cap = next_cap
-					}
-					unsafe {
-						C.memcpy(c.win_buf, fbuf + start_pos, want)
-						c.win_buf[want] = 0
-					}
-					gcache.insert_file(file_name, fbuf, expected_text_len)
-					mem.spin_unlock(&sh.load_lock)
-					return true, want
-				}
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd2)))
-				}
-				mem.spin_unlock(&sh.load_lock)
-				return false, 0
+	}
+	return n
+}
+
+pub fn (c &ErrorTextCache) ring_covers(pos int) bool {
+	if isnil(c.ring) {
+		return false
+	}
+	for i in 0 .. err_win_slots {
+		s := &c.ring.slots[i]
+		if s.len > 0 && pos >= s.start && pos < s.start + s.len {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn (c &ErrorTextCache) ring_slot_stamp(idx int) u64 {
+	if isnil(c.ring) || idx < 0 || idx >= err_win_slots {
+		return 0
+	}
+	return c.ring.slots[idx].stamp
+}
+
+@[inline; unsafe]
+fn (mut c ErrorTextCache) ensure_ring() &ErrorWindowRing {
+	if _likely_(!isnil(c.ring)) {
+		return c.ring
+	}
+	if c.borrowed_ring {
+		$if linux && !freestanding && !syscalls {
+			c.ring = unsafe { get_err_win_tls_ring() }
+			if !isnil(c.ring) {
+				return c.ring
 			}
+		}
+		c.borrowed_ring = false
+	}
+	raw := mem.alloc_noscan_raw(uint(sizeof(ErrorWindowRing)))
+	if isnil(raw) {
+		return unsafe { nil }
+	}
+	unsafe {
+		C.memset(raw, 0, uint(sizeof(ErrorWindowRing)))
+	}
+	c.ring = unsafe { &ErrorWindowRing(raw) }
+	return c.ring
+}
+
+@[inline]
+fn err_slot_matches(slot &ErrorWindowSlot, file_id mem.FileId, file_name string, expected_len int) bool {
+	if slot.len <= 0 || isnil(slot.buf) || slot.text_len != expected_len {
+		return false
+	}
+	if file_id != mem.nil_file_id {
+		return slot.file_id == file_id
+	}
+	return slot.file_id == mem.nil_file_id && slot.file_name == file_name
+}
+
+@[inline]
+fn (mut c ErrorTextCache) find_ring_hit(file_id mem.FileId, file_name string, expected_len int, eff_pos int, req_after int) int {
+	if isnil(c.ring) {
+		if !c.borrowed_ring {
+			return -1
+		}
+		$if linux && !freestanding && !syscalls {
+			c.ring = unsafe { get_err_win_tls_ring() }
+		}
+		if isnil(c.ring) {
+			return -1
+		}
+	}
+	rem := expected_len - eff_pos
+	need_after := if req_after > rem { rem } else { req_after }
+	mut ring := c.ring
+	for i in 0 .. err_win_slots {
+		slot := &ring.slots[i]
+		if err_slot_matches(slot, file_id, file_name, expected_len) && eff_pos >= slot.start
+			&& (eff_pos + need_after <= slot.start + slot.len || slot.start + slot.len >= expected_len) {
+			ring.clock++
+			ring.slots[i].stamp = ring.clock
+			return i
+		}
+	}
+	return -1
+}
+
+@[inline]
+fn (mut c ErrorTextCache) set_active_view(idx int, eff_pos int, req_end int) {
+	slot := &c.ring.slots[idx]
+	slot_end := slot.start + slot.len
+	mut v_start := slot.start
+	mut v_end := slot_end
+	if slot.len > err_win_view_max {
+		clamped_end := if req_end > slot_end { slot_end } else { req_end }
+		need := clamped_end - eff_pos
+		if need <= err_win_view_max {
+			v_start = if eff_pos > 1024 { eff_pos - 1024 } else { 0 }
+			if v_start < slot.start {
+				v_start = slot.start
+			}
+			if v_start + err_win_view_max > slot_end {
+				v_start = slot_end - err_win_view_max
+			}
+			if eff_pos < v_start {
+				v_start = eff_pos
+			}
+			if clamped_end > v_start + err_win_view_max {
+				v_start = clamped_end - err_win_view_max
+			}
+			v_end = v_start + err_win_view_max
+		}
+	}
+	c.file_id = slot.file_id
+	c.win_buf = unsafe { slot.buf + (v_start - slot.start) }
+	c.win_cap = err_win_bytes
+	c.win_start = v_start
+	c.win_len = v_end - v_start
+}
+
+$if linux && !freestanding && !syscalls {
+fn pread64_exact(fd int, dst &u8, want int, off i64) int {
+	mut got := 0
+	for got < want {
+		nr := i64(unsafe {
+			C.syscall(C.SYS_pread64, voidptr(i64(fd)), voidptr(dst + got),
+				voidptr(i64(want - got)), voidptr(off + i64(got)))
+		})
+		if nr < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			if got == 0 {
+				return -1
+			}
+			break
+		}
+		if nr == 0 {
+			break
+		}
+		got += int(nr)
+	}
+	return got
+}
+}
+
+@[noinline]
+fn (mut c ErrorTextCache) load_ring_window(file_id mem.FileId, file_name string, expected_text_len int, slot_start_in int) int {
+	$if linux && !freestanding && !syscalls {
+		if file_name.len == 0 || expected_text_len <= 0 {
+			return -1
+		}
+		slot_start := if expected_text_len <= err_win_bytes { 0 } else { slot_start_in }
+		if slot_start < 0 || slot_start >= expected_text_len {
+			return -1
+		}
+		mut ring := unsafe { c.ensure_ring() }
+		if isnil(ring) {
+			return -1
+		}
+		mut known_bom_off := i8(-1)
+		mut victim := -1
+		mut oldest_stamp := u64(0xffffffffffffffff)
+		for i in 0 .. err_win_slots {
+			slot := &ring.slots[i]
+			if err_slot_matches(slot, file_id, file_name, expected_text_len) && slot.bom_off >= 0 {
+				known_bom_off = slot.bom_off
+			}
+			if slot.len == 0 || isnil(slot.buf) {
+				if victim < 0 || (!isnil(ring.slots[victim].buf) && ring.slots[victim].len > 0) {
+					victim = i
+				}
+			} else if slot.stamp < oldest_stamp && (victim < 0 || (ring.slots[victim].len > 0 && !isnil(ring.slots[victim].buf))) {
+				oldest_stamp = slot.stamp
+				victim = i
+			}
+		}
+		if victim < 0 {
+			victim = 0
 		}
 		fd := int(unsafe {
-			C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str), voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)),
-				voidptr(i64(0)))
+			C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
+				voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
 		})
 		if fd < 0 {
-			return false, 0
+			return -1
 		}
-		if expected_text_len <= err_cache_max_file_bytes {
-			want_read := expected_text_len + 1
-			fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
-			if !isnil(fbuf) {
-				mut total := 0
-				for total <= expected_text_len {
-					nr := int(unsafe {
-						C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
-							voidptr(i64(want_read - total)))
-					})
-					if nr < 0 {
-						if C.errno == C.EINTR {
-							continue
-						}
-						total = -1
-						break
+		mut slot := unsafe { &ring.slots[victim] }
+		if isnil(slot.buf) {
+			slot.buf = unsafe { &u8(mem.alloc_noscan_raw(uint(err_win_bytes))) }
+			if isnil(slot.buf) {
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
+				}
+				return -1
+			}
+		}
+		// If c.win_buf aliases this slot, clear it before overwriting slot.buf.
+		slot_buf_lo := u64(voidptr(slot.buf))
+		slot_buf_hi := slot_buf_lo + u64(err_win_bytes)
+		win_ptr := u64(voidptr(c.win_buf))
+		if win_ptr >= slot_buf_lo && win_ptr < slot_buf_hi {
+			c.win_buf = unsafe { nil }
+			c.win_cap = 0
+			c.win_start = 0
+			c.win_len = 0
+		}
+		if slot.file_name.len > 0 {
+			unsafe {
+				slot.file_name.free()
+			}
+			slot.file_name = ''
+		}
+		slot.len = 0
+		slot.bom_off = -1
+
+		mut bom_off := known_bom_off
+		mut got := 0
+		buf := slot.buf
+		if expected_text_len <= err_win_bytes {
+			if expected_text_len <= err_win_bytes - 4 {
+				total := pread64_exact(fd, buf, expected_text_len + 4, 0)
+				unsafe {
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
+				}
+				if total < 0 {
+					return -1
+				}
+				if total >= 2 && unsafe {
+					(buf[0] == 0xff && buf[1] == 0xfe) || (buf[0] == 0xfe && buf[1] == 0xff)
+				} {
+					return -1
+				}
+				if total == expected_text_len {
+					bom_off = 0
+					got = total
+				} else if total == expected_text_len + 3 && unsafe {
+					buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf
+				} {
+					unsafe {
+						C.memmove(buf, buf + 3, expected_text_len)
 					}
-					if nr == 0 {
-						break
-					}
-					total += nr
-					if total == expected_text_len && nr == expected_text_len {
-						break
-					}
+					bom_off = 3
+					got = expected_text_len
+				} else {
+					return -1
+				}
+			} else {
+				n1 := pread64_exact(fd, buf, err_win_bytes, 0)
+				mut tail := [4]u8{}
+				n2 := if n1 == err_win_bytes {
+					pread64_exact(fd, &tail[0], 4, i64(err_win_bytes))
+				} else {
+					0
 				}
 				unsafe {
 					C.syscall(C.SYS_close, voidptr(i64(fd)))
 				}
-				if total != expected_text_len {
+				if n1 < 0 || n2 < 0 {
+					return -1
+				}
+				total := n1 + n2
+				if n1 >= 2 && unsafe {
+					(buf[0] == 0xff && buf[1] == 0xfe) || (buf[0] == 0xfe && buf[1] == 0xff)
+				} {
+					return -1
+				}
+				if total == expected_text_len {
+					bom_off = 0
+					got = n1
+				} else if total == expected_text_len + 3 && unsafe {
+					buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf
+				} {
+					rem_head := err_win_bytes - 3
 					unsafe {
-						mem.free_noscan(fbuf)
-					}
-					return false, 0
-				}
-				unsafe {
-					fbuf[expected_text_len] = 0
-				}
-				if c.win_cap < want + 1 {
-					next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
-					if !isnil(c.win_buf) {
-						unsafe {
-							mem.free_noscan(c.win_buf)
+						C.memmove(buf, buf + 3, rem_head)
+						if n2 > 0 {
+							C.memcpy(buf + rem_head, &tail[0], n2)
 						}
 					}
-					c.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
-					if isnil(c.win_buf) {
-						c.win_cap = 0
-						unsafe {
-							mem.free_noscan(fbuf)
-						}
-						return false, 0
-					}
-					c.win_cap = next_cap
+					bom_off = 3
+					got = expected_text_len
+				} else {
+					return -1
 				}
+			}
+		} else if bom_off < 0 && slot_start == 0 {
+			n1 := pread64_exact(fd, buf, err_win_bytes, 0)
+			if n1 < 3 || unsafe {
+				(buf[0] == 0xff && buf[1] == 0xfe) || (buf[0] == 0xfe && buf[1] == 0xff)
+			} {
 				unsafe {
-					C.memcpy(c.win_buf, fbuf + start_pos, want)
-					c.win_buf[want] = 0
+					C.syscall(C.SYS_close, voidptr(i64(fd)))
 				}
-				mut gcache := unsafe { get_err_file_cache() }
-				if !isnil(gcache) {
-					gcache.insert_file(file_name, fbuf, expected_text_len)
+				return -1
+			}
+			if unsafe { buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf } {
+				mut probe := [4]u8{}
+				pn := pread64_exact(fd, &probe[0], 4, i64(expected_text_len))
+				if pn == 0 {
+					bom_off = 0
+					got = n1
+				} else if pn == 3 {
+					bom_off = 3
+					rem_head := n1 - 3
+					unsafe {
+						C.memmove(buf, buf + 3, rem_head)
+					}
+					n_extra := pread64_exact(fd, unsafe { buf + rem_head }, 3, i64(n1))
+					got = rem_head + if n_extra > 0 { n_extra } else { 0 }
 				} else {
 					unsafe {
-						mem.free_noscan(fbuf)
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
 					}
+					return -1
 				}
-				return true, want
+			} else {
+				bom_off = 0
+				got = n1
 			}
-		}
-		if c.win_cap < want + 1 {
-			next_cap := if want + 1 < 4097 { 4097 } else { want + 1 }
-			if !isnil(c.win_buf) {
-				unsafe {
-					mem.free_noscan(c.win_buf)
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
+			}
+			if got < err_win_bytes {
+				return -1
+			}
+		} else {
+			if bom_off < 0 {
+				mut hdr := [3]u8{}
+				hn := pread64_exact(fd, &hdr[0], 3, 0)
+				if hn < 3 || (hdr[0] == 0xff && hdr[1] == 0xfe)
+					|| (hdr[0] == 0xfe && hdr[1] == 0xff) {
+					unsafe {
+						C.syscall(C.SYS_close, voidptr(i64(fd)))
+					}
+					return -1
+				}
+				if hdr[0] == 0xef && hdr[1] == 0xbb && hdr[2] == 0xbf {
+					mut probe := [4]u8{}
+					pn := pread64_exact(fd, &probe[0], 4, i64(expected_text_len))
+					if pn == 0 {
+						bom_off = 0
+					} else if pn == 3 {
+						bom_off = 3
+					} else {
+						unsafe {
+							C.syscall(C.SYS_close, voidptr(i64(fd)))
+						}
+						return -1
+					}
+				} else {
+					bom_off = 0
 				}
 			}
-			c.win_buf = unsafe { &u8(mem.alloc_noscan_raw(uint(next_cap))) }
-			if isnil(c.win_buf) {
-				c.win_cap = 0
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-				}
-				return false, 0
+			rem := expected_text_len - slot_start
+			want := if rem < err_win_bytes { rem } else { err_win_bytes }
+			got = pread64_exact(fd, buf, want, i64(slot_start) + i64(bom_off))
+			unsafe {
+				C.syscall(C.SYS_close, voidptr(i64(fd)))
 			}
-			c.win_cap = next_cap
-		}
-		mut got := 0
-		for got < want {
-			nr := i64(unsafe {
-				C.syscall(C.SYS_pread64, voidptr(i64(fd)), voidptr(c.win_buf + got),
-					voidptr(i64(want - got)), voidptr(i64(start_pos + got)))
-			})
-			if nr < 0 {
-				if C.errno == C.EINTR {
-					continue
-				}
-				break
+			if got <= 0 || got < want {
+				return -1
 			}
-			if nr == 0 {
-				break
-			}
-			got += int(nr)
 		}
-		unsafe {
-			C.syscall(C.SYS_close, voidptr(i64(fd)))
-			c.win_buf[got] = 0
-		}
-		if got == 0 {
-			return false, 0
-		}
-		return true, got
+		slot.file_id = file_id
+		slot.file_name = if file_id == mem.nil_file_id { file_name.clone() } else { '' }
+		slot.text_len = expected_text_len
+		slot.start = slot_start
+		slot.len = got
+		slot.bom_off = bom_off
+		ring.clock++
+		slot.stamp = ring.clock
+		return victim
 	}
-	return false, 0
+	return -1
 }
 
 @[inline]
 fn (mut c ErrorTextCache) window_at(sf &ast.SourceFileData, pos int, min_len int) (string, int) {
+	return c.window_at_ex(sf, pos, min_len, false)
+}
+
+@[inline]
+fn (mut c ErrorTextCache) window_at_ex(sf &ast.SourceFileData, pos int, min_len int, forward bool) (string, int) {
 	if sf.text.len > 0 {
 		return sf.text, 0
 	}
 	if sf.file_id != mem.nil_file_id && c.file_id == sf.file_id && c.text.len > 0 {
 		return c.text, 0
 	}
-	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
+	text_len := int(sf.text_len_cached)
+	if text_len > 0 && sf.file_name.len > 0 {
 		eff_pos := if pos < 0 {
 			0
-		} else if pos > int(sf.text_len_cached) {
-			int(sf.text_len_cached)
+		} else if pos >= text_len {
+			if text_len > 0 { text_len - 1 } else { 0 }
 		} else {
 			pos
 		}
-		if sf.file_id != mem.nil_file_id && c.file_id == sf.file_id && !isnil(c.win_buf)
-			&& eff_pos >= c.win_start
-			&& (eff_pos + min_len <= c.win_start + c.win_len
-				|| c.win_start + c.win_len >= int(sf.text_len_cached)) {
-			return unsafe { tos(c.win_buf, c.win_len) }, c.win_start
-		}
-		win_start := if int(sf.text_len_cached) <= 4096 {
-			0
-		} else if min_len <= 3072 {
-			if eff_pos > 1024 { eff_pos - 1024 } else { 0 }
+		req_after := if min_len <= 0 {
+			1
+		} else if min_len > err_win_bytes {
+			err_win_bytes
 		} else {
-			eff_pos
+			min_len
 		}
-		req_len := eff_pos - win_start + min_len
-		ok, got := c.read_window(sf.file_name, int(sf.text_len_cached), win_start, req_len)
-		if ok {
-			c.file_id = sf.file_id
-			c.win_start = win_start
-			c.win_len = got
-			return unsafe { tos(c.win_buf, got) }, win_start
+		hit := c.find_ring_hit(sf.file_id, sf.file_name, text_len, eff_pos, req_after)
+		if hit >= 0 {
+			c.set_active_view(hit, eff_pos, eff_pos + req_after)
+			return unsafe { tos(c.ring.slots[hit].buf, c.ring.slots[hit].len) }, c.ring.slots[hit].start
+		}
+		mut slot_start := 0
+		if text_len > err_win_bytes {
+			max_s := text_len - err_win_bytes
+			if forward || req_after > err_win_bytes - 1024 {
+				slot_start = eff_pos
+			} else {
+				slot_start = if eff_pos > 1024 { eff_pos - 1024 } else { 0 }
+				if slot_start < 1024 {
+					slot_start = 0
+				}
+			}
+			if slot_start > max_s {
+				slot_start = max_s
+			}
+		}
+		idx := c.load_ring_window(sf.file_id, sf.file_name, text_len, slot_start)
+		if idx >= 0 {
+			c.set_active_view(idx, eff_pos, eff_pos + req_after)
+			return unsafe { tos(c.ring.slots[idx].buf, c.ring.slots[idx].len) }, c.ring.slots[idx].start
 		}
 	}
 	return c.text_for(sf), 0
 }
 
-@[inline]
-fn skip_trivia_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache) int {
+@[noinline]
+fn skip_trivia_cached(sf &ast.SourceFileData, start_pos int, mut cache ErrorTextCache) int {
 	if sf.text.len > 0 {
-		return skip_trivia(sf.text, pos)
+		return skip_trivia(sf.text, start_pos)
 	}
 	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && cache.text.len > 0 {
-		return skip_trivia(cache.text, pos)
+		return skip_trivia(cache.text, start_pos)
 	}
-	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && !isnil(cache.win_buf)
-		&& pos >= cache.win_start
-		&& (pos + 256 <= cache.win_start + cache.win_len
-			|| cache.win_start + cache.win_len >= int(sf.text_len_cached)) {
-		win := unsafe { tos(cache.win_buf, cache.win_len) }
-		rel := skip_trivia(win, pos - cache.win_start)
-		if rel < win.len || cache.win_start + win.len >= int(sf.text_len_cached) {
-			return cache.win_start + rel
+	text_len := int(sf.text_len_cached)
+	if text_len <= 0 || sf.file_name.len == 0 {
+		return if start_pos < 0 { 0 } else { start_pos }
+	}
+	mut pos := if start_pos < 0 { 0 } else { start_pos }
+	if pos >= text_len {
+		return text_len
+	}
+	// Streaming trivia skipper across bounded 8 KiB pread64 windows:
+	// state: 0=normal, 1=line comment, 2=block comment, 3=block comment after trailing '*'.
+	mut state := 0
+	for pos < text_len {
+		win, base := cache.window_at_ex(sf, pos, if state == 0 { 4 } else { 1 }, state != 0)
+		if win.len == 0 {
+			txt := cache.text_for(sf)
+			return skip_trivia(txt, start_pos)
 		}
-	}
-	if sf.text_len_cached > 0 && int(sf.text_len_cached) <= err_cache_max_file_bytes
-		&& sf.file_name.len > 0 {
-		mut gcache := unsafe { get_err_file_cache() }
-		if !isnil(gcache) {
-			ok_hit, res_pos := gcache.skip_trivia_cached_hit(sf.file_name, int(sf.text_len_cached),
-				pos)
-			if ok_hit {
-				return res_pos
+		if base == 0 && win.len == text_len && state == 0 {
+			return skip_trivia(win, pos)
+		}
+		n := win.len
+		at_eof := base + n >= text_len
+		mut rel := pos - base
+		if rel < 0 || rel >= n {
+			txt := cache.text_for(sf)
+			return skip_trivia(txt, start_pos)
+		}
+		for rel < n {
+			if state == 1 {
+				for rel < n && win[rel] != `\n` && win[rel] != `\r` {
+					rel++
+				}
+				if rel < n {
+					state = 0
+				}
+				continue
 			}
+			if state == 3 {
+				if win[rel] == `/` {
+					rel++
+					state = 0
+				} else {
+					state = 2
+				}
+				continue
+			}
+			if state == 2 {
+				for rel < n {
+					if win[rel] == `*` {
+						if rel + 1 < n {
+							if win[rel + 1] == `/` {
+								rel += 2
+								state = 0
+								break
+							}
+							rel++
+						} else {
+							rel++
+							state = 3
+							break
+						}
+					} else {
+						rel++
+					}
+				}
+				continue
+			}
+			c := win[rel]
+			if c == ` ` || c == `\t` || c == `\r` || c == `\n` || c == 0x0b || c == 0x0c {
+				rel++
+				continue
+			}
+			if c == `/` {
+				if rel + 1 >= n {
+					if !at_eof {
+						break
+					}
+					return base + rel
+				}
+				c2 := win[rel + 1]
+				if c2 == `/` {
+					rel += 2
+					state = 1
+					continue
+				}
+				if c2 == `*` {
+					rel += 2
+					state = 2
+					continue
+				}
+				return base + rel
+			}
+			if c == 0xef {
+				if rel + 2 >= n {
+					if !at_eof {
+						break
+					}
+					return base + rel
+				}
+				if win[rel + 1] == 0xbb && win[rel + 2] == 0xbf {
+					rel += 3
+					continue
+				}
+				return base + rel
+			}
+			if c == 0xc2 {
+				if rel + 1 >= n {
+					if !at_eof {
+						break
+					}
+					return base + rel
+				}
+				if win[rel + 1] == 0xa0 {
+					rel += 2
+					continue
+				}
+				return base + rel
+			}
+			if c == 0xe2 {
+				if rel + 2 >= n {
+					if !at_eof {
+						break
+					}
+					return base + rel
+				}
+				if win[rel + 1] == 0x80 && (win[rel + 2] == 0xa8 || win[rel + 2] == 0xa9) {
+					rel += 3
+					continue
+				}
+				return base + rel
+			}
+			return base + rel
 		}
+		next_pos := base + rel
+		if next_pos <= pos {
+			txt := cache.text_for(sf)
+			return skip_trivia(txt, start_pos)
+		}
+		pos = next_pos
 	}
-	win, base := cache.window_at(sf, pos, 256)
-	if win.len == 0 {
-		return pos
-	}
-	rel := skip_trivia(win, pos - base)
-	if rel == win.len && base + win.len < int(sf.text_len_cached) && base + win.len > 0 {
-		txt := cache.text_for(sf)
-		return skip_trivia(txt, pos)
-	}
-	return base + rel
+	return text_len
 }
 
 @[inline]
 fn skip_trivia_cached_pos(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache) int {
-	if sf.text.len > 0 {
-		return skip_trivia(sf.text, pos)
-	}
-	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && cache.text.len > 0 {
-		return skip_trivia(cache.text, pos)
-	}
-	if sf.file_id != mem.nil_file_id && cache.file_id == sf.file_id && !isnil(cache.win_buf)
-		&& pos >= cache.win_start
-		&& (pos + 256 <= cache.win_start + cache.win_len
-			|| cache.win_start + cache.win_len >= int(sf.text_len_cached)) {
-		win := unsafe { tos(cache.win_buf, cache.win_len) }
-		rel := skip_trivia(win, pos - cache.win_start)
-		if rel < win.len || cache.win_start + win.len >= int(sf.text_len_cached) {
-			return cache.win_start + rel
-		}
-	}
-	if sf.text_len_cached > 0 && int(sf.text_len_cached) <= err_cache_max_file_bytes
-		&& sf.file_name.len > 0 {
-		mut gcache := unsafe { get_err_file_cache() }
-		if !isnil(gcache) {
-			ok_hit, res_pos := gcache.skip_trivia_cached_hit(sf.file_name, int(sf.text_len_cached),
-				pos)
-			if ok_hit {
-				return res_pos
-			}
-		}
-	}
 	return skip_trivia_cached(sf, pos, mut cache)
 }
 
 @[inline]
 fn get_range_of_token_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTextCache) ast.TextRange {
+	text_len := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
 	win, base := cache.window_at(sf, pos, 256)
 	if win.len == 0 {
 		return ast.TextRange{
@@ -673,7 +779,17 @@ fn get_range_of_token_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTex
 		}
 	}
 	tr := get_range_of_token_in_text(sf, win, pos - base)
-	if int(tr.end) >= win.len && base + win.len < int(sf.text_len_cached) {
+	if base + int(tr.end) >= base + win.len - 3 && base + win.len < text_len {
+		win2, base2 := cache.window_at_ex(sf, pos, err_win_view_max, true)
+		if win2.len > 0 {
+			tr2 := get_range_of_token_in_text(sf, win2, pos - base2)
+			if int(tr2.end) < win2.len - 3 || base2 + win2.len >= text_len {
+				return ast.TextRange{
+					pos: i32(base2) + tr2.pos
+					end: i32(base2) + tr2.end
+				}
+			}
+		}
 		txt := cache.text_for(sf)
 		return get_range_of_token_in_text(sf, txt, pos)
 	}
@@ -681,85 +797,6 @@ fn get_range_of_token_cached(sf &ast.SourceFileData, pos int, mut cache ErrorTex
 		pos: i32(base) + tr.pos
 		end: i32(base) + tr.end
 	}
-}
-
-@[noinline]
-fn read_full_file_and_cache(file_name string, exp_len int) ?string {
-	$if linux && !freestanding && !syscalls {
-		if exp_len > 0 && exp_len <= err_cache_max_file_bytes && file_name.len > 0 {
-			mut gcache := unsafe { get_err_file_cache() }
-			if !isnil(gcache) {
-				if cached_txt := gcache.copy_cached_full_text(file_name, exp_len) {
-					return cached_txt
-				}
-				sh_idx := int(hash_err_path(file_name) & u32(err_cache_shards - 1))
-				mut sh := unsafe { &gcache.shards[sh_idx] }
-				mem.spin_lock(&sh.load_lock)
-				if cached_txt2 := gcache.copy_cached_full_text(file_name, exp_len) {
-					mem.spin_unlock(&sh.load_lock)
-					return cached_txt2
-				}
-				fd := int(unsafe {
-					C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(file_name.str),
-						voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0)))
-				})
-				if fd >= 0 {
-					want_read := exp_len + 1
-					fbuf := unsafe { &u8(mem.alloc_noscan_raw(uint(want_read + 1))) }
-					if !isnil(fbuf) {
-						mut total := 0
-						for total <= exp_len {
-							nr := int(unsafe {
-								C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(fbuf + total),
-									voidptr(i64(want_read - total)))
-							})
-							if nr < 0 {
-								if C.errno == C.EINTR {
-									continue
-								}
-								total = -1
-								break
-							}
-							if nr == 0 {
-								break
-							}
-							total += nr
-							if total == exp_len && nr == exp_len {
-								break
-							}
-						}
-						unsafe {
-							C.syscall(C.SYS_close, voidptr(i64(fd)))
-						}
-						if total == exp_len {
-							unsafe {
-								fbuf[exp_len] = 0
-							}
-							out := unsafe { &u8(mem.alloc_noscan_raw(uint(exp_len + 1))) }
-							if !isnil(out) {
-								unsafe {
-									C.memcpy(out, fbuf, exp_len + 1)
-								}
-								gcache.insert_file(file_name, fbuf, exp_len)
-								mem.spin_unlock(&sh.load_lock)
-								return unsafe { tos(out, exp_len) }
-							}
-						}
-						unsafe {
-							mem.free_noscan(fbuf)
-						}
-					} else {
-						unsafe {
-							C.syscall(C.SYS_close, voidptr(i64(fd)))
-						}
-					}
-				}
-				mem.spin_unlock(&sh.load_lock)
-				return released_text_fs.read_file(file_name)
-			}
-		}
-	}
-	return released_text_fs.read_file(file_name)
 }
 
 @[inline]
@@ -771,7 +808,7 @@ fn (mut c ErrorTextCache) text_for(sf &ast.SourceFileData) string {
 		return c.text
 	}
 	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
-		if txt := read_full_file_and_cache(sf.file_name, int(sf.text_len_cached)) {
+		if txt := released_text_fs.read_file(sf.file_name) {
 			if c.text.len > 0 {
 				unsafe {
 					c.text.free()
@@ -794,7 +831,7 @@ fn (mut h ReleasedTextHolder) text_for(sf &ast.SourceFileData) string {
 		return h.buf
 	}
 	if sf.text_len_cached > 0 && sf.file_name.len > 0 {
-		if txt := read_full_file_and_cache(sf.file_name, int(sf.text_len_cached)) {
+		if txt := released_text_fs.read_file(sf.file_name) {
 			h.buf = txt
 			return h.buf
 		}
@@ -882,15 +919,18 @@ pub fn skip_trivia(text string, start_pos int) int {
 }
 
 pub fn get_range_of_token_at_position(sf &ast.SourceFileData, pos int) ast.TextRange {
-	mut h := ReleasedTextHolder{}
-	txt := h.text_for(sf)
-	tr := get_range_of_token_in_text(sf, txt, pos)
-	h.free()
+	mut cache := ErrorTextCache{
+		borrowed_ring: true
+	}
+	tr := get_range_of_token_cached(sf, pos, mut cache)
+	cache.free()
 	return tr
 }
 
 pub fn get_error_range_for_node(sf &ast.SourceFileData, node mem.NodeId) ast.TextRange {
-	mut cache := ErrorTextCache{}
+	mut cache := ErrorTextCache{
+		borrowed_ring: true
+	}
 	tr := get_error_range_for_node_cached(sf, node, mut cache)
 	cache.free()
 	return tr
@@ -931,19 +971,44 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 			return -1
 		}
 		kw_len := match cur_k {
-			.dot_dot_dot_token, .any_keyword { 3 }
-			.true_keyword, .null_keyword, .this_keyword, .this_type, .void_keyword { 4 }
-			.false_keyword, .super_keyword, .never_keyword, .async_keyword { 5 }
+			.in_keyword, .of_keyword {
+				2
+			}
+			.dot_dot_dot_token, .any_keyword, .out_keyword, .get_keyword, .set_keyword,
+			.let_keyword, .var_keyword {
+				3
+			}
+			.true_keyword, .null_keyword, .this_keyword, .this_type, .void_keyword,
+			.type_keyword, .from_keyword {
+				4
+			}
+			.false_keyword, .super_keyword, .never_keyword, .async_keyword, .const_keyword,
+			.class_keyword, .yield_keyword, .await_keyword {
+				5
+			}
 			.string_keyword, .number_keyword, .object_keyword, .symbol_keyword,
-			.big_int_keyword {
+			.big_int_keyword, .export_keyword, .public_keyword, .static_keyword,
+			.return_keyword, .import_keyword, .type_of_keyword, .delete_keyword {
 				6
 			}
-			.boolean_keyword, .unknown_keyword, .asserts_keyword { 7 }
-			.undefined_keyword { 9 }
-			else { 0 }
+			.boolean_keyword, .unknown_keyword, .asserts_keyword, .private_keyword,
+			.declare_keyword, .default_keyword, .extends_keyword, .package_keyword,
+			.require_keyword {
+				7
+			}
+			.abstract_keyword, .readonly_keyword, .override_keyword, .accessor_keyword,
+			.function_keyword {
+				8
+			}
+			.undefined_keyword, .protected_keyword, .interface_keyword, .namespace_keyword {
+				9
+			}
+			else {
+				0
+			}
 		}
 		if kw_len > 0 {
-			if (cur_flags & (ast.nf_reparsed | ast.nf_synthesized | ast.nf_jsdoc | ast.nf_this_node_has_error)) == 0
+			if (cur_flags & (ast.nf_identifier_has_unicode_escape | ast.nf_reparsed | ast.nf_synthesized | ast.nf_jsdoc | ast.nf_this_node_has_error)) == 0
 				&& cur_end - pos >= kw_len {
 				return cur_end - kw_len
 			}
@@ -1319,6 +1384,75 @@ fn node_fast_non_trivia_pos(sf &ast.SourceFileData, start_node mem.NodeId, pos i
 				}
 				return -1
 			}
+			.variable_statement {
+				if clean_no_err {
+					mods := fast_mods_of(sf, cur)
+					if sf.tree.list_len(mods) > 0 {
+						m0 := sf.tree.list_at(mods, 0)
+						if m0 != mem.nil_node_id {
+							cur = m0
+							continue
+						}
+					}
+					dl := fast_decl_list_of(sf, cur)
+					if dl != mem.nil_node_id {
+						cur = dl
+						continue
+					}
+				}
+				return -1
+			}
+			.variable_declaration_list {
+				if clean_no_err {
+					decls := fast_decls_of(sf, cur)
+					if sf.tree.list_len(decls) > 0 {
+						d0 := sf.tree.list_at(decls, 0)
+						bf := cur_flags & ast.nf_block_scoped
+						vlen := if bf == 0 || bf == ast.nf_let {
+							3
+						} else if bf == ast.nf_const || bf == ast.nf_using {
+							5
+						} else {
+							0
+						}
+						if vlen > 0 && d0 != mem.nil_node_id && int(sf.pos(d0)) >= pos + vlen {
+							return int(sf.pos(d0)) - vlen
+						}
+					}
+				}
+				return -1
+			}
+			.import_declaration {
+				if clean_no_err && sf.tree.list_len(fast_mods_of(sf, cur)) == 0 {
+					ic := fast_import_clause_of(sf, cur)
+					if ic != mem.nil_node_id && int(sf.pos(ic)) >= pos + 6 {
+						return int(sf.pos(ic)) - 6
+					}
+					ms := fast_mod_spec_of(sf, cur)
+					if ms != mem.nil_node_id && int(sf.pos(ms)) >= pos + 6 {
+						return int(sf.pos(ms)) - 6
+					}
+				}
+				return -1
+			}
+			.import_equals_declaration {
+				if clean_no_err && sf.tree.list_len(fast_mods_of(sf, cur)) == 0
+					&& !sf.tree.has_bit(cur, ast.nb_is_type_only) {
+					nm := fast_name_of(sf, cur)
+					if nm != mem.nil_node_id && int(sf.pos(nm)) >= pos + 6 {
+						return int(sf.pos(nm)) - 6
+					}
+				}
+				return -1
+			}
+			.literal_type {
+				lit := sf.tree.get_node_field_row(cur, &ast.slot_literal)
+				if lit != mem.nil_node_id {
+					cur = lit
+					continue
+				}
+				return -1
+			}
 			.prefix_unary_expression {
 				if clean_no_err {
 					operand := sf.tree.get_node_field_row(cur, &ast.slot_operand)
@@ -1417,44 +1551,119 @@ pub fn get_error_range_for_node_cached(sf &ast.SourceFileData, node mem.NodeId, 
 			return get_range_of_token_cached(sf, pos, mut cache)
 		}
 		.yield_expression {
+			if sf.parse_diagnostics.len == 0
+				&& (flags & (ast.nf_reparsed | ast.nf_synthesized | ast.nf_jsdoc | ast.nf_this_node_has_error)) == 0 {
+				ast_tok := fast_asterisk_of(sf, node)
+				expr := fast_expr_of(sf, node)
+				first_after := if ast_tok != mem.nil_node_id { ast_tok } else { expr }
+				if first_after != mem.nil_node_id
+					&& int(sf.pos(first_after)) >= int(sf.pos(node)) + 5 {
+					fp := sf.pos(first_after)
+					return ast.TextRange{
+						pos: i32(int(fp) - 5)
+						end: fp
+					}
+				}
+				if first_after == mem.nil_node_id && int(sf.end(node)) - int(sf.pos(node)) == 5 {
+					np := sf.pos(node)
+					return ast.TextRange{
+						pos: np
+						end: i32(int(np) + 5)
+					}
+				}
+			}
 			pos := skip_trivia_cached(sf, int(sf.pos(node)), mut cache)
 			return get_range_of_token_cached(sf, pos, mut cache)
 		}
 		.constructor {
 			if (flags & ast.nf_reparsed) == 0 {
-				start_pos := int(sf.pos(node))
-				span := int(sf.end(node)) - start_pos + 16
-				win, base := cache.window_at(sf, start_pos, if span > 256 { span } else { 256 })
-				mut sc := scanner.new_scanner(win, sf.language_variant, .es_next, sf.tree.atoms)
-				sc.reset_state(start_pos - base)
-				mut tok := sc.scan()
-				for tok != .constructor_keyword && tok != .string_literal && tok != .end_of_file {
-					tok = sc.scan()
-				}
-				if tok == .end_of_file && base + win.len < int(sf.text_len_cached) {
+				text_len := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
+				mut cur_pos := skip_trivia_cached(sf, int(sf.pos(node)), mut cache)
+				node_end := int(sf.end(node))
+				for cur_pos < node_end {
+					win, base := cache.window_at(sf, cur_pos, 256)
+					if win.len == 0 {
+						break
+					}
+					mut sc := scanner.new_scanner(win, sf.language_variant, .es_next, sf.tree.atoms)
+					sc.reset_state(cur_pos - base)
+					mut tok := sc.scan()
+					mut hit_boundary := false
+					for tok != .constructor_keyword && tok != .string_literal && tok != .end_of_file {
+						if base + sc.token_end() >= base + win.len - 3 && base + win.len < text_len {
+							hit_boundary = true
+							break
+						}
+						tok = sc.scan()
+					}
+					if tok == .constructor_keyword || tok == .string_literal {
+						if base + sc.token_end() < base + win.len - 3 || base + win.len >= text_len {
+							tr := ast.TextRange{
+								pos: i32(base + sc.token_start())
+								end: i32(base + sc.token_end())
+							}
+							sc.free()
+							return tr
+						}
+						hit_boundary = true
+					}
+					tstart := base + sc.token_start()
+					tend := base + sc.token_end()
 					sc.free()
-					txt := cache.text_for(sf)
-					mut sc2 := scanner.new_scanner(txt, sf.language_variant, .es_next,
-						sf.tree.atoms)
-					sc2.reset_state(start_pos)
-					mut tok2 := sc2.scan()
-					for tok2 != .constructor_keyword && tok2 != .string_literal
-						&& tok2 != .end_of_file {
-						tok2 = sc2.scan()
+					if (tok == .end_of_file || hit_boundary) && base + win.len < text_len {
+						next_start := if tstart > cur_pos {
+							tstart
+						} else if tend > cur_pos {
+							tend
+						} else {
+							cur_pos
+						}
+						win2, base2 := cache.window_at_ex(sf, next_start, err_win_view_max, true)
+						if win2.len > 0 {
+							mut sc2 := scanner.new_scanner(win2, sf.language_variant, .es_next,
+								sf.tree.atoms)
+							sc2.reset_state(next_start - base2)
+							mut tok2 := sc2.scan()
+							if (tok2 == .constructor_keyword || tok2 == .string_literal)
+								&& (sc2.token_end() < win2.len - 3 || base2 + win2.len >= text_len) {
+								tr2 := ast.TextRange{
+									pos: i32(base2 + sc2.token_start())
+									end: i32(base2 + sc2.token_end())
+								}
+								sc2.free()
+								return tr2
+							}
+							if tok2 != .end_of_file && sc2.token_end() < win2.len - 3
+								&& base2 + sc2.token_end() > cur_pos {
+								next_pos := base2 + sc2.token_end()
+								sc2.free()
+								cur_pos = skip_trivia_cached(sf, next_pos, mut cache)
+								continue
+							}
+							sc2.free()
+						}
+						txt := cache.text_for(sf)
+						mut sc3 := scanner.new_scanner(txt, sf.language_variant, .es_next,
+							sf.tree.atoms)
+						sc3.reset_state(int(sf.pos(node)))
+						mut tok3 := sc3.scan()
+						for tok3 != .constructor_keyword && tok3 != .string_literal
+							&& tok3 != .end_of_file {
+							tok3 = sc3.scan()
+						}
+						tr3 := ast.TextRange{
+							pos: i32(sc3.token_start())
+							end: i32(sc3.token_end())
+						}
+						sc3.free()
+						return tr3
 					}
-					tr2 := ast.TextRange{
-						pos: i32(sc2.token_start())
-						end: i32(sc2.token_end())
+					return ast.TextRange{
+						pos: i32(tstart)
+						end: i32(tend)
 					}
-					sc2.free()
-					return tr2
 				}
-				tr := ast.TextRange{
-					pos: i32(base + sc.token_start())
-					end: i32(base + sc.token_end())
-				}
-				sc.free()
-				return tr
+				return get_range_of_token_cached(sf, cur_pos, mut cache)
 			}
 		}
 		else {}
@@ -2061,11 +2270,23 @@ pub fn declaration_name_to_string(sf &ast.SourceFileData, name mem.NodeId) strin
 			operand := fast_operand_of(sf, expr)
 			return ast.token_to_string(op) + sf.tree.text_of(operand)
 		}
-		s := sf.pos(name)
-		e := sf.end(name)
+		s := int(sf.pos(name))
+		e := int(sf.end(name))
+		if sf.text.len == 0 && s >= 0 && e >= s && e - s <= err_win_bytes && sf.text_len_cached > 0 {
+			mut cache := ErrorTextCache{
+				borrowed_ring: true
+			}
+			win, base := cache.window_at_ex(sf, s, e - s, true)
+			if win.len > 0 && s >= base && e <= base + win.len {
+				res := win[s - base..e - base].trim_space().clone()
+				cache.free()
+				return res
+			}
+			cache.free()
+		}
 		mut h := ReleasedTextHolder{}
 		txt := h.text_for(sf)
-		if s >= 0 && int(e) <= txt.len && s <= e {
+		if s >= 0 && e <= txt.len && s <= e {
 			trimmed := txt[s..e].trim_space()
 			res := if h.buf.len > 0 { trimmed.clone() } else { trimmed }
 			h.free()
