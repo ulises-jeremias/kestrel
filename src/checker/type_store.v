@@ -1958,6 +1958,58 @@ pub fn (mut c FastSharedPairCache) reserve_or_get_hashed(key u64, h u64, ctx voi
 }
 
 @[inline]
+fn (c &FastSharedPairCache) get_with_hash_or_slot(key u64, h u64, mut out_start_p &int) ?u32 {
+	if _unlikely_(isnil(c.slots) || key == 0) {
+		unsafe {
+			*out_start_p = 0
+		}
+		return none
+	}
+	b_idx := h & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b_idx * 8] }
+	for p in 0 .. fspc_ways {
+		k := mem.atomic_load_rlx_u64(unsafe { s_ptr + p })
+		if k == key {
+			return read_fast_pair_slot_way(s_ptr, p)
+		}
+		if k == 0 {
+			if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+				if ov := c.get_overflow_only(key) {
+					return ov
+				}
+			}
+			unsafe {
+				*out_start_p = p
+			}
+			return none
+		}
+	}
+	unsafe {
+		*out_start_p = fspc_ways
+	}
+	if _unlikely_(!c.spill_enabled) {
+		if _unlikely_(mem.atomic_load_rlx_u64(&c.overflow_state) == 3) {
+			return c.get_overflow_only(key)
+		}
+		return none
+	}
+	return c.get_spill(h, b_idx, key)
+}
+
+@[inline]
+fn (mut c FastSharedPairCache) insert_or_get_from_slot(key u64, h u64, val u32, start_p int) u32 {
+	if _unlikely_(isnil(c.slots) || key == 0) {
+		return val
+	}
+	if _unlikely_(val >= fspc_val_overflow) {
+		return c.insert_val_overflow(key, val)
+	}
+	b_idx := h & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b_idx * 8] }
+	return c.insert_or_get_slow(h, b_idx, s_ptr, start_p, key, val)
+}
+
+@[inline]
 pub fn (mut c FastSharedPairCache) insert_or_get_hashed(key u64, h u64, val u32) u32 {
 	if _unlikely_(isnil(c.slots) || key == 0) {
 		return val
@@ -2869,7 +2921,9 @@ pub mut:
 }
 
 const simple_mapper_l1_slots = 1024
-const array_mapper_l1_slots = 512
+const array_mapper_l1_sets = 512
+const array_mapper_l1_ways = 2
+const array_mapper_l1_slots = array_mapper_l1_sets * array_mapper_l1_ways
 
 struct SimpleMapperL1Slot {
 mut:
@@ -6825,7 +6879,7 @@ fn (mut st TypeStore) create_simple_type_mapper_local(src mem.TypeId, eff_tgt me
 }
 
 @[noinline]
-fn (mut st TypeStore) create_simple_type_mapper_slow(src mem.TypeId, eff_tgt mem.TypeId, key u64, fh u64) MapperId {
+fn (mut st TypeStore) create_simple_type_mapper_slow(src mem.TypeId, eff_tgt mem.TypeId, key u64, fh u64, start_p int) MapperId {
 	if !st.shared {
 		return st.create_simple_type_mapper_local(src, eff_tgt, key)
 	}
@@ -6835,7 +6889,7 @@ fn (mut st TypeStore) create_simple_type_mapper_slow(src mem.TypeId, eff_tgt mem
 	mid := st.mappers.alloc_one(make_mapper_data(.simple, u32(src), u32(eff_tgt),
 		tp_mask_bit(src)))
 	if !isnil(st.fast_simple_mapper) {
-		return MapperId(st.fast_simple_mapper.insert_or_get_hashed(key, fh, mid))
+		return MapperId(st.fast_simple_mapper.insert_or_get_from_slot(key, fh, mid, start_p))
 	}
 	return MapperId(mid)
 }
@@ -6894,9 +6948,10 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 		}
 	}
 	mut fh := u64(0)
+	mut start_p := 0
 	if st.shared && !isnil(st.fast_simple_mapper) {
 		fh = fast_pair_hash(key)
-		if existing := st.fast_simple_mapper.get_with_hash(key, fh) {
+		if existing := st.fast_simple_mapper.get_with_hash_or_slot(key, fh, mut &start_p) {
 			if lane < max_slab_tls_lanes {
 				if mut l1 := st.ensure_simple_mapper_l1(lane) {
 					unsafe {
@@ -6910,7 +6965,7 @@ pub fn (mut st TypeStore) create_simple_type_mapper(src mem.TypeId, tgt mem.Type
 			return MapperId(existing)
 		}
 	}
-	mid := st.create_simple_type_mapper_slow(src, eff_tgt, key, fh)
+	mid := st.create_simple_type_mapper_slow(src, eff_tgt, key, fh, start_p)
 	if mid != nil_mapper_id && lane < max_slab_tls_lanes {
 		if mut l1 := st.ensure_simple_mapper_l1(lane) {
 			unsafe {
@@ -6965,75 +7020,78 @@ fn (st &TypeStore) array_mapper_l1_ptr(lane u32) &SimpleMapperL1Slot {
 }
 
 @[inline]
-fn (mut st TypeStore) array_mapper_l1_put(lane u32, l1_idx int, h u64, mid MapperId) {
+fn (mut st TypeStore) array_mapper_l1_put(lane u32, l1_set int, h u64, mid MapperId) {
 	if mid != nil_mapper_id && lane < max_slab_tls_lanes {
 		if mut l1 := st.ensure_array_mapper_l1(lane) {
 			unsafe {
-				l1[l1_idx] = SimpleMapperL1Slot{
-					key: h
-					mid: u32(mid)
+				base := l1_set << 1
+				if l1[base].key != h || l1[base].mid != u32(mid) {
+					l1[base + 1] = l1[base]
+					l1[base] = SimpleMapperL1Slot{
+						key: h
+						mid: u32(mid)
+					}
 				}
 			}
 		}
 	}
 }
 
+@[direct_array_access; inline]
+fn (st &TypeStore) array_mapper_matches_mid(mid u32, sources []mem.TypeId, targets []mem.TypeId, n int) bool {
+	md := st.mappers.get_unchecked(mid)
+	if md.kind() != .array || md.list_len() != u32(n) {
+		return false
+	}
+	p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
+	if n == 2 {
+		diff := unsafe {
+			(u32(p_ptr[0].source) ^ u32(sources[0])) | (u32(p_ptr[0].target) ^ u32(targets[0])) | (u32(p_ptr[1].source) ^ u32(sources[1])) | (u32(p_ptr[1].target) ^ u32(targets[1]))
+		}
+		return diff == 0
+	}
+	if n == 3 {
+		diff := unsafe {
+			(u32(p_ptr[0].source) ^ u32(sources[0])) | (u32(p_ptr[0].target) ^ u32(targets[0])) | (u32(p_ptr[1].source) ^ u32(sources[1])) | (u32(p_ptr[1].target) ^ u32(targets[1])) | (u32(p_ptr[2].source) ^ u32(sources[2])) | (u32(p_ptr[2].target) ^ u32(targets[2]))
+		}
+		return diff == 0
+	}
+	for i in 0 .. n {
+		pair := unsafe { p_ptr[i] }
+		if pair.source != sources[i] || pair.target != targets[i] {
+			return false
+		}
+	}
+	return true
+}
+
 @[direct_array_access; noinline]
 fn (mut st TypeStore) create_array_mapper_local(h u64, sources []mem.TypeId, targets []mem.TypeId, n int) MapperId {
 	lane := checker_slab_lane_id()
-	l1_idx := int(h & u64(array_mapper_l1_slots - 1))
+	l1_set := int(h & u64(array_mapper_l1_sets - 1))
 	l1 := unsafe { st.array_mapper_l1_ptr(lane) }
 	if _likely_(!isnil(l1)) {
-		slot := unsafe { &l1[l1_idx] }
-		if slot.key == h && slot.mid != 0 {
-			md := st.mappers.get_unchecked(slot.mid)
-			if md.kind() == .array && md.list_len() == u32(n) {
-				p_ptr := unsafe { &st.mapper_pairs.base[md.list_start()] }
-				mut eq := true
-				if n == 2 {
-					diff := unsafe {
-						(u32(p_ptr[0].source) ^ u32(sources[0])) | (u32(p_ptr[0].target) ^ u32(targets[0])) | (u32(p_ptr[1].source) ^ u32(sources[1])) | (u32(p_ptr[1].target) ^ u32(targets[1]))
-					}
-					eq = diff == 0
-				} else if n == 3 {
-					diff := unsafe {
-						(u32(p_ptr[0].source) ^ u32(sources[0])) | (u32(p_ptr[0].target) ^ u32(targets[0])) | (u32(p_ptr[1].source) ^ u32(sources[1])) | (u32(p_ptr[1].target) ^ u32(targets[1])) | (u32(p_ptr[2].source) ^ u32(sources[2])) | (u32(p_ptr[2].target) ^ u32(targets[2]))
-					}
-					eq = diff == 0
-				} else {
-					for i in 0 .. n {
-						pair := unsafe { p_ptr[i] }
-						if pair.source != sources[i] || pair.target != targets[i] {
-							eq = false
-							break
-						}
-					}
-				}
-				if eq {
-					return MapperId(slot.mid)
-				}
+		base := l1_set << 1
+		s0 := unsafe { &l1[base] }
+		if s0.key == h && s0.mid != 0 && st.array_mapper_matches_mid(s0.mid, sources, targets, n) {
+			return MapperId(s0.mid)
+		}
+		s1 := unsafe { &l1[base + 1] }
+		if s1.key == h && s1.mid != 0 && st.array_mapper_matches_mid(s1.mid, sources, targets, n) {
+			hit_mid := s1.mid
+			unsafe {
+				tmp := *s0
+				*s0 = *s1
+				*s1 = tmp
 			}
+			return MapperId(hit_mid)
 		}
 	}
 	if st.array_mapper_map.count() > 0 {
 		if existing := st.array_mapper_map.get(h) {
-			md := st.mappers.get_unchecked(u32(existing))
-			if md.kind() == .array && md.list_len() == u32(n) {
-				p_ptr := st.mapper_pairs.view_ptr(md.list_start(), u32(n))
-				if !isnil(p_ptr) {
-					mut eq := true
-					for i in 0 .. n {
-						pair := unsafe { p_ptr[i] }
-						if pair.source != sources[i] || pair.target != targets[i] {
-							eq = false
-							break
-						}
-					}
-					if eq {
-						st.array_mapper_l1_put(lane, l1_idx, h, existing)
-						return existing
-					}
-				}
+			if st.array_mapper_matches_mid(u32(existing), sources, targets, n) {
+				st.array_mapper_l1_put(lane, l1_set, h, existing)
+				return existing
 			}
 		}
 	}
@@ -7077,7 +7135,7 @@ fn (mut st TypeStore) create_array_mapper_local(h u64, sources []mem.TypeId, tar
 	}
 	mid := MapperId(st.mappers.alloc_one(make_mapper_data(.array, p_st, u32(n), mask)))
 	st.array_mapper_map.set(h, mid)
-	st.array_mapper_l1_put(lane, l1_idx, h, mid)
+	st.array_mapper_l1_put(lane, l1_set, h, mid)
 	return mid
 }
 
@@ -7845,7 +7903,7 @@ fn alloc_intersection_pair_cb(raw voidptr) u32 {
 }
 
 @[noinline]
-fn (mut st TypeStore) get_union_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, ukey u64, fh u64) mem.TypeId {
+fn (mut st TypeStore) get_union_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, ukey u64, fh u64, start_p int) mem.TypeId {
 	st.fast_pair_union_cache.prefetch_write_hashed(fh)
 	mut ctx := StoreTypePairCtx{
 		st: unsafe { st }
@@ -7853,7 +7911,7 @@ fn (mut st TypeStore) get_union_pair_miss_slow(m0 mem.TypeId, m1 mem.TypeId, uke
 		m1: m1
 	}
 	tid := alloc_union_pair_cb(voidptr(&ctx))
-	return mem.TypeId(st.fast_pair_union_cache.insert_or_get_hashed(ukey, fh, tid))
+	return mem.TypeId(st.fast_pair_union_cache.insert_or_get_from_slot(ukey, fh, tid, start_p))
 }
 
 // get_union_type_pair interns a 2-member union (origin == nil) without constructing a []TypeId slice.
@@ -7865,10 +7923,11 @@ pub fn (mut st TypeStore) get_union_type_pair(m0 mem.TypeId, m1 mem.TypeId) mem.
 	if st.shared && !isnil(st.fast_pair_union_cache) && u32(m0) < u32(0x8000_0000) {
 		ukey := (u64(m0) << 32) | u64(m1)
 		fh := fast_pair_hash(ukey)
-		if cached := st.fast_pair_union_cache.get_with_hash(ukey, fh) {
+		mut start_p := 0
+		if cached := st.fast_pair_union_cache.get_with_hash_or_slot(ukey, fh, mut &start_p) {
 			return mem.TypeId(cached)
 		}
-		return st.get_union_pair_miss_slow(m0, m1, ukey, fh)
+		return st.get_union_pair_miss_slow(m0, m1, ukey, fh, start_p)
 	}
 	pair_buf := [m0, m1]!
 	h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(2) ^ ((u64(m0) << 32) | u64(m1))
@@ -7901,10 +7960,11 @@ pub fn (mut st TypeStore) get_union_type_raw(members []mem.TypeId, origin mem.Ty
 		m1 := members[1]
 		ukey := (u64(m0) << 32) | u64(m1)
 		fh := fast_pair_hash(ukey)
-		if cached := st.fast_pair_union_cache.get_with_hash(ukey, fh) {
+		mut start_p := 0
+		if cached := st.fast_pair_union_cache.get_with_hash_or_slot(ukey, fh, mut &start_p) {
 			return mem.TypeId(cached)
 		}
-		return st.get_union_pair_miss_slow(m0, m1, ukey, fh)
+		return st.get_union_pair_miss_slow(m0, m1, ukey, fh, start_p)
 	}
 	return st.get_union_type_raw_slow(members, origin)
 }
