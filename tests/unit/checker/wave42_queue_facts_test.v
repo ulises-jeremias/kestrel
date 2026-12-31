@@ -352,10 +352,7 @@ fn test_wave42b_mapper_sources_mask_instantiation() {
 	assert c.instantiate_type(u_66, m_big) == u_66
 
 	// 5. Function mapper and merged function mapper (~u64(0)) preserve types cleanly.
-	m_fn := st.alloc_mapper(checker.MapperData{
-		kind: .function
-		val0: 1
-	})
+	m_fn := st.alloc_mapper(checker.make_mapper_data(.function, 1, 0, 0))
 	assert st.mapper_sources_mask(m_fn) == ~u64(0)
 	assert c.instantiate_type(u_a, m_fn) == u_a
 	m_mfn := st.combine_type_mappers(m_b, m_fn)

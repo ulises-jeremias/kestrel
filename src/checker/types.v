@@ -775,18 +775,43 @@ pub enum MapperKind as u8 {
 	function = 3
 }
 
-// Compact MapperData (24 bytes, zero V pointers)
+pub const mapper_val0_mask = u32(0x3fff_ffff)
+pub const mapper_kind_shift = u32(30)
+
+// Compact MapperData (16 bytes, zero V pointers):
+// val0_and_kind packs MapperKind (top 2 bits) and val0 (bottom 30 bits).
 pub struct MapperData {
 pub mut:
-	kind         MapperKind
-	val0         u32 // simple: source; array: list_start; merged: mapper1
-	val1         u32 // simple: target; array: list_len; merged: mapper2
-	sources_mask u64 // 64-bit bitset of source TypeIds (1<<(u32(tp)&63)); ~u64(0) if >64 or non-simple/function
+	val0_and_kind u32 // top 2 bits: MapperKind; low 30 bits: simple source / array list_start / merged mapper1
+	val1          u32 // simple: target; array: list_len; merged: mapper2
+	sources_mask  u64 // 64-bit bitset of source TypeIds (1<<(u32(tp)&63)); ~u64(0) if >64 or non-simple/function
+}
+
+@[inline]
+pub fn make_mapper_data(kind MapperKind, val0 u32, val1 u32, sources_mask u64) MapperData {
+	if _unlikely_(val0 > mapper_val0_mask || u32(kind) > 3) {
+		panic('MapperData overflow: kind=${u32(kind)} val0=${val0}')
+	}
+	return MapperData{
+		val0_and_kind: (u32(kind) << mapper_kind_shift) | val0
+		val1:          val1
+		sources_mask:  sources_mask
+	}
+}
+
+@[inline]
+pub fn (m MapperData) kind() MapperKind {
+	return unsafe { MapperKind(m.val0_and_kind >> mapper_kind_shift) }
+}
+
+@[inline]
+pub fn (m MapperData) val0() u32 {
+	return m.val0_and_kind & mapper_val0_mask
 }
 
 @[inline]
 pub fn (m MapperData) source() mem.TypeId {
-	return mem.TypeId(m.val0)
+	return mem.TypeId(m.val0_and_kind & mapper_val0_mask)
 }
 
 @[inline]
@@ -796,7 +821,7 @@ pub fn (m MapperData) target() mem.TypeId {
 
 @[inline]
 pub fn (m MapperData) list_start() u32 {
-	return m.val0
+	return m.val0_and_kind & mapper_val0_mask
 }
 
 @[inline]
@@ -806,7 +831,7 @@ pub fn (m MapperData) list_len() u32 {
 
 @[inline]
 pub fn (m MapperData) mapper1() MapperId {
-	return MapperId(m.val0)
+	return MapperId(m.val0_and_kind & mapper_val0_mask)
 }
 
 @[inline]

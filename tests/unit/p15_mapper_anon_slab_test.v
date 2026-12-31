@@ -126,7 +126,7 @@ fn count_written_mappers(st &checker.TypeStore) u32 {
 	total := st.mappers.count()
 	for id := u32(1); id <= total; id++ {
 		md := st.mappers.get(id)
-		if md.val0 != 0 || md.val1 != 0 {
+		if md.val0() != 0 || md.val1 != 0 {
 			n++
 		}
 	}
