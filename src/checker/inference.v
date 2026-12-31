@@ -6643,10 +6643,10 @@ fn (mut c Checker) infer_lookup_tp_in_mapper(raw mem.TypeId, mapper MapperId) me
 		return raw
 	}
 	md := c.store.mappers.get(u32(mapper))
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		return if md.source() == raw { md.target() } else { raw }
 	}
-	if md.kind == .array {
+	if md.kind() == .array {
 		ln := md.list_len()
 		st_i := md.list_start()
 		p_ptr := c.store.mapper_pairs.view_ptr(st_i, ln)

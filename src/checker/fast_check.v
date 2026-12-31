@@ -4742,23 +4742,39 @@ fn emit_mem_trace_type_details(store &TypeStore) {
 		}
 		if u64(si) < fn_sig_lim {
 			w := unsafe { store.fn_types_by_sig.base[si] }
-			lo := u32(w) != 0
-			hi := u32(w >> 32) != 0
-			if lo {
-				fn_sig_lo++
-			}
-			if hi {
-				fn_sig_hi++
-			}
-			if lo && hi {
-				dual_fn_sig++
+			if w != 0 {
+				is_hi := (w & fn_sig_inst_bit) != 0
+				mut lo := !is_hi
+				mut hi := is_hi
+				opp_flags := if is_hi { of_anonymous } else { of_anonymous | of_instantiated }
+				opp_key := (u64(si) << 32) | u64(opp_flags)
+				if store.shared {
+					if !isnil(store.shared_fn_type_by_sig) {
+						if _ := store.shared_fn_type_by_sig.get(opp_key) {
+							lo = true
+							hi = true
+						}
+					}
+				} else if _ := store.fn_type_by_sig.get(opp_key) {
+					lo = true
+					hi = true
+				}
+				if lo {
+					fn_sig_lo++
+				}
+				if hi {
+					fn_sig_hi++
+				}
+				if lo && hi {
+					dual_fn_sig++
+				}
 			}
 		}
 	}
 	mut map_kinds := [6]int{}
 	n_m := store.mappers.count()
 	for mi := u32(1); mi < n_m; mi++ {
-		mk := int(store.mappers.get(mi).kind)
+		mk := int(store.mappers.get(mi).kind())
 		if mk >= 0 && mk < 6 {
 			map_kinds[mk]++
 		}

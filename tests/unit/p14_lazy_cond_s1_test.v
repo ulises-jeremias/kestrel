@@ -166,9 +166,7 @@ fn test_p14_rooted_cond_dedup_non_shared() {
 		st.never_type, 0, 0)
 	m1 := st.create_simple_type_mapper(st.string_type, st.number_type)
 	m2 := st.create_simple_type_mapper(st.string_type, st.boolean_type)
-	m_fn := st.alloc_mapper(checker.MapperData{
-		kind: .function
-	})
+	m_fn := st.alloc_mapper(checker.make_mapper_data(.function, 0, 0, 0))
 
 	// Rooted dedup ignores (true_t, false_t) when (ck, ext, root, mapper) match
 	c1 := st.get_or_alloc_conditional_type(st.number_type, st.string_type, st.boolean_type,

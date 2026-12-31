@@ -683,7 +683,7 @@ void AllErr; void t1; void outStr;
 }
 
 fn test_wave27_regressions_and_sizes() {
-	assert sizeof(MapperData) == 24
+	assert sizeof(MapperData) == 16
 
 	// 1. ExpectTypeOf self-referential generic constraint + BoundFunction/Parameters/ReturnType (no R leak)
 	res := run_check_with_options([
@@ -2023,10 +2023,7 @@ fn test_wave42_slab_unified_dir_grow_and_mapper_mask() {
 			big_vals.free()
 		}
 
-		m_fn := st.alloc_mapper(MapperData{
-			kind: .function
-			val0: 1
-		})
+		m_fn := st.alloc_mapper(make_mapper_data(.function, 1, 0, 0))
 		assert st.mapper_sources_mask(m_fn) == ~u64(0)
 		m_merged_fn := st.combine_type_mappers(m_simple, m_fn)
 		assert st.mapper_sources_mask(m_merged_fn) == ~u64(0)

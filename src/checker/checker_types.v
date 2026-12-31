@@ -10660,7 +10660,7 @@ fn (mut c Checker) resolve_rooted_cond_branch(branch_t mem.TypeId, is_true bool,
 
 fn (mut c Checker) get_conditional_type_with_root(check_t mem.TypeId, extends_t mem.TypeId, true_t mem.TypeId, false_t mem.TypeId, root_ty mem.TypeId, cond_mapper MapperId) mem.TypeId {
 	is_rooted := root_ty != mem.nil_type_id && cond_mapper != nil_mapper_id
-		&& c.store.mappers.get(u32(cond_mapper)).kind != .function
+		&& c.store.mappers.get(u32(cond_mapper)).kind() != .function
 	if (c.store.flags(check_t) & tf_any) != 0 {
 		mut eff_true_t := c.resolve_rooted_cond_branch(true_t, true, is_rooted, root_ty,
 			cond_mapper)
@@ -10789,7 +10789,7 @@ fn (c &Checker) mapper_is_pure_structural(m MapperId, depth int) bool {
 		return false
 	}
 	md := c.store.mappers.get_unchecked(u32(m))
-	return match md.kind {
+	return match md.kind() {
 		.simple, .array {
 			true
 		}
@@ -10813,7 +10813,7 @@ fn (c &Checker) extract_mapper_targets(m MapperId, out &mem.TypeId, count int, d
 		return -1
 	}
 	md := c.store.mappers.get_unchecked(u32(m))
-	match md.kind {
+	match md.kind() {
 		.simple {
 			if count >= 16 {
 				return -1
@@ -10865,7 +10865,7 @@ fn (c &Checker) mappers_sources_disjoint(a MapperId, b MapperId, depth int) bool
 		return false
 	}
 	md := c.store.mappers.get_unchecked(u32(b))
-	match md.kind {
+	match md.kind() {
 		.simple {
 			src := md.source()
 			return c.store.map_type_param(a, src) == src
@@ -12071,7 +12071,7 @@ fn extract_mapper_sources(st &TypeStore, m MapperId, out_tps &mem.TypeId, mut ou
 		return false
 	}
 	md := st.mappers.get(u32(m))
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		src := md.source()
 		if !tp_in_slice(out_tps, *out_len, src) {
 			if *out_len >= 16 {
@@ -12085,7 +12085,7 @@ fn extract_mapper_sources(st &TypeStore, m MapperId, out_tps &mem.TypeId, mut ou
 		}
 		return true
 	}
-	if md.kind == .array {
+	if md.kind() == .array {
 		ln := md.list_len()
 		st_i := md.list_start()
 		for i in 0 .. ln {
@@ -12103,7 +12103,7 @@ fn extract_mapper_sources(st &TypeStore, m MapperId, out_tps &mem.TypeId, mut ou
 		}
 		return true
 	}
-	if md.kind == .merged {
+	if md.kind() == .merged {
 		return extract_mapper_sources(st, md.mapper1(), out_tps, mut out_len, depth + 1)
 			&& extract_mapper_sources(st, md.mapper2(), out_tps, mut out_len, depth + 1)
 	}
@@ -12118,10 +12118,10 @@ fn (c &Checker) mapper_targets_could_reference_any_tp(m MapperId, tps &mem.TypeI
 		return true
 	}
 	md := c.store.mappers.get(u32(m))
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		return c.type_could_reference_any_tp(md.target(), tps, n, depth + 1)
 	}
-	if md.kind == .array {
+	if md.kind() == .array {
 		ln := md.list_len()
 		st_i := md.list_start()
 		for i in 0 .. ln {
@@ -12132,7 +12132,7 @@ fn (c &Checker) mapper_targets_could_reference_any_tp(m MapperId, tps &mem.TypeI
 		}
 		return false
 	}
-	if md.kind == .merged {
+	if md.kind() == .merged {
 		return c.mapper_targets_could_reference_any_tp(md.mapper1(), tps, n, depth + 1)
 			|| c.mapper_targets_could_reference_any_tp(md.mapper2(), tps, n, depth + 1)
 	}
@@ -12458,7 +12458,7 @@ fn (c &Checker) sig_could_reference_any_tp(sig_id mem.SignatureId, tps &mem.Type
 			return false
 		}
 		md_sm := c.store.mappers.get(u32(sig.mapper))
-		if md_sm.kind == .simple {
+		if md_sm.kind() == .simple {
 			src := md_sm.source()
 			mut unshad := [16]mem.TypeId{}
 			mut unshad_n := 0
@@ -12547,10 +12547,10 @@ fn (c &Checker) mapper_targets_could_reference_tp_mask(m MapperId, mask u64, dep
 		return true
 	}
 	md := c.store.mappers.get(u32(m))
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		return c.type_could_reference_tp_mask(md.target(), mask, depth + 1)
 	}
-	if md.kind == .array {
+	if md.kind() == .array {
 		ln := md.list_len()
 		st_i := md.list_start()
 		p_ptr := c.store.mapper_pairs.view_ptr(st_i, ln)
@@ -12571,7 +12571,7 @@ fn (c &Checker) mapper_targets_could_reference_tp_mask(m MapperId, mask u64, dep
 		}
 		return false
 	}
-	if md.kind == .merged {
+	if md.kind() == .merged {
 		return c.mapper_targets_could_reference_tp_mask(md.mapper1(), mask, depth + 1)
 			|| c.mapper_targets_could_reference_tp_mask(md.mapper2(), mask, depth + 1)
 	}
@@ -12617,10 +12617,10 @@ fn (c &Checker) mapper_targets_tp_mask(m MapperId, depth int) (u64, bool) {
 		return ~u64(0), false
 	}
 	md := c.store.mappers.get(u32(m))
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		return c.compute_type_tp_mask(md.target(), depth + 1)
 	}
-	if md.kind == .array {
+	if md.kind() == .array {
 		ln := md.list_len()
 		st_i := md.list_start()
 		p_ptr := c.store.mapper_pairs.view_ptr(st_i, ln)
@@ -12652,7 +12652,7 @@ fn (c &Checker) mapper_targets_tp_mask(m MapperId, depth int) (u64, bool) {
 		}
 		return acc, exact
 	}
-	if md.kind == .merged {
+	if md.kind() == .merged {
 		m1, e1 := c.mapper_targets_tp_mask(md.mapper1(), depth + 1)
 		m2, e2 := c.mapper_targets_tp_mask(md.mapper2(), depth + 1)
 		return m1 | m2, e1 && e2
@@ -12705,10 +12705,10 @@ fn (c &Checker) mapper_targets_tp_mask_excl(m MapperId, excl &mem.TypeId, excl_n
 		return ~u64(0), false
 	}
 	md := c.store.mappers.get(u32(m))
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		return c.compute_type_tp_mask_excl(md.target(), excl, excl_n, depth + 1, ring)
 	}
-	if md.kind == .array {
+	if md.kind() == .array {
 		ln := md.list_len()
 		st_i := md.list_start()
 		p_ptr := c.store.mapper_pairs.view_ptr(st_i, ln)
@@ -12741,7 +12741,7 @@ fn (c &Checker) mapper_targets_tp_mask_excl(m MapperId, excl &mem.TypeId, excl_n
 		}
 		return acc, exact
 	}
-	if md.kind == .merged {
+	if md.kind() == .merged {
 		m1, e1 := c.mapper_targets_tp_mask_excl(md.mapper1(), excl, excl_n, depth + 1,
 			ring)
 		m2, e2 := c.mapper_targets_tp_mask_excl(md.mapper2(), excl, excl_n, depth + 1,
@@ -14837,9 +14837,9 @@ fn (mut c Checker) refresh_last_inst_mapper(mapper MapperId) u64 {
 	c.last_inst_mapper = mapper
 	md := c.store.mappers.get_unchecked(u32(mapper))
 	c.last_inst_src_mask = md.sources_mask
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		c.last_inst_kind = 1
-		c.last_inst_simple_src = md.val0
+		c.last_inst_simple_src = md.val0()
 		c.last_inst_simple_dst = md.val1
 	} else {
 		c.last_inst_kind = 0
@@ -15061,7 +15061,7 @@ fn (mut c Checker) cache_instantiation_result(ikey u64, res mem.TypeId, publish_
 	mut did_pub := false
 	if publish_shared && c.store.shared && !c.store.disable_selective_shared_inst {
 		m_id := u32(ikey)
-		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+		if m_id == 0 || c.store.mappers.get(m_id).kind() != .function {
 			final_res = mem.TypeId(c.store.shared_inst_cache.insert_or_get(ikey, u32(res)))
 			did_pub = true
 		}
@@ -15208,7 +15208,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 		mut final_cached := cached
 		if c.store.shared && cached != ty {
 			m_id := u32(ikey)
-			if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+			if m_id == 0 || c.store.mappers.get(m_id).kind() != .function {
 				ring := unsafe { c.worker_ring() }
 				if isnil(ring)
 					|| !test_and_set_ring_bit(unsafe { &ring.promoted_inst_bits[0] },
@@ -16170,7 +16170,7 @@ fn (mut c Checker) instantiate_object_type_worker(ty mem.TypeId, d &TypeData, ma
 @[direct_array_access; noinline]
 fn (mut c Checker) prune_object_mapper(ty mem.TypeId, rm &ResolvedMembers, mapper MapperId) MapperId {
 	md := c.store.mappers.get(u32(mapper))
-	if md.kind !in [.array, .merged] {
+	if md.kind() !in [.array, .merged] {
 		return mapper
 	}
 	if rm.props_len > 12 || rm.call_sigs_len > 6 || rm.ctor_sigs_len > 4 || rm.indices_len > 4 {
@@ -16843,7 +16843,7 @@ fn (mut c Checker) instantiate_conditional_distributive_union(ty mem.TypeId, d &
 				&& dist_eff_m == nil_mapper_id)) {
 				res_m = ty
 			} else if dist_root_ty != mem.nil_type_id && dist_eff_m != nil_mapper_id
-				&& c.store.mappers.get(u32(dist_eff_m)).kind != .function {
+				&& c.store.mappers.get(u32(dist_eff_m)).kind() != .function {
 				res_m = c.get_conditional_type_with_root(m, ext, mem.nil_type_id,
 					mem.nil_type_id, dist_root_ty, dist_eff_m)
 			} else {
@@ -17478,7 +17478,7 @@ fn (mut c Checker) collect_free_outer_tps(ty mem.TypeId, mut col FreeTpCollector
 				if (d.object_flags & of_instantiated) != 0 && d.type0 != mem.nil_type_id
 					&& d.scalar0 != 0 && d.scalar1 == 0 {
 					md1 := c.store.mappers.get(d.scalar0)
-					if md1.kind == .simple {
+					if md1.kind() == .simple {
 						if !c.collect_free_outer_tps(md1.target(), mut col, depth + 1) {
 							return false
 						}
@@ -17495,7 +17495,7 @@ fn (mut c Checker) collect_free_outer_tps(ty mem.TypeId, mut col FreeTpCollector
 						col.excl_len = prev_excl
 						return ok
 					}
-					if md1.kind == .array && md1.list_len() <= 8 {
+					if md1.kind() == .array && md1.list_len() <= 8 {
 						ln := md1.list_len()
 						st_i := md1.list_start()
 						for mi in 0 .. ln {
@@ -17554,7 +17554,7 @@ fn (c &Checker) can_use_shadow_cache(mapper MapperId) bool {
 		return false
 	}
 	m_id := u32(mapper)
-	if m_id != 0 && c.store.mappers.get(m_id).kind == .function {
+	if m_id != 0 && c.store.mappers.get(m_id).kind() == .function {
 		return false
 	}
 	return true
@@ -18144,7 +18144,7 @@ fn (mut c Checker) instantiate_conditional_type_worker_body(ty mem.TypeId, d &Ty
 		return ty
 	}
 	if root_ty != mem.nil_type_id && eff_m != nil_mapper_id
-		&& c.store.mappers.get(u32(eff_m)).kind != .function {
+		&& c.store.mappers.get(u32(eff_m)).kind() != .function {
 		return c.get_conditional_type_with_root(ck, ext, mem.nil_type_id, mem.nil_type_id,
 			root_ty, eff_m)
 	}
@@ -18889,7 +18889,7 @@ fn append_mapper_pairs(st &TypeStore, m MapperId, tps &mem.TypeId, vals &mem.Typ
 		return false
 	}
 	md := st.mappers.get(u32(m))
-	if md.kind == .simple {
+	if md.kind() == .simple {
 		src := md.source()
 		for j in 0 .. *out_len {
 			if unsafe { tps[j] } == src {
@@ -18908,7 +18908,7 @@ fn append_mapper_pairs(st &TypeStore, m MapperId, tps &mem.TypeId, vals &mem.Typ
 		}
 		return true
 	}
-	if md.kind == .array {
+	if md.kind() == .array {
 		ln := md.list_len()
 		st_i := md.list_start()
 		for i in 0 .. ln {
@@ -18935,7 +18935,7 @@ fn append_mapper_pairs(st &TypeStore, m MapperId, tps &mem.TypeId, vals &mem.Typ
 		}
 		return true
 	}
-	if md.kind == .merged {
+	if md.kind() == .merged {
 		return append_mapper_pairs(st, md.mapper1(), tps, vals, mut out_len, depth + 1)
 			&& append_mapper_pairs(st, md.mapper2(), tps, vals, mut out_len, depth + 1)
 	}
@@ -18952,7 +18952,7 @@ fn (mut c Checker) compose_sequential_mapper(m1 MapperId, m2 MapperId) MapperId 
 	}
 	md1 := c.store.mappers.get(u32(m1))
 	md2 := c.store.mappers.get(u32(m2))
-	if md1.kind == .simple && md2.kind == .simple {
+	if md1.kind() == .simple && md2.kind() == .simple {
 		s1 := md1.source()
 		v1 := md1.target()
 		mask2 := md2.sources_mask
@@ -18977,7 +18977,7 @@ fn (mut c Checker) compose_sequential_mapper(m1 MapperId, m2 MapperId) MapperId 
 		return c.store.create_type_mapper(ptr_view(unsafe { &t2[0] }, 2), ptr_view(unsafe { &v2[0] },
 			2))
 	}
-	if md1.kind !in [.simple, .array, .merged] || md2.kind !in [.simple, .array, .merged] {
+	if md1.kind() !in [.simple, .array, .merged] || md2.kind() !in [.simple, .array, .merged] {
 		return nil_mapper_id
 	}
 	return c.compose_sequential_mapper_slow(m1, m2, md1, md2)
@@ -18988,11 +18988,11 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 	mut tps := [16]mem.TypeId{}
 	mut vals := [16]mem.TypeId{}
 	mut len := 0
-	if md1.kind == .simple {
+	if md1.kind() == .simple {
 		tps[0] = md1.source()
 		vals[0] = md1.target()
 		len = 1
-	} else if md1.kind == .array {
+	} else if md1.kind() == .array {
 		n1 := int(md1.list_len())
 		if n1 == 0 {
 			return m2
@@ -19048,7 +19048,7 @@ fn (mut c Checker) compose_sequential_mapper_slow(m1 MapperId, m2 MapperId, md1 
 			}
 		}
 	}
-	if md2.kind == .simple {
+	if md2.kind() == .simple {
 		mut seen := false
 		if (mask1 & mask2) != 0 || mask1 == ~u64(0) || mask2 == ~u64(0) {
 			s2 := md2.source()
@@ -19581,7 +19581,7 @@ fn (mut c Checker) cache_sig_inst_result(skey u64, res mem.SignatureId, publish_
 	mut final_res := res
 	if publish_shared && c.store.shared {
 		m_id := u32(skey)
-		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+		if m_id == 0 || c.store.mappers.get(m_id).kind() != .function {
 			final_res = mem.SignatureId(c.store.shared_sig_inst_cache.insert_or_get(skey,
 				u32(res)))
 			ring := unsafe { c.worker_ring() }
@@ -19743,7 +19743,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 		mut final_cached := cached
 		if c.store.shared && cached != sig_id {
 			m_id := u32(skey)
-			if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+			if m_id == 0 || c.store.mappers.get(m_id).kind() != .function {
 				ring := unsafe { c.worker_ring() }
 				if isnil(ring)
 					|| !test_and_set_ring_bit(unsafe { &ring.promoted_sig_bits[0] },
@@ -19791,7 +19791,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 			return sig_id
 		}
 		md_m := c.store.mappers.get(u32(mapper))
-		is_simple_m := md_m.kind == .simple
+		is_simple_m := md_m.kind() == .simple
 		simple_src := if is_simple_m { md_m.source() } else { mem.nil_type_id }
 		mut maps_own := false
 		if is_simple_m {
@@ -19858,7 +19858,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 		if sig_sm_exact && sig_sm != ~u64(0) && (sig_sm & sources_mask) != sources_mask
 			&& sig0.params_len <= 8 && sig0.type_params_len <= 4 {
 			md_m := c.store.mappers.get(u32(mapper))
-			if md_m.kind in [.array, .merged] {
+			if md_m.kind() in [.array, .merged] {
 				pm, pchanged := c.try_prune_sig_mapper(mapper, sig_sm)
 				if pchanged {
 					res_p := if pm == nil_mapper_id {
@@ -19980,7 +19980,7 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 		mut final_cached := cached
 		if c.store.shared && cached != target_id && !c.suppress_errors && !c.in_variance_probe {
 			m_id := u32(tkey)
-			if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+			if m_id == 0 || c.store.mappers.get(m_id).kind() != .function {
 				ring := unsafe { c.worker_ring() }
 				if isnil(ring)
 					|| !test_and_set_ring_bit(unsafe { &ring.promoted_sig_bits[0] },
@@ -20001,7 +20001,7 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 	}
 	if c.store.shared && !c.suppress_errors && !c.in_variance_probe {
 		m_id := u32(tkey)
-		if m_id == 0 || c.store.mappers.get(m_id).kind != .function {
+		if m_id == 0 || c.store.mappers.get(m_id).kind() != .function {
 			if shared_cached := c.store.shared_sig_inst_cache.get(tkey) {
 				ring := unsafe { c.worker_ring() }
 				if !isnil(ring) {
@@ -20013,7 +20013,7 @@ fn (mut c Checker) instantiate_non_generic_shell_target(target_id mem.SignatureI
 		}
 	}
 	mut eff_comp := comp
-	if c.store.mappers.get(u32(comp)).kind in [.array, .merged] {
+	if c.store.mappers.get(u32(comp)).kind() in [.array, .merged] {
 		src_m := c.store.mapper_sources_mask(comp)
 		sm, sm_exact := c.compute_sig_tp_mask(target_id, 0)
 		if sm_exact && sm != ~u64(0) && (sm & src_m) != src_m {

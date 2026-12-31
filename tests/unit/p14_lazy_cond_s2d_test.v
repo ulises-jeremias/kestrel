@@ -339,10 +339,7 @@ fn test_p14_s2d_jsx_type_mentions_param_lazy_non_forcing() {
 	assert st.cond_branch_raw(st.get(unrooted), false) == mem.nil_type_id
 
 	// .function mapper returns conservative true without forcing.
-	fn_mapper := st.alloc_mapper(checker.MapperData{
-		kind:         .function
-		sources_mask: ~u64(0)
-	})
+	fn_mapper := st.alloc_mapper(checker.make_mapper_data(.function, 0, 0, ~u64(0)))
 	lazy_fn := st.alloc_conditional_type(st.number_type, st.string_type, mem.nil_type_id,
 		mem.nil_type_id, u32(root), u32(fn_mapper))
 	assert c.jsx_type_mentions_param(lazy_fn, tp_w, 0, true)
@@ -353,12 +350,8 @@ fn test_p14_s2d_jsx_type_mentions_param_lazy_non_forcing() {
 	mut deep_m := st.create_simple_type_mapper(tp_u, st.number_type)
 	base_m := st.create_simple_type_mapper(tp_v, st.boolean_type)
 	for _ in 0 .. 8 {
-		deep_m = st.alloc_mapper(checker.MapperData{
-			kind:         .merged
-			val0:         u32(deep_m)
-			val1:         u32(base_m)
-			sources_mask: st.mapper_sources_mask(deep_m) | st.mapper_sources_mask(base_m)
-		})
+		deep_m = st.alloc_mapper(checker.make_mapper_data(.merged, u32(deep_m), u32(base_m),
+			st.mapper_sources_mask(deep_m) | st.mapper_sources_mask(base_m)))
 	}
 	lazy_deep := st.alloc_conditional_type(st.number_type, st.string_type, mem.nil_type_id,
 		mem.nil_type_id, u32(root), u32(deep_m))
