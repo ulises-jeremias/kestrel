@@ -381,6 +381,8 @@ pub mut:
 	flow_seen_scratch          mem.FlatMapU64[u8]
 	reassigned_flow_file       int = -1
 	reassigned_flow_syms       mem.FlatMapU64[u64]
+	js_jsdoc_spans_file        int = -1
+	js_jsdoc_spans             mem.FlatMapU64[mem.NodeId]
 	flow_visited_pool          [8]mem.FlatMapU64[mem.TypeId]
 	flow_state_pool            [8]FlowAnalysisState
 	any_index_type             mem.TypeId
@@ -952,6 +954,7 @@ pub fn (mut c Checker) free() {
 	c.infer_seen_scratch.free()
 	c.flow_seen_scratch.free()
 	c.reassigned_flow_syms.free()
+	c.js_jsdoc_spans.free()
 	c.active_sig_rels.free()
 	c.sig_rel_cache.free()
 	c.resolved_call_sigs.free()
@@ -2242,7 +2245,7 @@ fn (mut c Checker) check_source_element(node mem.NodeId) {
 		&& c.env.options.allow_unreachable_code == .ts_false {
 		k := c.sf.kind(node)
 		if k != .function_declaration && k != .interface_declaration && k != .type_alias_declaration
-			&& k != .empty_statement {
+			&& k != .js_type_alias_declaration && k != .empty_statement {
 			c.error_at_node(node, 7027)
 		}
 	}
@@ -2261,7 +2264,7 @@ fn (mut c Checker) check_source_element(node mem.NodeId) {
 		.interface_declaration {
 			c.check_interface_declaration(node)
 		}
-		.type_alias_declaration {
+		.type_alias_declaration, .js_type_alias_declaration {
 			c.check_type_alias_declaration(node)
 		}
 		.enum_declaration {
@@ -2416,10 +2419,16 @@ fn (mut c Checker) check_variable_declaration(decl mem.NodeId, is_const bool, is
 		}
 	}
 	mut declared_ty := mem.nil_type_id
-	if v.type_node != mem.nil_node_id {
+	mut eff_type_node := v.type_node
+	if eff_type_node == mem.nil_node_id && _unlikely_(c.sf.is_js()) {
+		eff_type_node = c.get_jsdoc_type_node_for_var(decl)
+	}
+	if eff_type_node != mem.nil_node_id {
 		decl_lim0 := c.rules.limit_seq
-		c.check_type_node_grammar_and_params(v.type_node)
-		declared_ty = c.get_type_from_type_node(v.type_node)
+		if v.type_node != mem.nil_node_id {
+			c.check_type_node_grammar_and_params(eff_type_node)
+		}
+		declared_ty = c.get_type_from_type_node(eff_type_node)
 		if !binder.is_binding_pattern(c.sf, v.name) {
 			c.set_resolved_type_for_decl_guarded(v.name, declared_ty,
 				c.rules.limit_seq == decl_lim0)
@@ -2876,7 +2885,8 @@ fn (mut c Checker) check_function_declaration(node mem.NodeId) {
 		c.check_async_function_return_type(fd.return_type)
 	}
 	if fd.body == mem.nil_node_id && fd.return_type == mem.nil_node_id
-		&& c.no_implicit_any() && !c.sf.is_declaration_file {
+		&& c.no_implicit_any() && !c.sf.is_declaration_file
+		&& c.get_jsdoc_return_type_node(node) == mem.nil_node_id {
 		fn_name := if fd.name != mem.nil_node_id { c.sf.tree.identifier_text(fd.name) } else { '' }
 		if fn_name != '' {
 			c.error_at_node(fd.name, 7010, fn_name, 'any')
@@ -2998,7 +3008,11 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 	defer {
 		c.in_return_expr = prev_in_ret_expr
 	}
-	if return_type_node != mem.nil_node_id
+	mut eff_ret_node_in := return_type_node
+	if eff_ret_node_in == mem.nil_node_id && _unlikely_(c.sf.is_js()) {
+		eff_ret_node_in = c.get_jsdoc_return_type_node(fn_node)
+	}
+	if eff_ret_node_in != mem.nil_node_id && return_type_node != mem.nil_node_id
 		&& c.sf.kind(fn_node) in [.arrow_function, .function_expression] {
 		c.check_type_node_grammar_and_params(return_type_node)
 	}
@@ -3041,8 +3055,8 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 	} else {
 		// Concise arrow function expression body
 		mut ctx_ret := mem.nil_type_id
-		if return_type_node != mem.nil_node_id {
-			ctx_ret = c.get_type_from_type_node(return_type_node)
+		if eff_ret_node_in != mem.nil_node_id {
+			ctx_ret = c.get_type_from_type_node(eff_ret_node_in)
 			if is_gen {
 				ctx_ret = c.unwrap_generator_return_type(ctx_ret, is_async)
 			} else if is_async {
@@ -3083,11 +3097,11 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 	fn_k := c.sf.kind(fn_node)
 	if !is_ambient && fn_k != .constructor && end_flow != mem.nil_flow_id
 		&& c.is_flow_reachable(end_flow) {
-		if return_type_node != mem.nil_node_id {
-			is_asserts_pred := c.sf.kind(return_type_node) == .type_predicate
-				&& c.sf.tree.get_node_field_row(return_type_node, &ast.slot_asserts_modifier) != mem.nil_node_id
+		if eff_ret_node_in != mem.nil_node_id {
+			is_asserts_pred := c.sf.kind(eff_ret_node_in) == .type_predicate
+				&& c.sf.tree.get_node_field_row(eff_ret_node_in, &ast.slot_asserts_modifier) != mem.nil_node_id
 			if !is_asserts_pred {
-				mut eff_ret_node := return_type_node
+				mut eff_ret_node := eff_ret_node_in
 				for eff_ret_node != mem.nil_node_id
 					&& c.sf.kind(eff_ret_node) == .jsdoc_non_nullable_type {
 					eff_ret_node = c.sf.tree.type_of(eff_ret_node)
@@ -3095,7 +3109,7 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 				ret_ty := c.get_type_from_type_node(if eff_ret_node != mem.nil_node_id {
 					eff_ret_node
 				} else {
-					return_type_node
+					eff_ret_node_in
 				})
 				eff_ret := if is_gen {
 					c.unwrap_generator_return_type(ret_ty, is_async)
@@ -3104,13 +3118,22 @@ fn (mut c Checker) check_function_body(fn_node mem.NodeId, body mem.NodeId, retu
 				} else {
 					ret_ty
 				}
+				err_ret_node := if return_type_node != mem.nil_node_id {
+					return_type_node
+				} else {
+					if c.sf.tree.name_of(fn_node) != mem.nil_node_id {
+						c.sf.tree.name_of(fn_node)
+					} else {
+						fn_node
+					}
+				}
 				if (c.store.flags(eff_ret) & tf_never) != 0 {
-					c.error_at_node(return_type_node, 2534)
+					c.error_at_node(err_ret_node, 2534)
 				} else if !c.type_includes_undefined_or_void(eff_ret) {
 					if (c.bf.node_flags_of(fn_node) & ast.nf_has_explicit_return) == 0 {
-						c.error_at_node(return_type_node, 2355)
+						c.error_at_node(err_ret_node, 2355)
 					} else if c.strict_null_checks() {
-						c.error_at_node(return_type_node, 2366)
+						c.error_at_node(err_ret_node, 2366)
 					}
 				}
 			}
@@ -3273,11 +3296,21 @@ fn (mut c Checker) check_parameters(params_list mem.NodeListId) {
 		}
 		c.check_grammar_decorators(p, p_parent, p_grandparent)
 		pv := c.sf.tree.as_parameter_decl(p)
-		if pv.type_node != mem.nil_node_id {
-			c.check_type_node_grammar_and_params(pv.type_node)
-			mut p_ty := c.get_type_from_type_node(pv.type_node)
-			if pv.question_token != mem.nil_node_id && c.strict_null_checks() {
+		mut eff_type_node := pv.type_node
+		mut jsdoc_is_opt := false
+		if eff_type_node == mem.nil_node_id && _unlikely_(c.sf.is_js()) {
+			eff_type_node, jsdoc_is_opt = c.get_jsdoc_param_type_info(p_parent, p)
+		}
+		if eff_type_node != mem.nil_node_id {
+			if pv.type_node != mem.nil_node_id {
+				c.check_type_node_grammar_and_params(eff_type_node)
+			}
+			mut p_ty := c.get_type_from_type_node(eff_type_node)
+			if (pv.question_token != mem.nil_node_id || jsdoc_is_opt) && c.strict_null_checks() {
 				p_ty = c.get_optional_type(p_ty, true)
+			}
+			if pv.type_node == mem.nil_node_id && !binder.is_binding_pattern(c.sf, pv.name) {
+				c.set_resolved_type_for_decl(pv.name, p_ty)
 			}
 			if pv.initializer != mem.nil_node_id {
 				if c.sf.kind(pv.name) == .identifier {
@@ -4375,6 +4408,7 @@ fn (c &Checker) is_independent_stmt_for_split(stmt mem.NodeId) bool {
 	k := c.sf.kind(stmt)
 	if k == .expression_statement || k == .function_declaration || k == .class_declaration
 		|| k == .interface_declaration || k == .type_alias_declaration
+		|| k == .js_type_alias_declaration
 		|| k == .enum_declaration || k == .import_declaration
 		|| k == .import_equals_declaration || k == .export_declaration {
 		return true
@@ -5650,10 +5684,18 @@ fn (mut c Checker) check_return_statement(node mem.NodeId) {
 	is_async := fn_node != mem.nil_node_id && binder.is_async_function(c.sf, fn_node)
 	is_gen := fn_node != mem.nil_node_id
 		&& c.sf.tree.get_node_field_row(fn_node, &ast.slot_asterisk_token) != mem.nil_node_id
+	mut eff_ret_node := mem.nil_node_id
 	if fn_node != mem.nil_node_id {
 		ret_node := c.sf.tree.type_of(fn_node)
-		if ret_node != mem.nil_node_id {
-			expected_ret = c.get_type_from_type_node(ret_node)
+		eff_ret_node = if ret_node != mem.nil_node_id {
+			ret_node
+		} else if _unlikely_(c.sf.is_js()) {
+			c.get_jsdoc_return_type_node(fn_node)
+		} else {
+			mem.nil_node_id
+		}
+		if eff_ret_node != mem.nil_node_id {
+			expected_ret = c.get_type_from_type_node(eff_ret_node)
 			if is_gen {
 				expected_ret = c.unwrap_generator_return_type(expected_ret, is_async)
 			} else if is_async {
@@ -5674,7 +5716,7 @@ fn (mut c Checker) check_return_statement(node mem.NodeId) {
 		}
 	}
 	skip_inner_assign_check := fn_node != mem.nil_node_id
-		&& c.sf.tree.type_of(fn_node) == mem.nil_node_id
+		&& eff_ret_node == mem.nil_node_id
 		&& c.is_fn_rhs_of_assignment(fn_node)
 	if expr != mem.nil_node_id {
 		prev_ret_expr := c.in_return_expr
@@ -8029,7 +8071,7 @@ fn (mut c Checker) collect_unused_decls(node mem.NodeId, in_local_scope bool, mu
 			}
 			return
 		}
-		.interface_declaration, .type_alias_declaration, .enum_declaration {
+		.interface_declaration, .type_alias_declaration, .js_type_alias_declaration, .enum_declaration {
 			if in_local_scope && st.check_locals
 				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				st.add_cand_name_node(&c.sf.tree, c.sf.tree.name_of(node))
@@ -8042,7 +8084,7 @@ fn (mut c Checker) collect_unused_decls(node mem.NodeId, in_local_scope bool, mu
 				for m in c.sf.tree.list_slice(id.members) {
 					c.collect_unused_decls(m, true, mut st)
 				}
-			} else if k == .type_alias_declaration {
+			} else if k == .type_alias_declaration || k == .js_type_alias_declaration {
 				ta := c.sf.tree.as_type_alias_decl(node)
 				c.collect_unused_decls(ta.type_node, true, mut st)
 			}
@@ -8341,7 +8383,7 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 		.property_declaration, .property_signature, .method_signature, .function_declaration,
 		.function_expression, .arrow_function, .method_declaration, .get_accessor, .set_accessor,
 		.constructor, .class_declaration, .class_expression, .interface_declaration,
-		.type_alias_declaration, .enum_declaration, .module_declaration, .labeled_statement {
+		.type_alias_declaration, .js_type_alias_declaration, .enum_declaration, .module_declaration, .labeled_statement {
 			nm := c.sf.tree.name_of(node)
 			cls := c.sf.tree.class(node)
 			mut walk := ast.class_walk[cls]
@@ -8890,7 +8932,7 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 			}
 			return
 		}
-		.interface_declaration, .type_alias_declaration, .enum_declaration {
+		.interface_declaration, .type_alias_declaration, .js_type_alias_declaration, .enum_declaration {
 			if in_local_scope && st.check_locals
 				&& (c.sf.tree.modifier_flags_of(node) & ast.mf_export) == 0 {
 				nm := c.sf.tree.name_of(node)
@@ -8915,7 +8957,7 @@ fn (mut c Checker) check_unused_in_node(node mem.NodeId, in_local_scope bool, mu
 				for m in c.sf.tree.list_slice(id.members) {
 					c.check_unused_in_node(m, true, mut st)
 				}
-			} else if k == .type_alias_declaration {
+			} else if k == .type_alias_declaration || k == .js_type_alias_declaration {
 				ta := c.sf.tree.as_type_alias_decl(node)
 				c.check_unused_in_node(ta.type_node, true, mut st)
 			}
