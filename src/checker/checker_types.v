@@ -7297,6 +7297,29 @@ fn (mut c Checker) merge_two_sorted_unions(u0_id mem.TypeId, u1_id mem.TypeId, t
 	return res_m
 }
 
+@[inline]
+fn stack_type_id_buf(ptr &mem.TypeId) []mem.TypeId {
+	return unsafe {
+		array{
+			data:         voidptr(ptr)
+			len:          0
+			cap:          64
+			element_size: int(sizeof(mem.TypeId))
+			flags:        .noscan_data | .nofree
+		}
+	}
+}
+
+@[inline]
+fn free_union_buf(mut buf []mem.TypeId, stack_ptr voidptr) {
+	if buf.data != stack_ptr && !isnil(buf.data) {
+		unsafe {
+			buf.flags.clear(.nofree)
+			buf.free()
+		}
+	}
+}
+
 @[noinline]
 fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 	if types.len >= 2 && types.len <= 32 {
@@ -7370,7 +7393,13 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 		}
 		if all_unions_ok && runs_cnt >= 2 && total_len >= 12 {
 			mut runs := [32]UnionRunSpan{}
-			mut items := []mem.TypeId{cap: total_len}
+			mut s_items := [64]mem.TypeId{}
+			s_items_ptr := unsafe { voidptr(&s_items[0]) }
+			mut items := if total_len <= 64 {
+				stack_type_id_buf(unsafe { &s_items[0] })
+			} else {
+				[]mem.TypeId{cap: total_len}
+			}
 			mut r_i := 0
 			for t in types {
 				if t == mem.nil_type_id {
@@ -7411,12 +7440,16 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 			}
 			if !(has_str_f && has_str_lit_f) && !(has_num_f && has_num_lit_f)
 				&& !(has_bool_f && has_bool_lit_f) {
-				mut merged := []mem.TypeId{cap: items.len}
+				mut s_merged := [64]mem.TypeId{}
+				s_merged_ptr := unsafe { voidptr(&s_merged[0]) }
+				mut merged := if items.len <= 64 {
+					stack_type_id_buf(unsafe { &s_merged[0] })
+				} else {
+					[]mem.TypeId{cap: items.len}
+				}
 				merge_sorted_union_runs(ptr_view(unsafe { &runs[0] }, runs_cnt), items,
 					union_member_cmp_cb, voidptr(c), mut merged)
-				unsafe {
-					items.free()
-				}
+				free_union_buf(mut items, s_items_ptr)
 				res_m := if merged.len == 0 {
 					c.store.never_type
 				} else if merged.len == 1 {
@@ -7426,17 +7459,19 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 				} else {
 					c.store.get_union_type_raw(merged, mem.nil_type_id)
 				}
-				unsafe {
-					merged.free()
-				}
+				free_union_buf(mut merged, s_merged_ptr)
 				return res_m
 			}
-			unsafe {
-				items.free()
-			}
+			free_union_buf(mut items, s_items_ptr)
 		}
 	}
-	mut flat := []mem.TypeId{cap: types.len}
+	mut s_flat := [64]mem.TypeId{}
+	s_flat_ptr := unsafe { voidptr(&s_flat[0]) }
+	mut flat := if types.len <= 64 {
+		stack_type_id_buf(unsafe { &s_flat[0] })
+	} else {
+		[]mem.TypeId{cap: types.len}
+	}
 	mut ubs := UnionBuildState{}
 	mut has_any := false
 	mut has_unknown := false
@@ -7450,9 +7485,7 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 		}
 		if (f & tf_any) != 0 {
 			if t == c.store.error_type {
-				unsafe {
-					flat.free()
-				}
+				free_union_buf(mut flat, s_flat_ptr)
 				return c.store.error_type
 			}
 			has_any = true
@@ -7508,37 +7541,27 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 			c.add_type_to_union_fast(mut flat, mut ubs, t)
 		}
 		if flat.len > max_union_size {
-			unsafe {
-				flat.free()
-			}
+			free_union_buf(mut flat, s_flat_ptr)
 			c.rules.note_limit()
 			c.error_at_node(mem.nil_node_id, 2590)
 			return c.store.error_type
 		}
 	}
 	if has_any {
-		unsafe {
-			flat.free()
-		}
+		free_union_buf(mut flat, s_flat_ptr)
 		return c.store.any_type
 	}
 	if has_unknown {
-		unsafe {
-			flat.free()
-		}
+		free_union_buf(mut flat, s_flat_ptr)
 		return c.store.unknown_type
 	}
 	if flat.len == 0 {
-		unsafe {
-			flat.free()
-		}
+		free_union_buf(mut flat, s_flat_ptr)
 		return c.store.never_type
 	}
 	if flat.len == 1 {
 		r0 := flat[0]
-		unsafe {
-			flat.free()
-		}
+		free_union_buf(mut flat, s_flat_ptr)
 		return r0
 	}
 	// Canonical deterministic sort so union ordering matches across 1T, 4T, and --fast
@@ -7560,9 +7583,7 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 			sk[j + 1] = key_k
 		}
 		res_u := c.store.get_union_type_raw(flat, mem.nil_type_id)
-		unsafe {
-			flat.free()
-		}
+		free_union_buf(mut flat, s_flat_ptr)
 		return res_u
 	}
 	mut s_keys := [64]u64{}
@@ -7601,7 +7622,13 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 				len:   u32(e0 - s0)
 			}
 		}
-		mut merged := []mem.TypeId{cap: flat.len}
+		mut s_merged := [64]mem.TypeId{}
+		s_merged_ptr := unsafe { voidptr(&s_merged[0]) }
+		mut merged := if flat.len <= 64 {
+			stack_type_id_buf(unsafe { &s_merged[0] })
+		} else {
+			[]mem.TypeId{cap: flat.len}
+		}
 		merge_sorted_union_runs(ptr_view(unsafe { &spans[0] }, run_cnt), flat, union_member_cmp_cb,
 			voidptr(c), mut merged)
 		if flat.len > 64 {
@@ -7609,13 +7636,9 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 				h_keys.free()
 			}
 		}
-		unsafe {
-			flat.free()
-		}
+		free_union_buf(mut flat, s_flat_ptr)
 		res_u := c.store.get_union_type_raw(merged, mem.nil_type_id)
-		unsafe {
-			merged.free()
-		}
+		free_union_buf(mut merged, s_merged_ptr)
 		return res_u
 	}
 	if run_cnt > 1 {
@@ -7627,9 +7650,7 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 		}
 	}
 	res_u := c.store.get_union_type_raw(flat, mem.nil_type_id)
-	unsafe {
-		flat.free()
-	}
+	free_union_buf(mut flat, s_flat_ptr)
 	return res_u
 }
 
@@ -13459,17 +13480,24 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 	if sig.is_no_free_tv() || ((c.store.get_sig_tp_var_bits(sig_id) & 3) == 1 && sig.type_params_len == 0) {
 		return u64(0), true
 	}
-	sm_cached := c.store.get_sig_tp_mask_shared(sig_id)
-	if sm_cached != 0 {
-		return sm_cached, true
-	}
 	ring := unsafe { c.worker_ring() }
+	mut ring_idx := u64(0)
 	if !isnil(ring) {
-		idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
-		slot := unsafe { &ring.sig_tp_mask_slots[idx] }
+		ring_idx = ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
+		slot := unsafe { &ring.sig_tp_mask_slots[ring_idx] }
 		if slot.flag == 1 && slot.ty == u32(sig_id) {
 			return slot.mask, true
 		}
+	}
+	sm_cached := c.store.get_sig_tp_mask_shared(sig_id)
+	if sm_cached != 0 {
+		if !isnil(ring) {
+			mut slot := unsafe { &ring.sig_tp_mask_slots[ring_idx] }
+			slot.ty = u32(sig_id)
+			slot.flag = 1
+			slot.mask = sm_cached
+		}
+		return sm_cached, true
 	}
 	mut acc := u64(0)
 	mut exact := true
@@ -13561,13 +13589,18 @@ fn (c &Checker) compute_sig_tp_mask(sig_id mem.SignatureId, depth int) (u64, boo
 		mut st := unsafe { c.store }
 		if acc != 0 {
 			st.set_sig_tp_mask_shared(sig_id, acc)
+			if !isnil(ring) {
+				mut slot := unsafe { &ring.sig_tp_mask_slots[ring_idx] }
+				slot.ty = u32(sig_id)
+				slot.flag = 1
+				slot.mask = acc
+			}
 		} else if !sig.is_lazy_shell() && sig.type_params_len == 0 {
 			if (c.store.get_sig_tp_var_bits(sig_id) & 1) == 0 {
 				st.set_sig_tp_var_bits(sig_id, 1)
 			}
 		} else if !isnil(ring) {
-			idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
-			mut slot := unsafe { &ring.sig_tp_mask_slots[idx] }
+			mut slot := unsafe { &ring.sig_tp_mask_slots[ring_idx] }
 			slot.ty = u32(sig_id)
 			slot.flag = 1
 			slot.mask = acc
@@ -19628,16 +19661,16 @@ pub fn (mut c Checker) instantiate_signature(sig_id mem.SignatureId, mapper Mapp
 	if sig0.is_no_free_tv() {
 		return sig_id
 	}
-	sig_tv := c.store.get_sig_tp_var_bits(sig_id)
-	if (sig_tv & 3) == 1 && sig0.type_params_len == 0 {
-		return sig_id
-	}
 	skey := (u64(sig_id) << 32) | u64(mapper)
 	if !isnil(c.sig_inst_l1) {
 		shit := inst_l1_get(c.sig_inst_l1, c.sig_inst_l1_mask, skey)
 		if shit != 0 {
 			return mem.SignatureId(shit)
 		}
+	}
+	sig_tv := c.store.get_sig_tp_var_bits(sig_id)
+	if (sig_tv & 3) == 1 && sig0.type_params_len == 0 {
+		return sig_id
 	}
 	return c.instantiate_signature_entry_slow(sig_id, sig0, sig_tv, mapper, skey)
 }
@@ -19706,9 +19739,6 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 			}
 		}
 	}
-	if c.store.shared {
-		c.store.shared_sig_inst_cache.prefetch_read(skey)
-	}
 	if cached := c.sig_inst_cache.get(skey) {
 		mut final_cached := cached
 		if c.store.shared && cached != sig_id {
@@ -19733,6 +19763,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 		return final_cached
 	}
 	if c.store.shared {
+		c.store.shared_sig_inst_cache.prefetch_read(skey)
 		if shared_cached := c.store.shared_sig_inst_cache.get(skey) {
 			ring := unsafe { c.worker_ring() }
 			if !isnil(ring) {
@@ -23485,12 +23516,35 @@ fn (mut c Checker) get_regular_type_of_object_literal(ty mem.TypeId) mem.TypeId 
 					h_props.free()
 				}
 			}
+			mid := c.store.get_members_id(ty)
+			eff_flags := (d.object_flags & ~of_fresh_literal) | of_members_resolved
+			if c.store.shared && !isnil(c.store.shared_anon_obj_cache) && mid != 0 {
+				key := (u64(mid) << 32) | u64(eff_flags)
+				mut ctx := StoreAnonObjCtx{
+					st:        c.store
+					mid:       mid
+					eff_flags: eff_flags
+				}
+				tid := mem.TypeId(c.store.shared_anon_obj_cache.reserve_or_get_hashed(key,
+					fast_pair_hash(key), voidptr(&ctx), create_anon_obj_cb))
+				if ctx.created {
+					orig_bits := c.store.get_tp_var_bits(ty)
+					if orig_bits != 0 {
+						c.store.set_tp_var_bits(tid, orig_bits)
+					}
+				}
+				return tid
+			}
 			tid := c.store.alloc_raw_type(TypeData{
 				flags:        tf_object
-				object_flags: (d.object_flags & ~of_fresh_literal) | of_members_resolved
+				object_flags: eff_flags
 				kind:         .object
 			})
-			c.store.alias_members(tid, c.store.get_members_id(ty))
+			c.store.alias_members(tid, mid)
+			orig_bits := c.store.get_tp_var_bits(ty)
+			if orig_bits != 0 {
+				c.store.set_tp_var_bits(tid, orig_bits)
+			}
 			return tid
 		}
 		calls := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
