@@ -1062,16 +1062,19 @@ mut:
 	shards          [vfs_cache_shards]VfsCacheShard
 }
 
+// fs_generation returns the current monotonic filesystem mutation generation.
 @[inline]
 pub fn (c &ShardedDirCache) fs_generation() u64 {
 	return stdatomic.load_u64(&unsafe { c }.fs_gen)
 }
 
+// fs_generation_ptr returns a pointer to the monotonic filesystem mutation generation counter.
 @[inline]
 pub fn (c &ShardedDirCache) fs_generation_ptr() &u64 {
 	return &unsafe { c }.fs_gen
 }
 
+// set_single_threaded disables shard mutex locking when the caller guarantees single-threaded access.
 @[inline]
 pub fn (mut c ShardedDirCache) set_single_threaded(v bool) {
 	c.single_threaded = v
