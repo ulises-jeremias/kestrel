@@ -500,6 +500,18 @@ fn (rc &RelationCache) get_local_slow(k u64) Ternary {
 	return .unknown
 }
 
+@[noinline]
+fn (rc &RelationCache) local_get_and_promote_slow(k u64, l1_idx u64) Ternary {
+	if v := rc.local_map.get(k) {
+		if !isnil(rc.l1_slots) && (k >> 62) == 0 && k != 0 {
+			enc := u64(if v == 0 { 1 } else { v }) << 62
+			insert_rel_l1_slot(rc.l1_slots, l1_idx, rc.l1_mask, k, enc | k)
+		}
+		return unsafe { Ternary(v) }
+	}
+	return .unknown
+}
+
 @[inline]
 fn insert_rel_l1_slot(slots &RelL1Slot, l1_idx u64, l1_mask u64, k u64, entry u64) bool {
 	unsafe {
@@ -556,12 +568,6 @@ fn (rc &RelationCache) prefetch_shared_read(k u64) {
 @[inline]
 pub fn (rc &RelationCache) get_with_shared(source mem.TypeId, target mem.TypeId, check_shared bool) Ternary {
 	k := rel_key(source, target)
-	if !rc.shared {
-		if rc.local_map.count() == 0 {
-			return .unknown
-		}
-		return rc.get_local_slow(k)
-	}
 	if !isnil(rc.l1_slots) && (k >> 62) == 0 && k != 0 {
 		l1_idx := fast_mix64(k) & rc.l1_mask
 		slot := unsafe { &rc.l1_slots[l1_idx] }
@@ -577,7 +583,7 @@ pub fn (rc &RelationCache) get_with_shared(source mem.TypeId, target mem.TypeId,
 				return if tag1 == 1 { Ternary.false_ } else { unsafe { Ternary(tag1) } }
 			}
 			if e1 != 0 && rc.l1_mask >= 1 {
-				if check_shared {
+				if check_shared && rc.shared {
 					rc.prefetch_shared_read(k)
 				}
 				buddy := unsafe { &rc.l1_slots[l1_idx ^ 1] }
@@ -595,10 +601,19 @@ pub fn (rc &RelationCache) get_with_shared(source mem.TypeId, target mem.TypeId,
 				}
 			}
 		}
+		if !rc.shared {
+			return rc.local_get_and_promote_slow(k, l1_idx)
+		}
 		if check_shared {
 			return rc.shared_get_and_promote_slow(k, l1_idx)
 		}
 		return .unknown
+	}
+	if !rc.shared {
+		if rc.local_map.count() == 0 {
+			return .unknown
+		}
+		return rc.get_local_slow(k)
 	}
 	if check_shared {
 		return rc.shared_get_and_promote_slow(k, 0)
@@ -654,6 +669,15 @@ fn (mut rc RelationCache) shared_set_noinline(k u64, res Ternary) {
 @[noinline]
 fn (mut rc RelationCache) local_set_noinline(k u64, res Ternary) {
 	rc.local_map.set(k, u8(res))
+	if isnil(rc.l1_slots) && rc.local_map.count() >= 1024 {
+		rc.l1_slots = mem.alloc_noscan_array[RelL1Slot](2048)
+		rc.l1_mask = 2047
+		if (k >> 62) == 0 && k != 0 {
+			l1_idx := fast_mix64(k) & rc.l1_mask
+			enc := u64(if u8(res) == 0 { 1 } else { u8(res) }) << 62
+			insert_rel_l1_slot(rc.l1_slots, l1_idx, rc.l1_mask, k, enc | k)
+		}
+	}
 }
 
 @[inline]
@@ -662,19 +686,21 @@ pub fn (mut rc RelationCache) set_cond(source mem.TypeId, target mem.TypeId, res
 		return
 	}
 	k := rel_key(source, target)
+	mut skip_backing := false
+	if !isnil(rc.l1_slots) && (k >> 62) == 0 && k != 0 {
+		l1_idx := fast_mix64(k) & rc.l1_mask
+		enc := u64(if u8(res) == 0 { 1 } else { u8(res) }) << 62
+		skip_backing = insert_rel_l1_slot(rc.l1_slots, l1_idx, rc.l1_mask, k, enc | k)
+	}
 	if rc.shared {
-		mut skip_shared := false
-		if !isnil(rc.l1_slots) && (k >> 62) == 0 {
-			l1_idx := fast_mix64(k) & rc.l1_mask
-			enc := u64(if u8(res) == 0 { 1 } else { u8(res) }) << 62
-			skip_shared = insert_rel_l1_slot(rc.l1_slots, l1_idx, rc.l1_mask, k, enc | k)
-		}
-		if share && (res == .true_ || res == .false_) && !skip_shared {
+		if share && (res == .true_ || res == .false_) && !skip_backing {
 			rc.shared_set_noinline(k, res)
 		}
 		return
 	}
-	rc.local_set_noinline(k, res)
+	if !skip_backing {
+		rc.local_set_noinline(k, res)
+	}
 }
 
 @[inline]
@@ -2064,13 +2090,13 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 			return false
 		}
 		has_specific_code := if check_err_code_2322 {
-			err_code != 0 && (code == 2322 || err_code in [u32(2353), 2329, 2618, 2619, 2375]
+			err_code != 0 && (code == 2322 || err_code in [u32(2353), 2329, 2618, 2619, 2620, 2375]
 				|| (err_code == 2741 && code == 2345))
 		} else {
 			err_code != 0
 		}
 		wrap_nested_2741 := err_code == 2741 && err_src_ty != source && err_tgt_ty != target
-		if has_specific_code && (err_code in [u32(2329), 2618, 2619] || wrap_nested_2741) {
+		if has_specific_code && (err_code in [u32(2329), 2618, 2619, 2620] || wrap_nested_2741) {
 			src_err := c.get_widened_type_for_error_reporting(source, target)
 			src_str := c.type_to_string(src_err)
 			tgt_str := c.type_to_string(target)
@@ -2125,6 +2151,18 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 				top := &c.file_diagnostics[c.file_diagnostics.len - 1]
 				c.file_diagnostics[c.file_diagnostics.len - 1].message_chain = c.build_rel_error_chain_diag(top,
 					err_chain)
+			} else if c.file_diagnostics.len > prev_diags && code == 2322 && sd_u.kind == .union {
+				for ui in 0 .. sd_u.scalar1 {
+					um := c.store.type_list_at(sd_u.scalar0 + ui)
+					if !c.is_type_assignable_to(um, target) {
+						um_err := c.get_widened_type_for_error_reporting(um, target)
+						top := &c.file_diagnostics[c.file_diagnostics.len - 1]
+						c.file_diagnostics[c.file_diagnostics.len - 1].message_chain << diag.new_diagnostic_by_code(top.file_id,
+							top.file_name, top.start, top.length, 2322,
+							c.type_to_string(um_err), tgt_str)
+						break
+					}
+				}
 			}
 		}
 	}
@@ -4517,6 +4555,10 @@ fn (mut c Checker) relate_alias_expansion_slow(source mem.TypeId, target mem.Typ
 			state.expand_depth++
 			r := c.relate_types(source, exp, mut state)
 			state.expand_depth--
+			if r == .false_ && state.error_node != mem.nil_node_id
+				&& state.error_code == 2353 && state.error_tgt_ty == exp {
+				state.error_tgt_ty = target
+			}
 			return r
 		}
 	}
@@ -7307,7 +7349,20 @@ fn (mut c Checker) report_prop_incompat_err_slow(sd &TypeData, sp PropertyInfo, 
 		}
 		sp_dn := c.store.prop_decl_node(sp)
 		if sp_dn != mem.nil_node_id {
-			s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
+			mut s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
+			if (sd.object_flags & of_fresh_literal) != 0 && s_err == s_prop_ty && !sp.is_readonly()
+				&& !c.type_contains_literal_like_for_err(t_prop_ty) {
+				s_d := c.store.types.get_unchecked(u32(s_prop_ty))
+				if s_d.kind == .literal {
+					s_err = match s_d.literal_kind {
+						.string { c.store.string_type }
+						.number { c.store.number_type }
+						.boolean { c.store.boolean_type }
+						.big_int { c.store.big_int_type }
+						else { c.store.get_widened_literal_type(s_prop_ty) }
+					}
+				}
+			}
 			state.error_code = 2322
 			state.error_src_ty = s_err
 			state.error_tgt_ty = t_prop_ty
@@ -7354,6 +7409,15 @@ fn (c &Checker) push_private_protected_err_slow(source mem.TypeId, target mem.Ty
 fn (c &Checker) report_prop_missing_err_slow(source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, atom mem.AtomId, is_fn_to_non_fn bool, mut state RelationState) {
 	if state.error_node != mem.nil_node_id && state.error_code == 0 && !state.in_signature
 		&& !is_fn_to_non_fn {
+		if c.is_array_type(source) && td.kind == .tuple {
+			t_min := td.tuple_min_length()
+			if t_min > 0 {
+				state.error_code = 2620
+				state.error_args.clear()
+				state.error_args << t_min.str()
+				return
+			}
+		}
 		is_s_arr_or_tup := c.is_array_type(source) || sd.kind == .tuple
 		is_t_arr_or_tup := c.is_array_type(target) || td.kind == .tuple
 		if is_s_arr_or_tup == is_t_arr_or_tup {
@@ -7516,6 +7580,8 @@ fn (mut c Checker) relate_structured_indices_and_sigs_slow(source mem.TypeId, sd
 					continue
 				}
 				if c.relate_types(sp.prop_type, t_ix.value_type, mut state) == .false_ {
+					c.report_prop_incompat_err_slow(sd, sp, sp.prop_type, t_ix.value_type,
+						mut state)
 					return .false_
 				}
 			}
@@ -7966,6 +8032,11 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 				}
 			}
 		}
+		defer_missing := (sd.object_flags & of_fresh_literal) != 0
+			&& (sd.object_flags & of_object_literal) != 0
+			&& state.error_node != mem.nil_node_id && state.error_code == 0
+		mut deferred_missing_atom := mem.empty_atom_id
+		mut deferred_is_fn_to_non_fn := false
 		mut tp_buf := PropertyInfo{}
 		mut sp_buf := PropertyInfo{}
 		mut next_si := u32(0)
@@ -8051,10 +8122,22 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 					continue
 				}
 				is_fn_to_non_fn := sm.call_sigs_len > 0 && tm.call_sigs_len == 0
+				if defer_missing {
+					if deferred_missing_atom == mem.empty_atom_id {
+						deferred_missing_atom = tp.name_atom
+						deferred_is_fn_to_non_fn = is_fn_to_non_fn
+					}
+					continue
+				}
 				c.report_prop_missing_err_slow(source, target, sd, td, tp.name_atom,
 					is_fn_to_non_fn, mut state)
 				return .false_
 			}
+		}
+		if deferred_missing_atom != mem.empty_atom_id {
+			c.report_prop_missing_err_slow(source, target, sd, td, deferred_missing_atom,
+				deferred_is_fn_to_non_fn, mut state)
+			return .false_
 		}
 		if is_comp && sm.props_len > 0 && tm.props_len > 0 && matched_props == 0
 			&& tm.has_required_prop && !tm.has_string_index && !sm.has_string_index
