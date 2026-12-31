@@ -51,6 +51,9 @@ static inline void kestrel_spin_unlock(uint32_t* p) {
 static inline uint64_t kestrel_atomic_load_acq_u64(const uint64_t* p) {
 	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
+static inline uint32_t kestrel_atomic_load_acq_u32(const uint32_t* p) {
+	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
 static inline uint64_t kestrel_atomic_load_rlx_u64(const uint64_t* p) {
 	return __atomic_load_n(p, __ATOMIC_RELAXED);
 }
@@ -61,6 +64,9 @@ static inline void kestrel_atomic_store_rlx_u64(uint64_t* p, uint64_t v) {
 	__atomic_store_n(p, v, __ATOMIC_RELAXED);
 }
 static inline bool kestrel_atomic_cas_acq_rel_u64(uint64_t* p, uint64_t expected, uint64_t desired) {
+	return __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static inline bool kestrel_atomic_cas_acq_rel_u32(uint32_t* p, uint32_t expected, uint32_t desired) {
 	return __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 static inline uint64_t kestrel_atomic_fetch_add_rlx_u64(uint64_t* p, uint64_t delta) {
@@ -92,6 +98,9 @@ static inline void kestrel_prefetch_write(const void* p) {
 static inline uint64_t kestrel_atomic_load_acq_u64(const uint64_t* p) {
 	return atomic_load_explicit((const _Atomic uint64_t*)p, memory_order_acquire);
 }
+static inline uint32_t kestrel_atomic_load_acq_u32(const uint32_t* p) {
+	return atomic_load_explicit((const _Atomic uint32_t*)p, memory_order_acquire);
+}
 static inline uint64_t kestrel_atomic_load_rlx_u64(const uint64_t* p) {
 	return atomic_load_explicit((const _Atomic uint64_t*)p, memory_order_relaxed);
 }
@@ -103,6 +112,9 @@ static inline void kestrel_atomic_store_rlx_u64(uint64_t* p, uint64_t v) {
 }
 static inline bool kestrel_atomic_cas_acq_rel_u64(uint64_t* p, uint64_t expected, uint64_t desired) {
 	return atomic_compare_exchange_strong_explicit((_Atomic uint64_t*)p, &expected, desired, memory_order_acq_rel, memory_order_acquire);
+}
+static inline bool kestrel_atomic_cas_acq_rel_u32(uint32_t* p, uint32_t expected, uint32_t desired) {
+	return atomic_compare_exchange_strong_explicit((_Atomic uint32_t*)p, &expected, desired, memory_order_acq_rel, memory_order_acquire);
 }
 static inline uint64_t kestrel_atomic_fetch_add_rlx_u64(uint64_t* p, uint64_t delta) {
 	return atomic_fetch_add_explicit((_Atomic uint64_t*)p, delta, memory_order_relaxed);

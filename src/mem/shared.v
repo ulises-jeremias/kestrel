@@ -10,6 +10,9 @@ import sync.stdatomic
 fn C.kestrel_atomic_load_acq_u64(p &u64) u64
 
 @[noalloc]
+fn C.kestrel_atomic_load_acq_u32(p &u32) u32
+
+@[noalloc]
 fn C.kestrel_atomic_load_rlx_u64(p &u64) u64
 
 @[noalloc]
@@ -20,6 +23,9 @@ fn C.kestrel_atomic_store_rlx_u64(p &u64, v u64)
 
 @[noalloc]
 fn C.kestrel_atomic_cas_acq_rel_u64(p &u64, expected u64, desired u64) bool
+
+@[noalloc]
+fn C.kestrel_atomic_cas_acq_rel_u32(p &u32, expected u32, desired u32) bool
 
 @[noalloc]
 fn C.kestrel_atomic_fetch_add_rlx_u64(p &u64, delta u64) u64
@@ -114,6 +120,11 @@ pub fn atomic_load_acq_u64(p &u64) u64 {
 }
 
 @[inline; noalloc]
+pub fn atomic_load_acq_u32(p &u32) u32 {
+	return C.kestrel_atomic_load_acq_u32(p)
+}
+
+@[inline; noalloc]
 pub fn atomic_load_rlx_u64(p &u64) u64 {
 	return C.kestrel_atomic_load_rlx_u64(p)
 }
@@ -131,6 +142,11 @@ pub fn atomic_store_rlx_u64(p &u64, v u64) {
 @[inline; noalloc]
 pub fn atomic_cas_acq_rel_u64(p &u64, expected u64, desired u64) bool {
 	return C.kestrel_atomic_cas_acq_rel_u64(p, expected, desired)
+}
+
+@[inline; noalloc]
+pub fn atomic_cas_acq_rel_u32(p &u32, expected u32, desired u32) bool {
+	return C.kestrel_atomic_cas_acq_rel_u32(p, expected, desired)
 }
 
 @[inline; noalloc]
