@@ -11430,7 +11430,7 @@ fn (mut c Checker) type_has_unbound_tp_depth(ty mem.TypeId, bound_tps []mem.Type
 		if (c.store.get_sig(mem.SignatureId(d.scalar0)).sig_bits & sig_bit_no_free_tv) != 0 {
 			return false
 		}
-		return c.sig_contains_free_tp(mem.SignatureId(d.scalar0), depth)
+		return c.sig_contains_free_tp_bound(mem.SignatureId(d.scalar0), bound_tps, depth)
 	}
 	if d.kind == .object && (d.object_flags & of_anonymous) == 0 {
 		return false
@@ -11546,7 +11546,7 @@ fn (mut c Checker) type_has_unbound_tp_vis(ty mem.TypeId, bound_tps []mem.TypeId
 		if (c.store.get_sig(mem.SignatureId(d.scalar0)).sig_bits & sig_bit_no_free_tv) != 0 {
 			return false
 		}
-		return c.sig_contains_free_tp(mem.SignatureId(d.scalar0), depth + 1)
+		return c.sig_contains_free_tp_bound(mem.SignatureId(d.scalar0), bound_tps, depth + 1)
 	}
 	if d.kind == .object && (d.object_flags & of_anonymous) != 0 {
 		if rm := c.store.get_members(ty) {
@@ -11565,6 +11565,10 @@ fn (mut c Checker) type_has_unbound_tp_vis(ty mem.TypeId, bound_tps []mem.TypeId
 }
 
 fn (mut c Checker) sig_contains_free_tp(sig_id mem.SignatureId, depth int) bool {
+	return c.sig_contains_free_tp_bound(sig_id, empty_view[mem.TypeId](), depth)
+}
+
+fn (mut c Checker) sig_contains_free_tp_bound(sig_id mem.SignatureId, outer_bound_tps []mem.TypeId, depth int) bool {
 	if sig_id == mem.nil_signature_id || depth > 14 {
 		return false
 	}
@@ -11572,7 +11576,7 @@ fn (mut c Checker) sig_contains_free_tp(sig_id mem.SignatureId, depth int) bool 
 	if (s.sig_bits & sig_bit_no_free_tv) != 0 {
 		return false
 	}
-	if s.type_params_len == 0 && !s.is_lazy_shell() {
+	if s.type_params_len == 0 && !s.is_lazy_shell() && outer_bound_tps.len == 0 {
 		if s.resolved_ret_type != mem.nil_type_id
 			&& c.type_has_actual_tp_depth(s.resolved_ret_type, depth + 1) {
 			return true
@@ -11589,21 +11593,32 @@ fn (mut c Checker) sig_contains_free_tp(sig_id mem.SignatureId, depth int) bool 
 		}
 		return false
 	}
-	mut stack_b := [8]mem.TypeId{}
+	total_b := outer_bound_tps.len + int(s.type_params_len)
+	mut stack_b := [16]mem.TypeId{}
 	mut heap_b := []mem.TypeId{}
-	if s.type_params_len <= 8 {
-		for ti in 0 .. s.type_params_len {
-			stack_b[int(ti)] = c.store.type_list_at(s.type_params_start + ti)
+	mut use_heap := false
+	bound_tps := if s.type_params_len == 0 {
+		outer_bound_tps
+	} else if total_b <= 16 {
+		mut bn := 0
+		for bt in outer_bound_tps {
+			stack_b[bn] = bt
+			bn++
 		}
+		for ti in 0 .. s.type_params_len {
+			stack_b[bn] = c.store.type_list_at(s.type_params_start + ti)
+			bn++
+		}
+		ptr_view(unsafe { &stack_b[0] }, bn)
 	} else {
-		heap_b = []mem.TypeId{cap: int(s.type_params_len)}
+		use_heap = true
+		heap_b = []mem.TypeId{cap: total_b}
+		for bt in outer_bound_tps {
+			heap_b << bt
+		}
 		for ti in 0 .. s.type_params_len {
 			heap_b << c.store.type_list_at(s.type_params_start + ti)
 		}
-	}
-	bound_tps := if s.type_params_len <= 8 {
-		ptr_view(unsafe { &stack_b[0] }, int(s.type_params_len))
-	} else {
 		heap_b
 	}
 	mut res := false
@@ -11626,7 +11641,7 @@ fn (mut c Checker) sig_contains_free_tp(sig_id mem.SignatureId, depth int) bool 
 			}
 		}
 	}
-	if s.type_params_len > 8 {
+	if use_heap {
 		unsafe {
 			heap_b.free()
 		}
@@ -24941,6 +24956,42 @@ fn (mut c Checker) write_sig_core_to_builder(mut sb strings.Builder, csid mem.Si
 	sb.write_string(if use_arrow { ') => ' } else { '): ' })
 	if depth >= 4 || sb.len >= type_to_string_char_budget {
 		sb.write_string('any')
+	} else if sig.has_type_predicate() {
+		pred := c.get_sig_predicate(csid)
+		match pred.kind {
+			.this {
+				sb.write_string('this is ')
+				if pred.target_type != mem.nil_type_id {
+					c.write_type_to_builder(mut sb, pred.target_type, depth + 1)
+				} else {
+					sb.write_string('any')
+				}
+			}
+			.asserts_this {
+				sb.write_string('asserts this')
+				if pred.target_type != mem.nil_type_id {
+					sb.write_string(' is ')
+					c.write_type_to_builder(mut sb, pred.target_type, depth + 1)
+				}
+			}
+			.identifier {
+				sb.write_string(c.atom_text(pred.param_name))
+				sb.write_string(' is ')
+				if pred.target_type != mem.nil_type_id {
+					c.write_type_to_builder(mut sb, pred.target_type, depth + 1)
+				} else {
+					sb.write_string('any')
+				}
+			}
+			.asserts_ident {
+				sb.write_string('asserts ')
+				sb.write_string(c.atom_text(pred.param_name))
+				if pred.target_type != mem.nil_type_id {
+					sb.write_string(' is ')
+					c.write_type_to_builder(mut sb, pred.target_type, depth + 1)
+				}
+			}
+		}
 	} else {
 		sret := c.get_sig_ret_type(csid)
 		c.write_type_to_builder(mut sb, sret, depth + 1)

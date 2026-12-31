@@ -1136,6 +1136,7 @@ fn populate_edge_map_workers(m &mem.FlatMapU64[GlobalSymbolId], w_outs &MergeWor
 @[direct_array_access; noinline]
 fn (mut env ProgramEnv) merge_all_files() {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
+	mut merged_global_augs := mem.new_flat_map_u64[u8](16)
 	glob_kw_atom := env.intern_atom('global')
 	glob_internal_atom := env.intern_atom(binder.internal_symbol_name_global)
 	// Partition files into heavy/medium/small and let each worker claim decl chunks, edge slab blocks,
@@ -1336,7 +1337,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 		is_script := !bf.is_effective_external_module(&env.options)
 		env.merge_file_ambients_and_globals(f_idx, is_script, mut seen_global_nodes,
-			glob_kw_atom, glob_internal_atom)
+			mut merged_global_augs, glob_kw_atom, glob_internal_atom)
 	}
 
 	// Pass 2: Merge module augmentations (`declare module "x" { ... }` inside external modules)
@@ -1345,12 +1346,13 @@ fn (mut env ProgramEnv) merge_all_files() {
 		needs_pass1 = unsafe { nil }
 	}
 	if aug_file_indices.len > 0 {
-		env.merge_module_augmentations_pass2(aug_file_indices)
+		env.merge_module_augmentations_pass2(aug_file_indices, mut merged_global_augs)
 	}
 	if merged_alias_files.len > 0 {
 		env.resolve_merged_alias_exports_pass2(merged_alias_files)
 	}
 	seen_global_nodes.free()
+	merged_global_augs.free()
 	env.last_edge_map.free()
 	unsafe {
 		aug_file_indices.free()
@@ -1844,7 +1846,7 @@ fn (mut env ProgramEnv) merge_all_files_pass1_file_fallback(f_idx int) {
 }
 
 @[direct_array_access; noinline]
-fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script bool, mut seen_global_nodes mem.FlatMapU64[u8], glob_kw_atom mem.AtomId, glob_internal_atom mem.AtomId) {
+fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script bool, mut seen_global_nodes mem.FlatMapU64[u8], mut merged_global_augs mem.FlatMapU64[u8], glob_kw_atom mem.AtomId, glob_internal_atom mem.AtomId) {
 	bf := env.bound_files[f_idx]
 	// Merge script-file globals into env.globals (zero-alloc direct table scan when small/unmanaged)
 	if is_script {
@@ -1866,7 +1868,8 @@ fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script boo
 			if binder.is_global_scope_augmentation(sf, am.node) {
 				if am.symbol != mem.nil_symbol_id {
 					agid := env.get_global_by_idx(f_idx, am.symbol)
-					env.merge_global_augmentation_block(f_idx, sf, bf, am.node, agid)
+					env.merge_global_augmentation_block(f_idx, sf, bf, am.node, agid,
+						mut merged_global_augs)
 				}
 			} else {
 				clean := strip_quotes(am.name)
@@ -1891,7 +1894,8 @@ fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script boo
 						if g_node != mem.nil_node_id {
 							seen_global_nodes.set(u64(u32(g_node)), 1)
 						}
-						env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym)
+						env.merge_global_augmentation_block(f_idx, sf, bf, g_node, g_sym,
+							mut merged_global_augs)
 					}
 					if g_sym2 := env.get_export(agid, glob_internal_atom) {
 						g_node2 := if d0 := env.symbol_decl_first(g_sym2) {
@@ -1902,7 +1906,8 @@ fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script boo
 						if g_node2 != mem.nil_node_id {
 							seen_global_nodes.set(u64(u32(g_node2)), 1)
 						}
-						env.merge_global_augmentation_block(f_idx, sf, bf, g_node2, g_sym2)
+						env.merge_global_augmentation_block(f_idx, sf, bf, g_node2, g_sym2,
+							mut merged_global_augs)
 					}
 					am_body := sf.tree.body_of(am.node)
 					if am_body != mem.nil_node_id {
@@ -1916,7 +1921,7 @@ fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script boo
 									if st_gid != nil_global_symbol_id {
 										seen_global_nodes.set(u64(u32(st)), 1)
 										env.merge_global_augmentation_block(f_idx, sf, bf,
-											st, st_gid)
+											st, st_gid, mut merged_global_augs)
 									}
 								}
 							}
@@ -1936,7 +1941,8 @@ fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script boo
 				if st_lsym != mem.nil_symbol_id {
 					st_gid := env.get_global_by_idx(f_idx, st_lsym)
 					if st_gid != nil_global_symbol_id {
-						env.merge_global_augmentation_block(f_idx, sf, bf, st, st_gid)
+						env.merge_global_augmentation_block(f_idx, sf, bf, st, st_gid,
+							mut merged_global_augs)
 					}
 				}
 			}
@@ -1955,7 +1961,7 @@ fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script boo
 }
 
 @[direct_array_access; noinline]
-fn (mut env ProgramEnv) merge_module_augmentations_pass2(aug_file_indices []int) {
+fn (mut env ProgramEnv) merge_module_augmentations_pass2(aug_file_indices []int, mut merged_global_augs mem.FlatMapU64[u8]) {
 	mut rel_fast_cnt := 0
 	for f_idx in aug_file_indices {
 		bf := env.bound_files[f_idx]
@@ -1976,7 +1982,8 @@ fn (mut env ProgramEnv) merge_module_augmentations_pass2(aug_file_indices []int)
 			}
 			if is_global_aug_node(sf, aug_node)
 				|| (sf.kind(name_node) == .identifier && sf.tree.identifier_text(name_node) == 'global') {
-				env.merge_global_augmentation_block(f_idx, sf, bf, aug_node, aug_gid)
+				env.merge_global_augmentation_block(f_idx, sf, bf, aug_node, aug_gid,
+					mut merged_global_augs)
 				continue
 			}
 			mut target_fid := env.resolved_import_nodes.get_or_default((u64(sf.file_id) << 32) | u64(name_node),
@@ -2926,9 +2933,16 @@ fn (mut env ProgramEnv) merge_global_augmentation_locals(f_idx int, sf &ast.Sour
 	env.merge_table_to_global(f_idx, bf, tbl, true)
 }
 
-fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, aug_node mem.NodeId, agid GlobalSymbolId) {
+fn (mut env ProgramEnv) merge_global_augmentation_block(f_idx int, sf &ast.SourceFileData, bf &binder.BoundFile, aug_node mem.NodeId, agid GlobalSymbolId, mut merged_global_augs mem.FlatMapU64[u8]) {
 	if agid == nil_global_symbol_id {
 		return
+	}
+	if aug_node != mem.nil_node_id {
+		aug_key := (u64(u32(f_idx)) << 32) | u64(u32(aug_node))
+		if merged_global_augs.contains(aug_key) {
+			return
+		}
+		merged_global_augs.set(aug_key, 1)
 	}
 	mut eeid := env.symbols[agid].first_export
 	for eeid != 0 {
@@ -3087,32 +3101,74 @@ fn (mut env ProgramEnv) merge_symbol_data_ex(dst GlobalSymbolId, src GlobalSymbo
 		mut dst_buf := []SymbolDecl{cap: int(dst_cs.decl_len)}
 		env.symbol_decls_into(dst, mut dst_buf)
 		if src_buf.len > 0 {
-			m_start, m_len := env.decl_arena.alloc_span(dst_buf.len + src_buf.len)
-			merged := env.decl_arena.get_span(m_start, m_len)
-			prepend := prepend_aug_overloads
-				&& (dst_flags & (binder.sym_function | binder.sym_method)) != 0
-				&& (src_flags & (binder.sym_function | binder.sym_method)) != 0
-			unsafe {
-				if prepend {
-					C.memcpy(merged.data, src_buf.data, uint(src_buf.len) * sizeof(SymbolDecl))
-					if dst_buf.len > 0 {
-						C.memcpy(&SymbolDecl(merged.data) + src_buf.len, dst_buf.data, uint(dst_buf.len) * sizeof(SymbolDecl))
-					}
-				} else {
-					if dst_buf.len > 0 {
-						C.memcpy(merged.data, dst_buf.data, uint(dst_buf.len) * sizeof(SymbolDecl))
-					}
-					C.memcpy(&SymbolDecl(merged.data) + dst_buf.len, src_buf.data, uint(src_buf.len) * sizeof(SymbolDecl))
-				}
-			}
-			env.symbols[dst].decl_start = m_start
-			env.symbols[dst].decl_len = m_len
-			env.symbols[dst].decl_inline = false
 			for d in src_buf {
 				f_idx := env.file_index(d.file_id)
 				if d.local_sym != mem.nil_symbol_id {
 					env.set_global_by_idx(f_idx, d.local_sym, dst)
 				}
+			}
+			mut keep_n := 0
+			if dst_buf.len <= 16 && src_buf.len <= 16 {
+				for si in 0 .. src_buf.len {
+					sd := src_buf[si]
+					mut dup := false
+					for di in 0 .. dst_buf.len {
+						if dst_buf[di].file_id == sd.file_id && dst_buf[di].node == sd.node {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						for pi in 0 .. keep_n {
+							if src_buf[pi].file_id == sd.file_id && src_buf[pi].node == sd.node {
+								dup = true
+								break
+							}
+						}
+					}
+					if !dup {
+						src_buf[keep_n] = sd
+						keep_n++
+					}
+				}
+			} else {
+				mut seen_decls := mem.new_flat_map_u64[u8](dst_buf.len + src_buf.len + 8)
+				for dd in dst_buf {
+					seen_decls.set((u64(u32(dd.file_id)) << 32) | u64(u32(dd.node)), 1)
+				}
+				for si in 0 .. src_buf.len {
+					sd := src_buf[si]
+					k := (u64(u32(sd.file_id)) << 32) | u64(u32(sd.node))
+					if !seen_decls.contains(k) {
+						seen_decls.set(k, 1)
+						src_buf[keep_n] = sd
+						keep_n++
+					}
+				}
+				seen_decls.free()
+			}
+			if keep_n > 0 {
+				m_start, m_len := env.decl_arena.alloc_span(dst_buf.len + keep_n)
+				merged := env.decl_arena.get_span(m_start, m_len)
+				prepend := prepend_aug_overloads
+					&& (dst_flags & (binder.sym_function | binder.sym_method)) != 0
+					&& (src_flags & (binder.sym_function | binder.sym_method)) != 0
+				unsafe {
+					if prepend {
+						C.memcpy(merged.data, src_buf.data, uint(keep_n) * sizeof(SymbolDecl))
+						if dst_buf.len > 0 {
+							C.memcpy(&SymbolDecl(merged.data) + keep_n, dst_buf.data, uint(dst_buf.len) * sizeof(SymbolDecl))
+						}
+					} else {
+						if dst_buf.len > 0 {
+							C.memcpy(merged.data, dst_buf.data, uint(dst_buf.len) * sizeof(SymbolDecl))
+						}
+						C.memcpy(&SymbolDecl(merged.data) + dst_buf.len, src_buf.data, uint(keep_n) * sizeof(SymbolDecl))
+					}
+				}
+				env.symbols[dst].decl_start = m_start
+				env.symbols[dst].decl_len = m_len
+				env.symbols[dst].decl_inline = false
 			}
 		}
 		unsafe {

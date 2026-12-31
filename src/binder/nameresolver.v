@@ -157,9 +157,10 @@ fn resolve_atom_match_scope(r &NameResolver, sf &ast.SourceFileData, location me
 			if mod_sym != mem.nil_symbol_id {
 				mod_exports := r.bound.symbols.get(mod_sym).exports
 				if mod_exports != nil_symbol_table_id {
+					is_glob_aug := !is_sf
+						&& is_global_scope_augmentation_atom(sf, location, r.global_atom)
 					is_ext_or_ambient_mod := is_sf
-						|| ((sf.tree.flags(location) & ast.nf_ambient) != 0
-							&& !is_global_scope_augmentation_atom(sf, location, r.global_atom))
+						|| ((sf.tree.flags(location) & ast.nf_ambient) != 0 && !is_glob_aug)
 					mut skip_export_alias := false
 					mut pre_lookup_res := mem.nil_symbol_id
 					mut has_pre_lookup := false
@@ -208,6 +209,9 @@ fn resolve_atom_match_scope(r &NameResolver, sf &ast.SourceFileData, location me
 									&& (sym_flags & sym_type) == 0) {
 									return res, true
 								}
+							}
+							if is_glob_aug {
+								return mem.nil_symbol_id, true
 							}
 						}
 					}
