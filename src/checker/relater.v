@@ -1918,6 +1918,15 @@ fn (mut c Checker) build_rel_error_chain_diag(top &diag.Diagnostic, frames []Rel
 @[noinline]
 fn (mut c Checker) materialize_relation_frame_args(f RelErrorFrame) []string {
 	return match f.code {
+		1224 {
+			mut sb := strings.new_builder(64)
+			c.write_sig_core_to_builder(mut sb, f.sig_id, 0, true)
+			[sb.str()]
+		}
+		1226 {
+			[c.format_sig_predicate_rel(mem.SignatureId(f.src_ty)),
+				c.format_sig_predicate_rel(mem.SignatureId(f.tgt_ty))]
+		}
 		2201 {
 			['${c.atom_text(f.prop_atom)}()']
 		}
@@ -1954,6 +1963,31 @@ fn (mut c Checker) materialize_relation_frame_args(f RelErrorFrame) []string {
 }
 
 @[noinline]
+fn (mut c Checker) format_sig_predicate_rel(sig_id mem.SignatureId) string {
+	pred := c.get_sig_predicate(sig_id)
+	target_str := if pred.target_type != mem.nil_type_id {
+		c.type_to_string(pred.target_type)
+	} else {
+		''
+	}
+	return match pred.kind {
+		.this {
+			'this is ${target_str}'
+		}
+		.asserts_this {
+			if target_str.len > 0 { 'asserts this is ${target_str}' } else { 'asserts this' }
+		}
+		.identifier {
+			'${c.atom_text(pred.param_name)} is ${target_str}'
+		}
+		.asserts_ident {
+			name := c.atom_text(pred.param_name)
+			if target_str.len > 0 { 'asserts ${name} is ${target_str}' } else { 'asserts ${name}' }
+		}
+	}
+}
+
+@[noinline]
 fn (mut c Checker) push_prop_error_chain(prop_atom mem.AtomId, s_prop_ty mem.TypeId, t_prop_ty mem.TypeId, prev_chain_len int, mut state RelationState) {
 	if state.error_node == mem.nil_node_id {
 		return
@@ -1971,8 +2005,10 @@ fn (mut c Checker) push_prop_error_chain(prop_atom mem.AtomId, s_prop_ty mem.Typ
 			prop_atom: prop_atom
 		})
 		return
-	} else if state.error_chain.len == prev_chain_len + 1
-		&& state.error_chain[state.error_chain.len - 1].code == 2849 {
+	} else if state.error_chain.len > prev_chain_len
+		&& ((state.error_chain.len == prev_chain_len + 1
+			&& state.error_chain[state.error_chain.len - 1].code == 2849)
+			|| state.error_chain[state.error_chain.len - 1].code in [u32(1224), 1226]) {
 		s_err := c.get_widened_type_for_error_reporting(s_prop_ty, t_prop_ty)
 		state.push_error_frame(RelErrorFrame{
 			code:   2322
@@ -7651,6 +7687,9 @@ fn (mut c Checker) relate_structured_indices_and_sigs_slow(source mem.TypeId, sd
 		}
 		for ti in 0 .. tm.call_sigs_len {
 			tsig_id := c.store.sig_list_at(tm.call_sigs_start + ti)
+			track_err := state.error_node != mem.nil_node_id
+			chain_at_ti := if track_err { state.error_chain.len } else { 0 }
+			saved_err_node := state.error_node
 			mut sig_ok := false
 			mut pairwise_same_target := false
 			if ti < sm.call_sigs_len {
@@ -7672,12 +7711,19 @@ fn (mut c Checker) relate_structured_indices_and_sigs_slow(source mem.TypeId, sd
 				same_idx_ssig := c.store.sig_list_at(sm.call_sigs_start + ti)
 				erased_t := c.erase_sig_type_params(tsig_id)
 				erased_s := c.erase_sig_type_params(same_idx_ssig)
-				if (erased_t != tsig_id || erased_s != same_idx_ssig)
-					&& c.relate_signatures(erased_s, erased_t, mut state) != .false_ {
-					sig_ok = true
+				if erased_t != tsig_id || erased_s != same_idx_ssig {
+					if track_err {
+						state.truncate_error_chain(chain_at_ti)
+					}
+					if c.relate_signatures(erased_s, erased_t, mut state) != .false_ {
+						sig_ok = true
+					}
 				}
 			}
 			if !sig_ok && !pairwise_same_target {
+				if track_err && ti < sm.call_sigs_len {
+					state.error_node = mem.nil_node_id
+				}
 				for si in 0 .. sm.call_sigs_len {
 					if si == ti {
 						continue
@@ -7687,22 +7733,48 @@ fn (mut c Checker) relate_structured_indices_and_sigs_slow(source mem.TypeId, sd
 						sig_ok = true
 						break
 					}
-				}
-			}
-			if !sig_ok && !pairwise_same_target && tm.call_sigs_len > 1 {
-				erased_t := c.erase_sig_type_params(tsig_id)
-				for si in 0 .. sm.call_sigs_len {
-					ssig_id := c.store.sig_list_at(sm.call_sigs_start + si)
-					erased_s := c.erase_sig_type_params(ssig_id)
-					if (erased_t != tsig_id || erased_s != ssig_id)
-						&& c.relate_signatures(erased_s, erased_t, mut state) != .false_ {
-						sig_ok = true
-						break
+					if track_err && ti >= sm.call_sigs_len && si == 0 {
+						state.error_node = mem.nil_node_id
 					}
+				}
+				state.error_node = saved_err_node
+			}
+			if !sig_ok && !pairwise_same_target && (sm.call_sigs_len > 1 || tm.call_sigs_len > 1) {
+				erased_t := c.erase_sig_type_params(tsig_id)
+				mut has_generic := erased_t != tsig_id
+				if !has_generic {
+					for si in 0 .. sm.call_sigs_len {
+						ssig_id := c.store.sig_list_at(sm.call_sigs_start + si)
+						if c.store.get_sig(ssig_id).type_params_len > 0 {
+							has_generic = true
+							break
+						}
+					}
+				}
+				if has_generic {
+					if track_err {
+						state.truncate_error_chain(chain_at_ti)
+					}
+					for si in 0 .. sm.call_sigs_len {
+						ssig_id := c.store.sig_list_at(sm.call_sigs_start + si)
+						erased_s := c.erase_sig_type_params(ssig_id)
+						if track_err && si > 0 {
+							state.error_node = mem.nil_node_id
+						}
+						if (erased_t != tsig_id || erased_s != ssig_id)
+							&& c.relate_signatures(erased_s, erased_t, mut state) != .false_ {
+							sig_ok = true
+							break
+						}
+					}
+					state.error_node = saved_err_node
 				}
 			}
 			if !sig_ok {
 				return .false_
+			}
+			if track_err {
+				state.truncate_error_chain(chain_at_ti)
 			}
 		}
 	}
@@ -7760,7 +7832,7 @@ fn (mut c Checker) relate_structured_indices_and_sigs_slow(source mem.TypeId, sd
 					}
 				}
 			}
-			if !sig_ok && !pairwise_same_target && tm.ctor_sigs_len > 1 {
+			if !sig_ok && !pairwise_same_target && (sm.ctor_sigs_len > 1 || tm.ctor_sigs_len > 1) {
 				erased_t := c.erase_sig_type_params(tsig_id)
 				for si in 0 .. sm.ctor_sigs_len {
 					ssig_id := c.store.sig_list_at(sm.ctor_sigs_start + si)
@@ -7889,11 +7961,57 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			}
 			return .false_
 		}
+		track_err := state.error_node != mem.nil_node_id
+		chain_at_0 := if track_err { state.error_chain.len } else { 0 }
+		saved_err_node := state.error_node
 		for si in 0 .. sm_t.call_sigs_len {
+			if track_err && si > 0 {
+				state.error_node = mem.nil_node_id
+			}
 			if c.relate_signatures(c.store.sig_list_at(sm_t.call_sigs_start + si), t_sig,
 				mut state) != .false_ {
+				state.error_node = saved_err_node
+				if track_err {
+					state.truncate_error_chain(chain_at_0)
+				}
 				state.skip_weak_and_excess = false
 				return .true_
+			}
+		}
+		state.error_node = saved_err_node
+		if sm_t.call_sigs_len > 1 {
+			erased_t := c.erase_sig_type_params(t_sig)
+			mut has_generic := erased_t != t_sig
+			if !has_generic {
+				for si in 0 .. sm_t.call_sigs_len {
+					ssig_id := c.store.sig_list_at(sm_t.call_sigs_start + si)
+					if c.store.get_sig(ssig_id).type_params_len > 0 {
+						has_generic = true
+						break
+					}
+				}
+			}
+			if has_generic {
+				if track_err {
+					state.truncate_error_chain(chain_at_0)
+				}
+				for si in 0 .. sm_t.call_sigs_len {
+					ssig_id := c.store.sig_list_at(sm_t.call_sigs_start + si)
+					erased_s := c.erase_sig_type_params(ssig_id)
+					if track_err && si > 0 {
+						state.error_node = mem.nil_node_id
+					}
+					if (erased_t != t_sig || erased_s != ssig_id)
+						&& c.relate_signatures(erased_s, erased_t, mut state) != .false_ {
+						state.error_node = saved_err_node
+						if track_err {
+							state.truncate_error_chain(chain_at_0)
+						}
+						state.skip_weak_and_excess = false
+						return .true_
+					}
+				}
+				state.error_node = saved_err_node
 			}
 		}
 		return .false_
@@ -8694,9 +8812,13 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 					return .false_
 				}
 			} else {
-				// Bivariant
-				if c.relate_types(t_ty, s_ty, mut state) == .false_
-					&& c.relate_types(s_ty, t_ty, mut state) == .false_ {
+				// Bivariant: probe covariant direction silently (matching TS relater.go:1651-1657),
+				// then elaborate errors on the contravariant direction so TS2849 never clobbers them.
+				saved_err_node := state.error_node
+				state.error_node = mem.nil_node_id
+				r_cov := c.relate_types(s_ty, t_ty, mut state)
+				state.error_node = saved_err_node
+				if r_cov == .false_ && c.relate_types(t_ty, s_ty, mut state) == .false_ {
 					state.in_signature = was_in_sig
 					return .false_
 				}
@@ -8748,8 +8870,15 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 	if tsig.has_type_predicate() {
 		tpred := c.get_sig_predicate(target_id)
 		if tpred.target_type != mem.nil_type_id {
+			saved_pred_chain := state.error_chain.len
 			if !eff_ssig.has_type_predicate() {
 				if s_ret == mem.nil_type_id || (c.store.flags(s_ret) & (tf_never | tf_any)) == 0 {
+					if state.error_node != mem.nil_node_id && state.error_chain.len == saved_pred_chain {
+						state.push_error_frame(RelErrorFrame{
+							code:   1224
+							sig_id: eff_ssig_id
+						})
+					}
 					state.in_signature = was_in_sig
 					return .false_
 				}
@@ -8757,6 +8886,18 @@ fn (mut c Checker) relate_signatures_body(eff_ssig_id mem.SignatureId, eff_ssig 
 				spred := c.get_sig_predicate(eff_ssig_id)
 				if spred.target_type != mem.nil_type_id
 					&& c.relate_types(spred.target_type, tpred.target_type, mut state) == .false_ {
+					if state.error_node != mem.nil_node_id {
+						state.push_error_frame(RelErrorFrame{
+							code:   2322
+							src_ty: spred.target_type
+							tgt_ty: tpred.target_type
+						})
+						state.push_error_frame(RelErrorFrame{
+							code:   1226
+							src_ty: mem.TypeId(eff_ssig_id)
+							tgt_ty: mem.TypeId(target_id)
+						})
+					}
 					state.in_signature = was_in_sig
 					return .false_
 				}
