@@ -2181,7 +2181,7 @@ fn (mut c Checker) jsx_type_checks_only_managed_members(ty mem.TypeId, dp_atom m
 	return false
 }
 
-fn (mut c Checker) jsx_lma_false_branch_is_identity(ty mem.TypeId, c_tp mem.TypeId, p_tp mem.TypeId, dp_atom mem.AtomId, pt_atom mem.AtomId, tt_atom mem.AtomId, depth int) bool {
+pub fn (mut c Checker) jsx_lma_false_branch_is_identity(ty mem.TypeId, c_tp mem.TypeId, p_tp mem.TypeId, dp_atom mem.AtomId, pt_atom mem.AtomId, tt_atom mem.AtomId, depth int) bool {
 	if ty == mem.nil_type_id || depth > 2 {
 		return false
 	}
@@ -2190,11 +2190,13 @@ fn (mut c Checker) jsx_lma_false_branch_is_identity(ty mem.TypeId, c_tp mem.Type
 	}
 	d := c.store.get(ty)
 	if d.kind == .conditional {
-		ex := c.store.type_extra_of(d)
-		return d.type0 == c_tp
-			&& c.jsx_type_checks_only_managed_members(d.type1, dp_atom, pt_atom, tt_atom)
-			&& c.jsx_lma_false_branch_is_identity(ex.type3, c_tp, p_tp, dp_atom, pt_atom,
-				tt_atom, depth + 1)
+		if d.type0 != c_tp
+			|| !c.jsx_type_checks_only_managed_members(d.type1, dp_atom, pt_atom, tt_atom) {
+			return false
+		}
+		false_t := c.cond_false_type(ty)
+		return c.jsx_lma_false_branch_is_identity(false_t, c_tp, p_tp, dp_atom, pt_atom,
+			tt_atom, depth + 1)
 	}
 	if d.kind == .type_reference && d.type0 != mem.nil_type_id && d.scalar1 == 2 {
 		a0 := c.store.type_list_at(d.scalar0)
@@ -2219,7 +2221,7 @@ fn (mut c Checker) jsx_lma_false_branch_is_identity(ty mem.TypeId, c_tp mem.Type
 	return false
 }
 
-fn (mut c Checker) jsx_lma_is_standard_react_sym(lma_sym GlobalSymbolId, depth int) bool {
+pub fn (mut c Checker) jsx_lma_is_standard_react_sym(lma_sym GlobalSymbolId, depth int) bool {
 	if depth > 2 {
 		return false
 	}
@@ -2232,10 +2234,12 @@ fn (mut c Checker) jsx_lma_is_standard_react_sym(lma_sym GlobalSymbolId, depth i
 	d := c.store.get(body)
 	if d.kind == .conditional && d.type0 == tp_list[0] {
 		dp_atom, pt_atom, tt_atom := c.jsx_managed_member_atoms()
-		ex := c.store.type_extra_of(d)
-		return c.jsx_type_checks_only_managed_members(d.type1, dp_atom, pt_atom, tt_atom)
-			&& c.jsx_lma_false_branch_is_identity(ex.type3, tp_list[0], tp_list[1],
-				dp_atom, pt_atom, tt_atom, 0)
+		if !c.jsx_type_checks_only_managed_members(d.type1, dp_atom, pt_atom, tt_atom) {
+			return false
+		}
+		false_t := c.cond_false_type(body)
+		return c.jsx_lma_false_branch_is_identity(false_t, tp_list[0], tp_list[1],
+			dp_atom, pt_atom, tt_atom, 0)
 	}
 	if d.kind == .type_reference && d.type0 != mem.nil_type_id && d.scalar1 == 2 {
 		a0 := c.store.type_list_at(d.scalar0)
@@ -3437,7 +3441,31 @@ fn (c &Checker) jsx_is_zero_param_fn_expr(node mem.NodeId) bool {
 		&& c.sf.tree.type_of(cur) == mem.nil_node_id
 }
 
-fn (mut c Checker) jsx_type_mentions_param(t mem.TypeId, tp mem.TypeId, depth int, check_obj_props bool) bool {
+fn (mut c Checker) jsx_cond_branch_mentions_param(d &TypeData, is_true bool, tp mem.TypeId, depth int, check_obj_props bool) bool {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	if tmpl == mem.nil_type_id {
+		return true
+	}
+	if c.jsx_type_mentions_param(tmpl, tp, depth, check_obj_props) {
+		return true
+	}
+	if tm == nil_mapper_id {
+		return false
+	}
+	mut tbuf := [16]mem.TypeId{}
+	n := c.extract_mapper_targets(tm, unsafe { &tbuf[0] }, 0, 0)
+	if n < 0 {
+		return true
+	}
+	for i in 0 .. n {
+		if c.jsx_type_mentions_param(tbuf[i], tp, depth, check_obj_props) {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn (mut c Checker) jsx_type_mentions_param(t mem.TypeId, tp mem.TypeId, depth int, check_obj_props bool) bool {
 	if t == mem.nil_type_id || depth > 8 {
 		return false
 	}
@@ -3534,7 +3562,15 @@ fn (mut c Checker) jsx_type_mentions_param(t mem.TypeId, tp mem.TypeId, depth in
 		&& c.jsx_type_mentions_param(d.type1, tp, depth + 1, check_obj_props) {
 		return true
 	}
-	if d.kind == .conditional || d.kind == .mapped {
+	if d.kind == .conditional {
+		if c.jsx_cond_branch_mentions_param(d, true, tp, depth + 1, check_obj_props) {
+			return true
+		}
+		d_after := c.store.get(t)
+		if c.jsx_cond_branch_mentions_param(d_after, false, tp, depth + 1, check_obj_props) {
+			return true
+		}
+	} else if d.kind == .mapped {
 		ex := c.store.type_extra_of(d)
 		if ex.type2 != mem.nil_type_id
 			&& c.jsx_type_mentions_param(ex.type2, tp, depth + 1, check_obj_props) {
