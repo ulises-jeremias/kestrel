@@ -53,6 +53,24 @@ const jsx_l2_tag_ctx_prop = u64(0x13) << 56
 const jsx_l2_tag_merged = u64(0x14) << 56
 const jsx_l2_tag_lma = u64(0x15) << 56
 const jsx_l2_id_limit = u32(1) << 28
+const jsx_l2_lma_is_js = u64(1) << 54
+const jsx_l2_lma_id_limit = u32(1) << 27
+
+const jsx_lma_memo_is_js = u32(1)
+const jsx_lma_memo_seen = u32(2)
+const jsx_lma_memo_repeats = u32(4)
+const jsx_lma_memo_std_skip = u32(8)
+
+struct JsxLmaMemoSlot {
+mut:
+	ns_sym     u32
+	tag_ty     u32
+	raw_props  u32
+	result_ty  u32
+	inst_delta u32
+	rel_delta  u32
+	meta       u32
+}
 
 @[inline]
 fn (c &Checker) can_read_jsx_l2() bool {
@@ -120,8 +138,59 @@ mut:
 	ctx_props           [2048]JsxCtxPropSlot
 	attr_pass           [1024]JsxAttrPassSlot
 	attr_accept         [1024]JsxAttrAcceptSlot
-	comp_templates      [1024]JsxCompTemplateSlot
+	comp_templates      [4096]JsxCompTemplateSlot
 	intrinsic_templates [512]JsxIntrinsicTemplateSlot
+	lma_memo            [2048]JsxLmaMemoSlot
+	tag_managed_memo    [1024]u64
+}
+
+@[inline]
+fn (c &Checker) jsx_is_js_file() bool {
+	return !isnil(c.sf) && c.sf.is_js()
+}
+
+@[inline]
+fn (c &Checker) can_memo_jsx_lma() bool {
+	return c.instantiation_depth == 0 && c.infer_depth == 0
+		&& c.alias_expand_depth == 0 && c.sig_rel_depth == 0
+		&& c.resolving_members.count() == 0 && c.resolving_symbols.count() == 0
+		&& c.resolving_type_nodes.count() == 0 && c.active_alias_frames.len == 0
+		&& !c.suppress_errors && !c.is_part_worker
+}
+
+@[inline]
+fn jsx_lma_memo_hash(ns_sym u32, tag_ty u32, raw_props u32, is_js_bit u32) u64 {
+	return (u64(ns_sym) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(tag_ty) * u64(0xbf58_476d_1ce4_e5b9)) ^ (u64(raw_props) * u64(0x94d0_49bb_1331_11eb)) ^ (u64(is_js_bit) * u64(0x517c_c1b7_2722_0a95))
+}
+
+@[inline]
+fn (mut jm JsxManagedMemo) lma_memo_store(h u64, match_idx int, ns_sym u32, tag_ty u32, raw_props u32, result_ty u32, inst_delta u32, rel_delta u32, meta u32) {
+	mut dst_idx := match_idx
+	if dst_idx < 0 {
+		set_base := int((h >> 54) & 1023) * 2
+		s0 := jm.lma_memo[set_base]
+		s1 := jm.lma_memo[set_base + 1]
+		if (s0.meta & jsx_lma_memo_seen) == 0 {
+			dst_idx = set_base
+		} else if (s1.meta & jsx_lma_memo_seen) == 0 {
+			dst_idx = set_base + 1
+		} else if (s0.meta & jsx_lma_memo_repeats) == 0 {
+			dst_idx = set_base
+		} else if (s1.meta & jsx_lma_memo_repeats) == 0 {
+			dst_idx = set_base + 1
+		} else {
+			dst_idx = set_base + int((h >> 53) & 1)
+		}
+	}
+	jm.lma_memo[dst_idx] = JsxLmaMemoSlot{
+		ns_sym:     ns_sym
+		tag_ty:     tag_ty
+		raw_props:  raw_props
+		result_ty:  result_ty
+		inst_delta: inst_delta
+		rel_delta:  rel_delta
+		meta:       meta
+	}
 }
 
 @[inline]
@@ -928,6 +997,9 @@ fn (c &Checker) jsx_options_bits() u32 {
 	if c.env.options.react_namespace != '' {
 		b |= 1 << 6
 	}
+	if c.jsx_is_js_file() {
+		b |= 1 << 7
+	}
 	return b
 }
 
@@ -1140,6 +1212,10 @@ fn (mut c Checker) resolve_jsx_component_props_slow_body(tag_name mem.NodeId, ta
 	return c.store.any_type, mem.nil_signature_id, false, false, false, false
 }
 
+// Evaluates JSX.LibraryManagedAttributes<tag_ty, raw_props_type> with a
+// worker-local two-evaluation-stabilized ManagedMemo (keyed by
+// (ns, tag, attrs, is_js), mirroring ts-rattle's managed_memo.rs without
+// altering diagnostic/work counters) backed by the collision-free L2 0x15 cache.
 @[inline]
 fn (mut c Checker) apply_jsx_library_managed_attributes(jsx_ns_sym GlobalSymbolId, tag_ty mem.TypeId, raw_props_type mem.TypeId) mem.TypeId {
 	if jsx_ns_sym == nil_global_symbol_id || tag_ty == mem.nil_type_id
@@ -1148,24 +1224,60 @@ fn (mut c Checker) apply_jsx_library_managed_attributes(jsx_ns_sym GlobalSymbolI
 		|| (c.store.flags(tag_ty) & tf_any) != 0 {
 		return raw_props_type
 	}
+	is_js := c.jsx_is_js_file()
+	is_js_bit := if is_js { jsx_lma_memo_is_js } else { u32(0) }
+	can_memo := c.can_memo_jsx_lma()
+	ns_u32 := u32(jsx_ns_sym)
+	tag_u32 := u32(tag_ty)
+	raw_u32 := u32(raw_props_type)
+	mut mh := u64(0)
+	mut match_idx := -1
+	mut prev_result := u32(0)
+	mut prev_inst_delta := u32(0)
+	mut prev_rel_delta := u32(0)
+	mut jm := unsafe { &JsxManagedMemo(nil) }
+	if can_memo {
+		jm = c.ensure_jsx_managed_memo()
+		mh = jsx_lma_memo_hash(ns_u32, tag_u32, raw_u32, is_js_bit)
+		set_base := int((mh >> 54) & 1023) * 2
+		for wi in 0 .. 2 {
+			idx := set_base + wi
+			slot := unsafe { &jm.lma_memo[idx] }
+			if (slot.meta & jsx_lma_memo_seen) != 0 && slot.ns_sym == ns_u32
+				&& slot.tag_ty == tag_u32 && slot.raw_props == raw_u32
+				&& (slot.meta & jsx_lma_memo_is_js) == is_js_bit {
+				if (slot.meta & jsx_lma_memo_repeats) != 0 {
+					return mem.TypeId(slot.result_ty)
+				}
+				match_idx = idx
+				prev_result = slot.result_ty
+				prev_inst_delta = slot.inst_delta
+				prev_rel_delta = slot.rel_delta
+				break
+			}
+		}
+	}
 	if c.get_jsx_namespace_member_type_idx(4) == mem.nil_type_id {
 		return raw_props_type
 	}
-	l2_ok := c.can_read_jsx_l2() && u32(tag_ty) < jsx_l2_id_limit
-		&& u32(raw_props_type) < jsx_l2_id_limit
+	l2_ok := can_memo && c.can_read_jsx_l2() && tag_u32 < jsx_l2_lma_id_limit
+		&& raw_u32 < jsx_l2_lma_id_limit
 	l2_key := if l2_ok {
-		jsx_l2_tag_lma | (u64(u32(tag_ty)) << 28) | u64(u32(raw_props_type))
+		jsx_l2_tag_lma | (if is_js { jsx_l2_lma_is_js } else { u64(0) }) | (u64(tag_u32) << 27) | u64(raw_u32)
 	} else {
 		u64(0)
 	}
 	if l2_ok {
 		if cached_l2 := c.jsx_l2_get(l2_key) {
-			if u32(cached_l2 >> 32) == u32(jsx_ns_sym) {
-				return mem.TypeId(u32(cached_l2))
+			if u32(cached_l2 >> 32) == ns_u32 {
+				res_l2 := mem.TypeId(u32(cached_l2))
+				jm.lma_memo_store(mh, match_idx, ns_u32, tag_u32, raw_u32, u32(res_l2),
+					0, 0, is_js_bit | jsx_lma_memo_seen | jsx_lma_memo_repeats)
+				return res_l2
 			}
 		}
 	}
-	sym_key := u64(0x4_0000_0000) | u64(u32(jsx_ns_sym))
+	sym_key := u64(0x4_0000_0000) | u64(ns_u32)
 	mut lma_sym := nil_global_symbol_id
 	if cached_sym := c.jsx_attr_prop_cache.get(sym_key) {
 		lma_sym = GlobalSymbolId(u32(cached_sym) - 1)
@@ -1181,11 +1293,19 @@ fn (mut c Checker) apply_jsx_library_managed_attributes(jsx_ns_sym GlobalSymbolI
 	}
 	if c.jsx_lma_is_standard_react(jsx_ns_sym, lma_sym)
 		&& !c.jsx_tag_has_managed_props_member(tag_ty) {
+		if can_memo {
+			jm.lma_memo_store(mh, match_idx, ns_u32, tag_u32, raw_u32, raw_u32, 0, 0,
+				is_js_bit | jsx_lma_memo_seen | jsx_lma_memo_repeats | jsx_lma_memo_std_skip)
+		}
 		return raw_props_type
 	}
 	dseq0 := c.def_cycle_seq
 	cseq0 := c.rules.cycle_seq
 	lseq0 := c.rules.limit_seq
+	inst0 := c.local_inst_count
+	rel0 := c.rel_write_count
+	sup0 := c.suppressed_diag_hit
+	diag0 := c.file_diagnostics.len
 	mut args_buf := [tag_ty, raw_props_type]!
 	lma_res := c.instantiate_generic_type_alias(lma_sym, ptr_view(unsafe { &args_buf[0] }, 2))
 	if lma_res == mem.nil_type_id || lma_res == c.store.error_type
@@ -1202,9 +1322,30 @@ fn (mut c Checker) apply_jsx_library_managed_attributes(jsx_ns_sym GlobalSymbolI
 			return raw_props_type
 		}
 	}
-	if l2_ok && !c.suppress_errors && c.def_cycle_seq == dseq0
-		&& c.rules.cycle_seq == cseq0 && c.rules.limit_seq == lseq0 {
-		c.jsx_l2_put(l2_key, (u64(u32(jsx_ns_sym)) << 32) | u64(u32(lma_res)))
+	is_final := can_memo && !c.suppress_errors && c.suppressed_diag_hit == sup0
+		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cseq0
+		&& c.rules.limit_seq == lseq0 && c.file_diagnostics.len == diag0
+	if is_final {
+		inst_diff := c.local_inst_count - inst0
+		rel_diff := c.rel_write_count - rel0
+		if inst_diff <= u64(0xffff_ffff) && rel_diff <= u64(0xffff_ffff) {
+			inst_delta := u32(inst_diff)
+			rel_delta := u32(rel_diff)
+			res_u32 := u32(lma_res)
+			is_settled := (inst_delta == 0 && rel_delta == 0)
+				|| (match_idx >= 0 && prev_result == res_u32 && prev_inst_delta == inst_delta
+				&& prev_rel_delta == rel_delta)
+			meta := is_js_bit | jsx_lma_memo_seen | (if is_settled {
+				jsx_lma_memo_repeats
+			} else {
+				u32(0)
+			})
+			jm.lma_memo_store(mh, match_idx, ns_u32, tag_u32, raw_u32, res_u32,
+				inst_delta, rel_delta, meta)
+			if is_settled && l2_ok {
+				c.jsx_l2_put(l2_key, (u64(ns_u32) << 32) | u64(res_u32))
+			}
+		}
 	}
 	return lma_res
 }
@@ -1253,9 +1394,22 @@ fn (mut c Checker) jsx_type_checks_only_managed_members(ty mem.TypeId, dp_atom m
 		return false
 	}
 	tm := c.resolve_structured_type_members(ty)
-	return c.store.find_property_in_members(tm, dp_atom) != none
-		|| c.store.find_property_in_members(tm, pt_atom) != none
-		|| c.store.find_property_in_members(tm, tt_atom) != none
+	if p := c.store.find_property_in_members(tm, dp_atom) {
+		if !p.is_optional() {
+			return true
+		}
+	}
+	if p := c.store.find_property_in_members(tm, pt_atom) {
+		if !p.is_optional() {
+			return true
+		}
+	}
+	if p := c.store.find_property_in_members(tm, tt_atom) {
+		if !p.is_optional() {
+			return true
+		}
+	}
+	return false
 }
 
 fn (mut c Checker) jsx_lma_false_branch_is_identity(ty mem.TypeId, c_tp mem.TypeId, p_tp mem.TypeId, dp_atom mem.AtomId, pt_atom mem.AtomId, tt_atom mem.AtomId, depth int) bool {
@@ -1296,28 +1450,45 @@ fn (mut c Checker) jsx_lma_false_branch_is_identity(ty mem.TypeId, c_tp mem.Type
 	return false
 }
 
+fn (mut c Checker) jsx_lma_is_standard_react_sym(lma_sym GlobalSymbolId, depth int) bool {
+	if depth > 2 {
+		return false
+	}
+	d0 := c.env.symbol_decl_first(lma_sym) or { return false }
+	tp_list := c.get_type_parameters_of_declaration_in_file(d0.file_id, d0.node)
+	if tp_list.len != 2 {
+		return false
+	}
+	body := c.get_declared_type_of_symbol(lma_sym)
+	d := c.store.get(body)
+	if d.kind == .conditional && d.type0 == tp_list[0] {
+		dp_atom, pt_atom, tt_atom := c.jsx_managed_member_atoms()
+		ex := c.store.type_extra_of(d)
+		return c.jsx_type_checks_only_managed_members(d.type1, dp_atom, pt_atom, tt_atom)
+			&& c.jsx_lma_false_branch_is_identity(ex.type3, tp_list[0], tp_list[1],
+				dp_atom, pt_atom, tt_atom, 0)
+	}
+	if d.kind == .type_reference && d.type0 != mem.nil_type_id && d.scalar1 == 2 {
+		a0 := c.store.type_list_at(d.scalar0)
+		a1 := c.store.type_list_at(d.scalar0 + 1)
+		if a0 != tp_list[0] || a1 != tp_list[1] {
+			return false
+		}
+		td0 := c.store.get(d.type0)
+		if td0.symbol == nil_global_symbol_id {
+			return false
+		}
+		return c.jsx_lma_is_standard_react_sym(c.resolve_alias(td0.symbol), depth + 1)
+	}
+	return false
+}
+
 fn (mut c Checker) jsx_lma_is_standard_react(jsx_ns_sym GlobalSymbolId, lma_sym GlobalSymbolId) bool {
 	ckey := u64(0x5_0000_0000) | u64(u32(jsx_ns_sym))
 	if cached := c.jsx_attr_prop_cache.get(ckey) {
 		return u32(cached) == 1
 	}
-	mut is_std := false
-	if d0 := c.env.symbol_decl_first(lma_sym) {
-		tp_list := c.get_type_parameters_of_declaration_in_file(d0.file_id, d0.node)
-		if tp_list.len == 2 {
-			body := c.get_declared_type_of_symbol(lma_sym)
-			d := c.store.get(body)
-			if d.kind == .conditional && d.type0 == tp_list[0] {
-				dp_atom, pt_atom, tt_atom := c.jsx_managed_member_atoms()
-				ex := c.store.type_extra_of(d)
-				if c.jsx_type_checks_only_managed_members(d.type1, dp_atom, pt_atom, tt_atom)
-					&& c.jsx_lma_false_branch_is_identity(ex.type3, tp_list[0], tp_list[1],
-						dp_atom, pt_atom, tt_atom, 0) {
-					is_std = true
-				}
-			}
-		}
-	}
+	is_std := c.jsx_lma_is_standard_react_sym(lma_sym, 0)
 	c.jsx_attr_prop_cache.set(ckey, mem.AtomId(if is_std { 1 } else { 2 }))
 	return is_std
 }
@@ -1333,14 +1504,34 @@ fn (mut c Checker) jsx_tag_has_managed_props_member(tag_ty mem.TypeId) bool {
 	if (tf & (tf_object | tf_intersection)) == 0 {
 		return false
 	}
-	tm := c.resolve_structured_type_members(tag_ty)
-	if tm.props_len == 0 {
-		return false
+	tag_u32 := u32(tag_ty)
+	can_memo := c.can_memo_jsx_lma() && tag_u32 < (u32(1) << 30)
+	mut t_idx := 0
+	mut jm := unsafe { &JsxManagedMemo(nil) }
+	if can_memo {
+		jm = c.ensure_jsx_managed_memo()
+		t_idx = int(((u64(tag_u32) * u64(0x9e37_79b9_7f4a_7c15)) >> 54) & 1023)
+		entry := jm.tag_managed_memo[t_idx]
+		if entry != 0 && u32(entry >> 2) == tag_u32 {
+			return (entry & 2) != 0
+		}
 	}
-	dp_atom, pt_atom, tt_atom := c.jsx_managed_member_atoms()
-	return c.store.find_property_in_members(tm, dp_atom) != none
-		|| c.store.find_property_in_members(tm, pt_atom) != none
-		|| c.store.find_property_in_members(tm, tt_atom) != none
+	dseq0 := c.def_cycle_seq
+	cseq0 := c.rules.cycle_seq
+	lseq0 := c.rules.limit_seq
+	tm := c.resolve_structured_type_members(tag_ty)
+	mut has_m := false
+	if tm.props_len > 0 {
+		dp_atom, pt_atom, tt_atom := c.jsx_managed_member_atoms()
+		has_m = c.store.find_property_in_members(tm, dp_atom) != none
+			|| c.store.find_property_in_members(tm, pt_atom) != none
+			|| c.store.find_property_in_members(tm, tt_atom) != none
+	}
+	if can_memo && !c.suppress_errors && c.def_cycle_seq == dseq0
+		&& c.rules.cycle_seq == cseq0 && c.rules.limit_seq == lseq0 {
+		jm.tag_managed_memo[t_idx] = (u64(tag_u32) << 2) | (if has_m { u64(2) } else { u64(1) })
+	}
+	return has_m
 }
 
 @[inline]
@@ -1491,7 +1682,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			} else if ta_len <= 4 {
 				th := jsx_targs_hash(explicit_targs)
 				mut jm := c.ensure_jsx_managed_memo()
-				tidx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) ^ th ^ u64(u32(jsx_ns_sym))) >> 54) & 1023
+				tidx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) ^ th ^ u64(u32(jsx_ns_sym))) >> 52) & 4095
 				mut cs := unsafe { &jm.comp_templates[tidx] }
 				if (cs.flags & jsx_tpl_valid) != 0 && cs.tag_ty == u32(tag_ty)
 					&& cs.ta_len == u8(ta_len) && cs.targs_hash == th
@@ -1649,7 +1840,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 			props_type = c.store.any_type
 		} else {
 			mut jm := c.ensure_jsx_managed_memo()
-			tidx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) ^ u64(u32(jsx_ns_sym))) >> 54) & 1023
+			tidx := (((u64(u32(tag_ty)) * u64(0x9e37_79b9_7f4a_7c15)) ^ u64(u32(jsx_ns_sym))) >> 52) & 4095
 			mut cs := unsafe { &jm.comp_templates[tidx] }
 			if (cs.flags & jsx_tpl_valid) != 0 && cs.tag_ty == u32(tag_ty)
 				&& cs.ta_len == 0 && cs.jsx_ns_sym == u32(jsx_ns_sym)
@@ -1884,8 +2075,7 @@ fn (mut c Checker) check_jsx_opening_like_element(opening mem.NodeId, closing me
 		target_props := if !sfc_has_tp && managed_props_type != mem.nil_type_id {
 			managed_props_type
 		} else {
-			eff_pt := if has_lma
-				&& (!sfc_has_tp || c.jsx_tag_has_managed_props_member(comp_tag_ty)) {
+			eff_pt := if has_lma {
 				c.apply_jsx_library_managed_attributes(jsx_ns_sym, comp_tag_ty, props_type)
 			} else {
 				props_type
