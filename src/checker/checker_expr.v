@@ -3996,43 +3996,87 @@ fn (mut c Checker) upsert_property_info(mut props []PropertyInfo, p PropertyInfo
 	c.upsert_property_info_mode(mut props, p, false)
 }
 
+fn (mut c Checker) merge_method_signatures(sigs []mem.SignatureId, new_sigs []mem.SignatureId) mem.TypeId {
+	total_s := sigs.len + new_sigs.len
+	if total_s <= 8 {
+		mut s_sigs := [8]mem.SignatureId{}
+		mut sn := 0
+		for s in sigs {
+			mut dup := false
+			for j in 0 .. sn {
+				if s_sigs[j] == s {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				s_sigs[sn] = s
+				sn++
+			}
+		}
+		mut added := false
+		for s in new_sigs {
+			mut dup := false
+			for j in 0 .. sn {
+				if s_sigs[j] == s {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				s_sigs[sn] = s
+				sn++
+				added = true
+			}
+		}
+		if !added && sn == sigs.len {
+			return mem.nil_type_id
+		}
+		return c.create_anonymous_object_type(empty_view[PropertyInfo](),
+			ptr_view(unsafe { &s_sigs[0] }, sn), empty_view[mem.SignatureId](),
+			empty_view[IndexInfo](), of_anonymous)
+	}
+	mut m_sigs := []mem.SignatureId{cap: total_s}
+	mut seen := mem.new_flat_map_u32(total_s + 8)
+	for s in sigs {
+		if !seen.contains(u32(s)) {
+			seen.set(u32(s), 1)
+			m_sigs << s
+		}
+	}
+	mut added := false
+	for s in new_sigs {
+		if !seen.contains(u32(s)) {
+			seen.set(u32(s), 1)
+			m_sigs << s
+			added = true
+		}
+	}
+	seen.free()
+	if !added && m_sigs.len == sigs.len {
+		unsafe {
+			m_sigs.free()
+		}
+		return mem.nil_type_id
+	}
+	mty := c.create_anonymous_object_type(empty_view[PropertyInfo](), m_sigs,
+		empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_anonymous)
+	unsafe {
+		m_sigs.free()
+	}
+	return mty
+}
+
 fn (mut c Checker) upsert_property_info_mode(mut props []PropertyInfo, p PropertyInfo, merge_methods bool) {
 	for i in 0 .. props.len {
 		if props[i].name_atom == p.name_atom {
 			if merge_methods && props[i].is_method() && p.is_method() {
 				sigs := c.get_call_signatures_of_type(props[i].prop_type)
 				new_sigs := c.get_call_signatures_of_type(p.prop_type)
-				total_s := sigs.len + new_sigs.len
-				mut mty := mem.nil_type_id
-				if total_s <= 8 {
-					mut s_sigs := [8]mem.SignatureId{}
-					mut sn := 0
-					for s in sigs {
-						s_sigs[sn] = s
-						sn++
-					}
-					for s in new_sigs {
-						s_sigs[sn] = s
-						sn++
-					}
-					mty = c.create_anonymous_object_type(empty_view[PropertyInfo](),
-						ptr_view(unsafe { &s_sigs[0] }, sn), empty_view[mem.SignatureId](),
-						empty_view[IndexInfo](), of_anonymous)
-				} else {
-					mut m_sigs := []mem.SignatureId{cap: total_s}
-					for s in sigs {
-						m_sigs << s
-					}
-					for s in new_sigs {
-						m_sigs << s
-					}
-					mty = c.create_anonymous_object_type(empty_view[PropertyInfo](), m_sigs,
-						empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_anonymous)
-					unsafe {
-						m_sigs.free()
-					}
+				mty := c.merge_method_signatures(sigs, new_sigs)
+				if mty != mem.nil_type_id {
+					props[i] = c.store.with_prop_types(props[i], mty, mty)
 				}
-				props[i] = c.store.with_prop_types(props[i], mty, mty)
 				return
 			}
 			// Merge get + set accessor pair or cross-file mutable+readonly property
@@ -4080,37 +4124,10 @@ fn (mut c Checker) upsert_property_info_indexed(mut props []PropertyInfo, mut pr
 			if merge_methods && props[i].is_method() && p.is_method() {
 				sigs := c.get_call_signatures_of_type(props[i].prop_type)
 				new_sigs := c.get_call_signatures_of_type(p.prop_type)
-				total_s := sigs.len + new_sigs.len
-				mut mty := mem.nil_type_id
-				if total_s <= 8 {
-					mut s_sigs := [8]mem.SignatureId{}
-					mut sn := 0
-					for s in sigs {
-						s_sigs[sn] = s
-						sn++
-					}
-					for s in new_sigs {
-						s_sigs[sn] = s
-						sn++
-					}
-					mty = c.create_anonymous_object_type(empty_view[PropertyInfo](),
-						ptr_view(unsafe { &s_sigs[0] }, sn), empty_view[mem.SignatureId](),
-						empty_view[IndexInfo](), of_anonymous)
-				} else {
-					mut m_sigs := []mem.SignatureId{cap: total_s}
-					for s in sigs {
-						m_sigs << s
-					}
-					for s in new_sigs {
-						m_sigs << s
-					}
-					mty = c.create_anonymous_object_type(empty_view[PropertyInfo](), m_sigs,
-						empty_view[mem.SignatureId](), empty_view[IndexInfo](), of_anonymous)
-					unsafe {
-						m_sigs.free()
-					}
+				mty := c.merge_method_signatures(sigs, new_sigs)
+				if mty != mem.nil_type_id {
+					props[i] = c.store.with_prop_types(props[i], mty, mty)
 				}
-				props[i] = c.store.with_prop_types(props[i], mty, mty)
 				return prop_idx_active
 			}
 			if !props[i].is_method() && !p.is_method()

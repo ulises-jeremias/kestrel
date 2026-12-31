@@ -8479,6 +8479,7 @@ fn ovl_seen_insert_ptr(table &u32, mask u32, sig_id mem.SignatureId) bool {
 fn (mut c Checker) resolve_call_multi_sig_large_slow(expr mem.NodeId, sigs []mem.SignatureId, is_new bool, type_args []mem.TypeId, args []mem.NodeId, init_pre []mem.TypeId, synthetic_arg0 mem.TypeId) (mem.SignatureId, mem.TypeId) {
 	mut has_const_tp := false
 	mut cand_count := 0
+	mut unique_cand_count := 0
 	mut only_sig := mem.nil_signature_id
 	mut elig_mask := u64(0)
 	mut elig_hi_buf := [4]u64{}
@@ -8494,8 +8495,13 @@ fn (mut c Checker) resolve_call_multi_sig_large_slow(expr mem.NodeId, sigs []mem
 		has_rest_sd := (sd.flags & sig_has_rest_parameter) != 0
 		if eff_arg_max >= c.effective_sig_min_arg_count(sid, type_args, eff_arg_max)
 			&& (has_rest_sd || eff_arg_min <= int(sd.params_len)) {
+			if cand_count == 0 {
+				only_sig = sid
+				unique_cand_count = 1
+			} else if only_sig != sid {
+				unique_cand_count = 2
+			}
 			cand_count++
-			only_sig = sid
 			if s_idx < 64 {
 				elig_mask |= u64(1) << u32(s_idx)
 			} else {
@@ -8515,7 +8521,7 @@ fn (mut c Checker) resolve_call_multi_sig_large_slow(expr mem.NodeId, sigs []mem
 			}
 		}
 	}
-	if cand_count == 1 && only_sig != mem.nil_signature_id {
+	if unique_cand_count == 1 && only_sig != mem.nil_signature_id {
 		if elig_hi_heap.cap > 0 {
 			unsafe {
 				elig_hi_heap.free()
@@ -8694,6 +8700,16 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 	mut elig_mask := u64(0)
 	eff_arg_min, eff_arg_max := c.count_expanded_args_bounds(args)
 	for s_idx, sid in sigs {
+		mut dup_cand := false
+		for pi in 0 .. s_idx {
+			if sigs[pi] == sid {
+				dup_cand = true
+				break
+			}
+		}
+		if dup_cand {
+			continue
+		}
 		sd := c.store.get_sig(sid)
 		has_rest_sd := (sd.flags & sig_has_rest_parameter) != 0
 		if eff_arg_max >= c.effective_sig_min_arg_count(sid, type_args, eff_arg_max)
@@ -8756,19 +8772,6 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 		c.in_strict_overload_pass = has_any_arg && pass_idx == 0
 		for s_idx, sig_id in sigs {
 			if (elig_mask & (u64(1) << u32(s_idx))) == 0 {
-				continue
-			}
-			mut dup_sig := false
-			for pi in 0 .. s_idx {
-				if (elig_mask & (u64(1) << u32(pi))) == 0 {
-					continue
-				}
-				if sigs[pi] == sig_id {
-					dup_sig = true
-					break
-				}
-			}
-			if dup_sig {
 				continue
 			}
 			diag_mark := c.file_diagnostics.len
