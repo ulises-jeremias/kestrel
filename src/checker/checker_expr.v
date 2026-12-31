@@ -623,7 +623,9 @@ fn (mut c Checker) check_yield_expression(node mem.NodeId, contextual mem.TypeId
 					&& binder.is_async_function(c.sf, fn_node))
 			}
 			if is_active_collect {
-				c.collected_yields << c.get_yield_star_yielded_type(expr_ty)
+				y_ty, r_ty := c.get_yield_star_types(expr_ty)
+				c.collected_yields << y_ty
+				return r_ty
 			}
 			return c.get_yield_star_return_type(expr_ty)
 		}
@@ -12076,10 +12078,21 @@ fn (mut c Checker) unwrap_generator_return_type(ty mem.TypeId, is_async bool) me
 	return ty
 }
 
-fn (mut c Checker) get_yield_star_yielded_type(expr_ty mem.TypeId) mem.TypeId {
+pub fn (mut c Checker) get_yield_star_types(expr_ty mem.TypeId) (mem.TypeId, mem.TypeId) {
+	return c.get_yield_star_types_ex(expr_ty, true, true, 0)
+}
+
+fn (mut c Checker) get_yield_star_types_ex(expr_ty mem.TypeId, want_y bool, want_r bool, depth int) (mem.TypeId, mem.TypeId) {
 	if expr_ty == mem.nil_type_id || (c.store.flags(expr_ty) & tf_any) != 0 {
-		return c.store.any_type
+		return c.store.any_type, c.store.any_type
 	}
+	if depth > 16 {
+		return expr_ty, c.store.any_type
+	}
+	mut y_ty := expr_ty
+	mut r_ty := c.store.any_type
+	mut need_y := want_y
+	mut need_r := want_r
 	d := c.store.get(expr_ty)
 	if d.kind == .type_reference && d.type0 != mem.nil_type_id && d.scalar1 >= 1 {
 		t_sym := c.store.get(d.type0).symbol
@@ -12087,71 +12100,133 @@ fn (mut c Checker) get_yield_star_yielded_type(expr_ty mem.TypeId) mem.TypeId {
 			na := c.env.get_symbol_compact(t_sym).name_atom
 			if na == c.gen_atom || na == c.async_gen_atom || na == c.iter_if_atom
 				|| na == c.async_iter_if_atom || na == c.iter_obj_atom {
-				return c.store.type_list_at(d.scalar0)
+				if need_y {
+					y_ty = c.store.type_list_at(d.scalar0)
+					need_y = false
+				}
+				if need_r && d.scalar1 >= 2 {
+					r_ty = c.store.type_list_at(d.scalar0 + 1)
+					need_r = false
+				}
+				if !need_y && !need_r {
+					return y_ty, r_ty
+				}
 			}
 		}
 	}
 	for iter_atom in [c.async_iter_atom, c.iter_atom]! {
+		if !need_y && !need_r {
+			break
+		}
 		if iter_atom == mem.empty_atom_id {
 			continue
 		}
 		if prop := c.get_property_of_type(expr_ty, iter_atom) {
 			csigs := c.get_call_signatures_of_type(prop.prop_type)
 			mut zero_sig := mem.nil_signature_id
-			for cs in csigs {
-				if c.store.get_sig(cs).min_arg_count == 0 {
-					zero_sig = cs
-					break
+			if need_y {
+				for cs in csigs {
+					if c.store.get_sig(cs).min_arg_count == 0 {
+						zero_sig = cs
+						break
+					}
 				}
 			}
-			if zero_sig != mem.nil_signature_id {
+			first_sig := if need_r && csigs.len > 0 { csigs[0] } else { mem.nil_signature_id }
+			unsafe {
+				csigs.free()
+			}
+			if zero_sig != mem.nil_signature_id && first_sig != mem.nil_signature_id
+				&& zero_sig == first_sig {
 				gen_ty := c.get_sig_ret_type(zero_sig)
-				unsafe {
-					csigs.free()
-				}
 				if gen_ty != expr_ty && gen_ty != mem.nil_type_id {
-					return c.get_yield_star_yielded_type(gen_ty)
+					return c.get_yield_star_types_ex(gen_ty, true, true, depth + 1)
 				}
 			} else {
-				unsafe {
-					csigs.free()
+				if zero_sig != mem.nil_signature_id {
+					gen_ty := c.get_sig_ret_type(zero_sig)
+					if gen_ty != expr_ty && gen_ty != mem.nil_type_id {
+						ry, _ := c.get_yield_star_types_ex(gen_ty, true, false, depth + 1)
+						y_ty = ry
+						need_y = false
+						if !need_r {
+							return y_ty, r_ty
+						}
+					}
+				}
+				if first_sig != mem.nil_signature_id {
+					gen_r_ty := c.get_sig_ret_type(first_sig)
+					if gen_r_ty != expr_ty && gen_r_ty != mem.nil_type_id {
+						_, rr := c.get_yield_star_types_ex(gen_r_ty, false, true, depth + 1)
+						r_ty = rr
+						need_r = false
+						if !need_y {
+							return y_ty, r_ty
+						}
+					}
 				}
 			}
 		}
 	}
-	if c.next_atom != mem.empty_atom_id {
+	if (need_y || need_r) && c.next_atom != mem.empty_atom_id {
 		if next_prop := c.get_property_of_type(expr_ty, c.next_atom) {
 			nsigs := c.get_call_signatures_of_type(next_prop.prop_type)
 			if nsigs.len > 0 {
-				res_ty := c.unwrap_awaited_type(c.get_sig_ret_type(nsigs[0]))
+				ns0 := nsigs[0]
 				unsafe {
 					nsigs.free()
 				}
+				res_ty := c.unwrap_awaited_type(c.get_sig_ret_type(ns0))
 				if (c.store.flags(res_ty) & tf_union) != 0 {
 					rd := c.store.get(res_ty)
-					mut y_parts := []mem.TypeId{cap: int(rd.scalar1)}
+					mut s_y := [8]mem.TypeId{}
+					mut s_y_n := 0
+					mut h_y := if need_y && rd.scalar1 > 8 {
+						[]mem.TypeId{cap: int(rd.scalar1)}
+					} else {
+						empty_view[mem.TypeId]()
+					}
 					for ui in 0 .. rd.scalar1 {
 						m := c.store.type_list_at(rd.scalar0 + ui)
+						mut is_done_true := false
 						if dp := c.get_property_of_type(m, c.done_atom) {
-							if dp.prop_type != c.store.true_type
-								&& dp.prop_type != c.store.regular_true_type {
+							is_done_true = dp.prop_type == c.store.true_type
+								|| dp.prop_type == c.store.regular_true_type
+						}
+						if is_done_true {
+							if need_r {
 								if vp := c.get_property_of_type(m, c.value_atom) {
-									y_parts << vp.prop_type
+									r_ty = vp.prop_type
+									need_r = false
+									if !need_y {
+										break
+									}
 								}
 							}
-						} else if vp := c.get_property_of_type(m, c.value_atom) {
-							y_parts << vp.prop_type
+						} else if need_y {
+							if vp := c.get_property_of_type(m, c.value_atom) {
+								if rd.scalar1 <= 8 {
+									s_y[s_y_n] = vp.prop_type
+									s_y_n++
+								} else {
+									h_y << vp.prop_type
+								}
+							}
 						}
 					}
-					if y_parts.len > 0 {
-						res_y := c.get_union_type(y_parts)
-						unsafe {
-							y_parts.free()
+					if need_y {
+						if rd.scalar1 <= 8 {
+							if s_y_n > 0 {
+								y_ty = c.get_union_type(ptr_view(unsafe { &s_y[0] }, s_y_n))
+							}
+						} else {
+							if h_y.len > 0 {
+								y_ty = c.get_union_type(h_y)
+							}
+							unsafe {
+								h_y.free()
+							}
 						}
-						return res_y
-					}
-					unsafe {
-						y_parts.free()
 					}
 				}
 			} else {
@@ -12161,7 +12236,12 @@ fn (mut c Checker) get_yield_star_yielded_type(expr_ty mem.TypeId) mem.TypeId {
 			}
 		}
 	}
-	return expr_ty
+	return y_ty, r_ty
+}
+
+pub fn (mut c Checker) get_yield_star_yielded_type(expr_ty mem.TypeId) mem.TypeId {
+	y_ty, _ := c.get_yield_star_types_ex(expr_ty, true, false, 0)
+	return y_ty
 }
 
 fn (mut c Checker) collect_yield_types(node mem.NodeId, mut out []mem.TypeId) {
@@ -12267,51 +12347,9 @@ fn (mut c Checker) collect_yield_types(node mem.NodeId, mut out []mem.TypeId) {
 	}
 }
 
-fn (mut c Checker) get_yield_star_return_type(expr_ty mem.TypeId) mem.TypeId {
-	if expr_ty == mem.nil_type_id || (c.store.flags(expr_ty) & tf_any) != 0 {
-		return c.store.any_type
-	}
-	d := c.store.get(expr_ty)
-	if d.kind == .type_reference && d.type0 != mem.nil_type_id {
-		t_sym := c.store.get(d.type0).symbol
-		if t_sym != nil_global_symbol_id {
-			tname := c.atom_text(c.env.get_symbol_compact(t_sym).name_atom)
-			args := c.store.type_list_slice(d.scalar0, d.scalar1)
-			if tname in ['Generator', 'AsyncGenerator', 'Iterator', 'AsyncIterator', 'IteratorObject']
-				&& args.len >= 2 {
-				return args[1]
-			}
-		}
-	}
-	for iter_name in ['[Symbol.asyncIterator]', '[Symbol.iterator]'] {
-		if prop := c.get_property_of_type(expr_ty, c.intern_atom(iter_name)) {
-			csigs := c.get_call_signatures_of_type(prop.prop_type)
-			if csigs.len > 0 {
-				gen_ty := c.get_sig_ret_type(csigs[0])
-				if gen_ty != expr_ty && gen_ty != mem.nil_type_id {
-					return c.get_yield_star_return_type(gen_ty)
-				}
-			}
-		}
-	}
-	if next_prop := c.get_property_of_type(expr_ty, c.intern_atom('next')) {
-		nsigs := c.get_call_signatures_of_type(next_prop.prop_type)
-		if nsigs.len > 0 {
-			res_ty := c.unwrap_awaited_type(c.get_sig_ret_type(nsigs[0]))
-			if (c.store.flags(res_ty) & tf_union) != 0 {
-				for m in c.get_union_members(res_ty) {
-					if dp := c.get_property_of_type(m, c.intern_atom('done')) {
-						if dp.prop_type == c.store.true_type || dp.prop_type == c.store.regular_true_type {
-							if vp := c.get_property_of_type(m, c.intern_atom('value')) {
-								return vp.prop_type
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	return c.store.any_type
+pub fn (mut c Checker) get_yield_star_return_type(expr_ty mem.TypeId) mem.TypeId {
+	_, r_ty := c.get_yield_star_types_ex(expr_ty, false, true, 0)
+	return r_ty
 }
 
 fn (mut c Checker) collect_return_types(node mem.NodeId, mut out []mem.TypeId) {
@@ -13019,12 +13057,37 @@ fn (mut c Checker) get_property_post_rm_miss_slow(ty mem.TypeId, d_head &TypeDat
 			}
 		}
 	}
-	if rm.call_sigs_len > 0 || rm.ctor_sigs_len > 0 {
+	has_sigs := rm.call_sigs_len > 0 || rm.ctor_sigs_len > 0
+	can_check_obj := (f & (tf_null | tf_undefined | tf_void | tf_never)) == 0
+	if !has_sigs && !can_check_obj {
+		return none
+	}
+	bloom_ptr := if has_sigs && can_check_obj {
+		if c.augment_fn_ready && c.object_prop_ready {
+			&c.augment_all_bloom
+		} else {
+			unsafe { &[4]u64(nil) }
+		}
+	} else if has_sigs {
+		if c.augment_fn_ready {
+			&c.augment_fn_bloom
+		} else {
+			unsafe { &[4]u64(nil) }
+		}
+	} else if c.object_prop_ready {
+		&c.augment_obj_bloom
+	} else {
+		unsafe { &[4]u64(nil) }
+	}
+	if !isnil(bloom_ptr) && !augment_bloom_may_contain(bloom_ptr, atom) {
+		return none
+	}
+	if has_sigs {
 		if fn_prop := c.get_global_function_property(ty, atom) {
 			return fn_prop
 		}
 	}
-	if (f & (tf_null | tf_undefined | tf_void | tf_never)) == 0 {
+	if can_check_obj {
 		if obj_prop := c.get_global_object_property(atom) {
 			if c.global_object_ty != ty {
 				return obj_prop
@@ -13056,7 +13119,20 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 				|| (c.store.types.get_unchecked(u32(d_head.type0)).object_flags & of_alias_target) == 0)
 		if is_plain_obj || is_plain_tr {
 			rm := c.store.members.get_unchecked(existing_rm_id)
-			if prop := c.store.find_property_in_members(rm, atom) {
+			mut fp_res := ?PropertyInfo(none)
+			if rm.props_len <= 5 {
+				p_end := rm.props_start + rm.props_len
+				for pi := rm.props_start; pi < p_end; pi++ {
+					p := c.store.props.get_unchecked(pi)
+					if p.name_atom == atom {
+						fp_res = *p
+						break
+					}
+				}
+			} else {
+				fp_res = c.store.find_property_in_members(rm, atom)
+			}
+			if prop := fp_res {
 				if (is_plain_tr && d_head.scalar1 > 0)
 					|| (d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0) {
 					return prop
@@ -13199,7 +13275,20 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	} else {
 		c.resolve_structured_type_members(ty)
 	}
-	if prop := c.store.find_property_in_members(rm, atom) {
+	mut fp_res := ?PropertyInfo(none)
+	if rm.props_len <= 5 {
+		p_end := rm.props_start + rm.props_len
+		for pi := rm.props_start; pi < p_end; pi++ {
+			p := c.store.props.get_unchecked(pi)
+			if p.name_atom == atom {
+				fp_res = *p
+				break
+			}
+		}
+	} else {
+		fp_res = c.store.find_property_in_members(rm, atom)
+	}
+	if prop := fp_res {
 		if (d_head.kind == .type_reference && d_head.scalar1 > 0)
 			|| (d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0) {
 			return prop
@@ -13413,11 +13502,42 @@ fn (mut c Checker) is_fn_prop_atom(atom mem.AtomId) bool {
 	return false
 }
 
+@[inline]
+fn augment_bloom_hash(atom mem.AtomId) u64 {
+	mut h := u64(atom) * u64(0x9e37_79b9_7f4a_7c15)
+	h ^= h >> 32
+	return h
+}
+
+@[inline]
+fn augment_bloom_add(mut b [4]u64, atom mem.AtomId) {
+	h := augment_bloom_hash(atom)
+	b[(h >> 6) & 3] |= u64(1) << (h & 63)
+	b[(h >> 38) & 3] |= u64(1) << ((h >> 32) & 63)
+}
+
+@[inline]
+fn augment_bloom_may_contain(b &[4]u64, atom mem.AtomId) bool {
+	h := augment_bloom_hash(atom)
+	return (b[(h >> 6) & 3] & (u64(1) << (h & 63))) != 0
+		&& (b[(h >> 38) & 3] & (u64(1) << ((h >> 32) & 63))) != 0
+}
+
 @[noinline]
 fn (mut c Checker) get_global_object_property(atom mem.AtomId) ?PropertyInfo {
+	if c.object_prop_ready {
+		if !augment_bloom_may_contain(&c.augment_obj_bloom, atom) {
+			return none
+		}
+		if idx := c.object_prop_cache.get(u64(atom)) {
+			return *c.store.props.get(idx)
+		}
+		return none
+	}
 	if c.global_object_ty == mem.nil_type_id {
 		obj_sym := c.env.lookup_global('Object')
 		if obj_sym == nil_global_symbol_id {
+			c.object_prop_ready = true
 			return none
 		}
 		obj_ty := c.get_declared_type_of_symbol(obj_sym)
@@ -13426,12 +13546,6 @@ fn (mut c Checker) get_global_object_property(atom mem.AtomId) ?PropertyInfo {
 		}
 		c.global_object_ty = obj_ty
 	}
-	if c.object_prop_ready {
-		if idx := c.object_prop_cache.get(u64(atom)) {
-			return *c.store.props.get(idx)
-		}
-		return none
-	}
 	obj_rm := c.resolve_structured_type_members(c.global_object_ty)
 	if obj_rm.props_len > 0 && c.resolving_members.count() == 0 {
 		for i in 0 .. obj_rm.props_len {
@@ -13439,6 +13553,10 @@ fn (mut c Checker) get_global_object_property(atom mem.AtomId) ?PropertyInfo {
 			if !c.object_prop_cache.contains(u64(p.name_atom)) {
 				c.object_prop_cache.set(u64(p.name_atom), obj_rm.props_start + i)
 			}
+			augment_bloom_add(mut c.augment_obj_bloom, p.name_atom)
+		}
+		for wi in 0 .. 4 {
+			c.augment_all_bloom[wi] |= c.augment_obj_bloom[wi]
 		}
 		c.object_prop_ready = true
 		if idx := c.object_prop_cache.get(u64(atom)) {
@@ -13454,9 +13572,23 @@ fn (mut c Checker) get_global_object_property(atom mem.AtomId) ?PropertyInfo {
 
 @[noinline]
 fn (mut c Checker) get_global_function_property(ty mem.TypeId, atom mem.AtomId) ?PropertyInfo {
+	if c.augment_fn_ready {
+		if !augment_bloom_may_contain(&c.augment_fn_bloom, atom) {
+			return none
+		}
+		if c.global_function_ty == mem.nil_type_id || c.global_function_ty == ty {
+			return none
+		}
+		fn_rm := c.resolve_structured_type_members(c.global_function_ty)
+		if fn_prop := c.store.find_property_in_members(fn_rm, atom) {
+			return fn_prop
+		}
+		return none
+	}
 	if c.global_function_ty == mem.nil_type_id {
 		fn_sym := c.env.lookup_global('Function')
 		if fn_sym == nil_global_symbol_id {
+			c.augment_fn_ready = true
 			return none
 		}
 		fn_ty := c.get_declared_type_of_symbol(fn_sym)
@@ -13469,6 +13601,16 @@ fn (mut c Checker) get_global_function_property(ty mem.TypeId, atom mem.AtomId) 
 		return none
 	}
 	fn_rm := c.resolve_structured_type_members(c.global_function_ty)
+	if fn_rm.props_len > 0 && c.resolving_members.count() == 0 {
+		for i in 0 .. fn_rm.props_len {
+			p := c.store.props.get(fn_rm.props_start + i)
+			augment_bloom_add(mut c.augment_fn_bloom, p.name_atom)
+		}
+		for wi in 0 .. 4 {
+			c.augment_all_bloom[wi] |= c.augment_fn_bloom[wi]
+		}
+		c.augment_fn_ready = true
+	}
 	if fn_prop := c.store.find_property_in_members(fn_rm, atom) {
 		return fn_prop
 	}
