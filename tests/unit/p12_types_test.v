@@ -158,10 +158,23 @@ export const mBad: FixedMethod<boolean> = { x: "a", y: 123, z: 1, fn: <W>(w: W, 
 	res_fast := p12_check_files_pool([P12File{ name: 's3.ts', src: src }], opts, .fast, 4)
 	assert res_st.diagnostics.filter(it.code == 2322).len >= 4, 'ST diags: ${res_st.diagnostics}'
 	assert res_fast.diagnostics.filter(it.code == 2322).len >= 4, 'fast diags: ${res_fast.diagnostics}'
-	assert res_st.diagnostics.any(it.code == 2322 && it.message.contains('42') && it.message.contains('boolean'))
-	assert res_st.diagnostics.any(it.code == 2322 && it.message.contains('99') && it.message.contains('string'))
-	assert res_st.diagnostics.any(it.code == 2322 && it.message.contains('123') && it.message.contains('string'))
-	assert res_st.diagnostics.any(it.code == 2322 && it.message.contains('123') && it.message.contains('boolean'))
+	p1_pos := i32(src.index('p1: 42') or { panic('missing p1: 42') })
+	p0_pos := i32(src.index('p0: 99') or { panic('missing p0: 99') })
+	r_pos := i32(src.index('r: 123') or { panic('missing r: 123') })
+	y_pos := i32(src.index('y: 123') or { panic('missing y: 123') })
+	for label, diags in {
+		'ST':   res_st.diagnostics
+		'fast': res_fast.diagnostics
+	} {
+		assert diags.any(it.code == 2322 && it.start == p1_pos && it.length == 6
+			&& it.message.contains('number') && it.message.contains('boolean')), '${label} missing p1 TS2322 at ${p1_pos}:6: ${diags}'
+		assert diags.any(it.code == 2322 && it.start == p0_pos && it.length == 6
+			&& it.message.contains('number') && it.message.contains('string')), '${label} missing p0 TS2322 at ${p0_pos}:6: ${diags}'
+		assert diags.any(it.code == 2322 && it.start == r_pos && it.length == 6
+			&& it.message.contains('number') && it.message.contains('string')), '${label} missing r TS2322 at ${r_pos}:6: ${diags}'
+		assert diags.any(it.code == 2322 && it.start == y_pos && it.length == 6
+			&& it.message.contains('number') && it.message.contains('boolean')), '${label} missing y TS2322 at ${y_pos}:6: ${diags}'
+	}
 }
 
 fn test_p12_s3_explicit_64bit_bloom_collision() {

@@ -1,6 +1,7 @@
 module checker
 
 import ast
+import binder
 import diag
 import mem
 import strings
@@ -296,7 +297,7 @@ pub fn new_relation_cache_sized(is_shared bool, cap_pow2 int) RelationCache {
 }
 
 pub fn (mut rc RelationCache) init_l1(pow2_slots int) {
-	if !rc.shared || pow2_slots <= 0 {
+	if pow2_slots <= 0 {
 		return
 	}
 	eff_slots := if pow2_slots >= 256 && pow2_slots <= 2048 {
@@ -2164,9 +2165,56 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 					}
 				}
 			}
+			if c.env.options.es_module_interop == .ts_true && c.file_diagnostics.len > prev_diags
+				&& (code == 2345 || code == 2322) {
+				c.maybe_attach_es_module_interop_related(mut c.file_diagnostics[c.file_diagnostics.len - 1],
+					source, target, error_node)
+			}
 		}
 	}
 	return res != .false_
+}
+
+@[noinline]
+fn (mut c Checker) maybe_attach_es_module_interop_related(mut top diag.Diagnostic, source mem.TypeId, target mem.TypeId, error_node mem.NodeId) {
+	if error_node == mem.nil_node_id || isnil(c.sf) || c.sf.kind(error_node) != .identifier {
+		return
+	}
+	sd := c.store.types.get_unchecked(u32(source))
+	if (sd.flags & tf_object) == 0 {
+		return
+	}
+	sm := c.resolve_structured_type_members(source)
+	if sm.call_sigs_len > 0 || sm.ctor_sigs_len > 0 {
+		return
+	}
+	def_prop := c.store.find_property_in_members(sm, c.intern_atom('default')) or { return }
+	if !c.is_type_assignable_to(def_prop.prop_type, target) {
+		return
+	}
+	atom := c.sf.tree.identifier_atom(error_node)
+	sym_id := c.resolve_name_atom(error_node, atom, binder.sym_value | binder.sym_alias)
+	if sym_id == nil_global_symbol_id || !c.is_namespace_import_symbol(sym_id) {
+		return
+	}
+	d0 := c.env.symbol_decl_first(sym_id) or { return }
+	imp_sf := c.env.source_file(d0.file_id)
+	if isnil(imp_sf) {
+		return
+	}
+	mut imp_node := d0.node
+	for _ in 0 .. 4 {
+		if imp_node == mem.nil_node_id || imp_sf.kind(imp_node) == .import_declaration {
+			break
+		}
+		imp_node = imp_sf.tree.parent(imp_node)
+	}
+	if imp_node == mem.nil_node_id || imp_sf.kind(imp_node) != .import_declaration {
+		imp_node = d0.node
+	}
+	r := binder.get_error_range_for_node_cached(imp_sf, imp_node, mut c.err_text_cache)
+	dlen := if r.end > r.pos { r.end - r.pos } else { i32(0) }
+	top.related << diag.new_diagnostic_by_code(d0.file_id, imp_sf.file_name, r.pos, dlen, 7038)
 }
 
 pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, target mem.TypeId, error_node mem.NodeId, code u32) bool {
@@ -7831,6 +7879,13 @@ fn (mut c Checker) relate_structured_types(source mem.TypeId, target mem.TypeId,
 			c.resolve_structured_type_members(source)
 		}
 		if sm_t.call_sigs_len == 0 {
+			if state.error_node != mem.nil_node_id && state.error_chain.len == 0 {
+				state.push_error_frame(RelErrorFrame{
+					code:   2658
+					src_ty: source
+					sig_id: t_sig
+				})
+			}
 			return .false_
 		}
 		for si in 0 .. sm_t.call_sigs_len {
