@@ -4727,6 +4727,10 @@ fn emit_mem_trace_type_details(store &TypeStore) {
 	}
 	mut sig_lazy := 0
 	mut sig_inst := 0
+	mut dual_fn_sig := 0
+	mut fn_sig_lo := 0
+	mut fn_sig_hi := 0
+	fn_sig_lim := store.fn_types_by_sig.committed_items
 	n_s := store.signatures.count()
 	for si := u32(1); si < n_s; si++ {
 		sd := store.signatures.get(mem.SignatureId(si))
@@ -4735,6 +4739,20 @@ fn emit_mem_trace_type_details(store &TypeStore) {
 		}
 		if sd.target != mem.nil_signature_id {
 			sig_inst++
+		}
+		if u64(si) < fn_sig_lim {
+			w := unsafe { store.fn_types_by_sig.base[si] }
+			lo := u32(w) != 0
+			hi := u32(w >> 32) != 0
+			if lo {
+				fn_sig_lo++
+			}
+			if hi {
+				fn_sig_hi++
+			}
+			if lo && hi {
+				dual_fn_sig++
+			}
 		}
 	}
 	mut map_kinds := [6]int{}
@@ -4745,7 +4763,7 @@ fn emit_mem_trace_type_details(store &TypeStore) {
 			map_kinds[mk]++
 		}
 	}
-	eprintln('  anon_detail: uniq_mids=${anon_mids.len} fresh=${anon_fresh} node=${anon_node} p0=${anon_p0} p1=${anon_p1} p2_4=${anon_p2_4} p5+=${anon_p5p} calls=${anon_c1p} ix=${anon_ix} | single_inst=${single_inst} | sig_lazy=${sig_lazy} sig_with_tgt=${sig_inst} | mappers: smp=${map_kinds[0]} arr=${map_kinds[1]} mrg=${map_kinds[2]} fn=${map_kinds[3]}')
+	eprintln('  anon_detail: uniq_mids=${anon_mids.len} fresh=${anon_fresh} node=${anon_node} p0=${anon_p0} p1=${anon_p1} p2_4=${anon_p2_4} p5+=${anon_p5p} calls=${anon_c1p} ix=${anon_ix} | single_inst=${single_inst} | sig_lazy=${sig_lazy} sig_with_tgt=${sig_inst} dual_fn_sig=${dual_fn_sig}(lo=${fn_sig_lo},hi=${fn_sig_hi}) | mappers: smp=${map_kinds[0]} arr=${map_kinds[1]} mrg=${map_kinds[2]} fn=${map_kinds[3]}')
 	anon_mids.clear()
 }
 
@@ -4773,7 +4791,7 @@ fn emit_mem_trace_slab_and_caches(store &TypeStore, rels [5]RelationCache, share
 	} else {
 		0
 	}
-	eprintln('  shared_maps: ix=${store.shared_indexed_access.count()} smap=${store.shared_simple_mapper.count()} mmap=${store.shared_merged_mapper.count()} evmap=${store.shared_evaluated_mapped.count()} fn=${fn_cnt}')
+	eprintln('  shared_maps: ix=${store.shared_indexed_access.count()} fsmp=${store.fast_simple_mapper.count()} fmrg=${store.fast_merged_mapper.count()} evmap=${store.shared_evaluated_mapped.count()} fn=${fn_cnt}')
 	eprintln('  worker_entries: sym_links=${shared_state.w_sym_links} inst=${shared_state.w_inst_cache} sig_inst=${shared_state.w_sig_cache} prop=${shared_state.w_prop_cache} node_types=${shared_state.w_node_types} node_checks=${shared_state.w_node_checks} flow=${shared_state.w_flow_caches} other=${shared_state.w_other_caches}')
 }
 
