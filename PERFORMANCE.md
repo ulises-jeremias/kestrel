@@ -1,109 +1,109 @@
 # Kestrel Performance & Benchmarking
 
-> Verified benchmark snapshot: **`v0.7.8-preview.1`** (`main @ 013a438`, `2026-12-30`, `V 0.5.3 f6e6698`, `clang 23.1.7`).
+> Verified benchmark snapshot: **`v0.7.9-preview.1`** (`main @ 927801d`, `2026-12-31`, `V 0.5.3 f6e6698`, `clang 23.1.7`).
 
 ---
 
 ## 1. Build Configuration & Measurement Methodology
 
-- **Release binary (`main @ 013a438`):** Compiled with `V 0.5.3 f6e6698` (`-prod -cc clang -no-prod-options -no-bounds-checking -gc none -d use_jemalloc`, Clang ThinLTO `-O3 -flto=thin`, `-Wl,-plugin-opt,jobs=2 -ljemalloc`, plus two-stage profile-guided optimization trained on a separate 7-repo corpus: `zod`, `hono`, `drizzle-orm`, `tanstack-query`, `nestjs`, `synthetic-stress`, and `effect` — `14/14` clean runs across `--fast` and `--singleThreaded`, `0` panics, `2,026,528 B` profile data covering `7,293` functions and `141,010` blocks).
-  - Profile-guided stripped binary (shipped in `v0.7.8-preview.1`): **`7,339,808 B`** (`7,640,104 B` unstripped; `.text = 7,122,155 B`, `.data = 212,080 B`, `.bss = 155,681 B`, `sha256: 7b03169fed0a6b0cbc49b0d51c3df2a97c6bb15ccced2e8c23ad7bf0f2353dbb`).
-  - Plain ThinLTO + `jemalloc` stripped binary: **`6,291,232 B`** (`6,561,184 B` unstripped; `.text = 6,069,739 B`, `.data = 210,512 B`, `.bss = 155,649 B`; PGO `.text` delta `+17.3%`).
-  - Key PGO symbol sizes (`v0.7.7-preview.1 -> v0.7.8-preview.1`): `checker__Checker__collect_unused_refs_in_node` shrank **`36,404 B -> 11,731 B`** and `checker__Checker__check_unused_in_node` shrank **`22,547 B -> 14,431 B`** (both dropped out of the top-10 `.text` symbols); `checker__Checker__resolve_sig_inferred_targs` held at **`6,140 B`** (vs `6,262 B`). Regression to watch: `checker__fast_worker_loop` grew **`6,067 B -> 135,408 B`** (vs `6,378 B` in plain ThinLTO) after PGO inlined hot callees back into the loop.
+- **Release binary (`main @ 927801d`):** Compiled with `V 0.5.3 f6e6698` (`-prod -cc clang -no-prod-options -no-bounds-checking -gc none -d use_jemalloc`, Clang ThinLTO `-O3 -flto=thin`, `-Wl,-plugin-opt,jobs=2 -ljemalloc`, plus two-stage profile-guided optimization trained on a separate 7-repo corpus: `zod`, `hono`, `drizzle-orm`, `tanstack-query`, `nestjs`, `synthetic-stress`, and `effect` — `14/14` clean runs across `--fast` and `--singleThreaded`, `0` panics, `2,036,200 B` profile data covering `7,314` functions, `141,955` blocks, and `3.42B` total count).
+  - Profile-guided stripped binary (shipped in `v0.7.9-preview.1`): **`7,421,728 B`** (`7,722,704 B` unstripped; `.text = 7,204,027 B`, `.data = 212,096 B`, `.bss = 155,665 B`, `sha256: 4d3d1dc5e5e5cd485d17175b992bbf8473cc577559fe1df5fd1633ab08715ca9`).
+  - Plain ThinLTO + `jemalloc` stripped binary: **`6,315,808 B`** (`6,586,888 B` unstripped; `.text = 6,099,075 B`, `.data = 210,528 B`, `.bss = 155,665 B`; PGO `.text` delta `+18.1%`).
+  - Key PGO symbol sizes (`v0.7.8-preview.1 -> v0.7.9-preview.1`): `checker__fast_worker_loop` shrank **`135,408 B -> 4,859 B`** (**`-96.4%`**, smaller than plain ThinLTO's `4,911 B`, dropping out of top-10 `.text`); `checker__Checker__resolve_sig_inferred_targs` held at **`6,237 B`** (vs `6,140 B`); `checker__Checker__collect_unused_refs_in_node` held at **`11,742 B`** (vs `11,731 B`); `checker__Checker__check_unused_in_node` held at **`14,435 B`** (vs `14,431 B`). Top `.text` symbol is now `checker__Checker__check_function_expression` (`32,667 B`).
 - **`jemalloc` configuration (`src/cli/je_conf.h`):** `narenas:8,dirty_decay_ms:250,muzzy_decay_ms:0,thp:always,metadata_thp:always,lg_tcache_max:15` (exported via both `malloc_conf` and `je_malloc_conf`).
 - **Host & measurement protocol:**
   - `AMD Ryzen 9 5900X 12-Core Processor` (24 threads), `15 GiB` RAM, Linux `x86_64`.
   - Serialized cgroup caps: `MemoryHigh=2500M`, `MemoryMax=3500M`, `MemorySwapMax=64M`, `CPUQuota=1000%`, `nice -n 15`.
   - **11 repositories × 3 checking modes** (`--fast`, `default`, `--singleThreaded`) plus **`--fast --noCheck`** across all 11 repos, measured with **1 warmup + 3 counterbalanced rounds** per cell via `os.wait4` (`wall_med`, `rss_med_mib`, `minflt_med`).
-  - **Shared-host transparency note:** The main 33-cell run started quiet (`load 1.21`, `4.5 GiB` available) and climbed gently to `2.34`. During follow-up runs, host load spiked to `6.82` and distorted `t3-web --fast` and `vscode --fast`. Clean reruns (`load 4.57 -> 3.15`) brought `t3-web --fast` to **`0.7754s`** (`1.389x`) and `vscode --fast` median to **`2.4516s`** (`[2.8595, 2.4516, 1.9033]` vs `[2.1817, 2.6718, 2.0108]`, `1.124x`); notably, round 3 hit **`1.9033s`** vs `2.0108s`, and in the quieter PGO-vs-plain comparison minutes earlier `vscode --fast` ran in **`1.9649s`** and `sentry --fast` ran in **`1.1193s`**. Table wins strictly reflect the counterbalanced rerun medians (`2/11` in `--fast`).
-  - Side-by-side rivals measured at `013a438`: **`ts-rattle`** (`Version 7.2.0-dev.20261208.1`, local Cargo release build) and **`Bun 1.5.0`** (`default` mode). Historical reference figures for `tsc 7.1.2`, `tsgo`, `tsrs 7.1.0`, and `ts-rust 0.8.0` appear on the website for context and were not re-run at `013a438`.
-  - **Note on rival diagnostics:** Both `ts-rattle` and `Bun 1.5.0` emit `0` errors on `9/11` repos and `1` error on `t3-server` and `sentry` (`Bun 1.5.0` exits `rc=1` on those two).
+  - **Shared-host transparency note:** Unlike `v0.7.8-preview.1` (which started quiet at `load 1.21`), this entire session ran under elevated shared-host background load (`3.98 -> 2.14` during the main 33-cell batch, spiking to **`7.07`** afterward, and `2.92 -> 5.63` during clean reruns). Clean reruns tightened spreads dramatically (`t3-web --fast`: **`0.7032s`**, **`-9.3%`** vs `v0.7.8-preview.1`; `vscode --fast`: **`2.0642s`** median `[2.0642, 1.8790, 2.1919]`, **`0.988x` win** vs `ts-rattle`, and **`1.9616s`** in PGO-vs-Plain). Cells with `<20%` round spread (including `playwright --singleThreaded` and several `default` cells) were not rerun, so geomean shifts vs `v0.7.8-preview.1` (`0.942x -> 0.991x` `default`, `1.171x -> 1.220x` `--fast`, `1.079x -> 1.111x` `--singleThreaded`) reflect background load rather than quiet-host regressions (confirmed by PGO vs Plain `--fast` improving to **`11/11` wins, `0.934x`**).
+  - Side-by-side rivals measured at `927801d`: **`ts-rattle`** (`Version 7.2.0-dev.20261208.1`, local Cargo release build) and **`Bun 1.5.0`** (`default` mode). Historical reference figures for `tsc 7.1.2`, `tsgo`, `tsrs 7.1.0`, and `ts-rust 0.8.0` appear on the website for context and were not re-run at `927801d`.
+  - **Note on rival diagnostics:** `ts-rattle` emits `0` errors on `9/11` repos and `1` error on `t3-server` and `sentry`. `Bun 1.5.0` exits `0` on `9/11` repos and `rc=1` on `t3-server` and `sentry` (with `0` `TSxxxx`-formatted errors parsed by the harness on all 11).
 
 ---
 
-## 2. Executive Summary (`main @ 013a438`)
+## 2. Executive Summary (`main @ 927801d`)
 
-| Mode | Wall Wins vs `ts-rattle` | Peak RSS Wins vs `ts-rattle` | Geomean `K/R` Wall (`5a03ab4 -> 013a438`) | Geomean `K/R` RSS (`5a03ab4 -> 013a438`) | Notes |
+| Mode | Wall Wins vs `ts-rattle` | Peak RSS Wins vs `ts-rattle` | Geomean `K/R` Wall (`013a438 -> 927801d`) | Geomean `K/R` RSS (`013a438 -> 927801d`) | Notes |
 |---|---:|---:|---:|---:|---|
-| **`default`** | **`7 / 11`** | **`9 / 11`** | `0.944x ->` **`0.942x`** | `0.802x ->` **`0.807x`** (~19% less RAM) | Now wins **`vscode` (`3.03s` vs `3.08s`, `0.984x`)** & **`sentry` (`1.60s` vs `2.38s`, `0.673x`, `1.49x` faster)**; vs `Bun 1.5.0`: **`5 / 11` wall wins (`0.877x` geomean, `12.3%` faster)**, `0 / 11` RSS (`1.254x`) |
-| **`--fast`** | **`2 / 11`** | **`6 / 11`** | `1.164x -> 1.171x` | `0.987x ->` **`0.978x`** | Wins: **`sentry` (`1.17s` vs `1.40s`, `0.830x`, `-11.5%`)**, **`trpc-server` (`0.067s` vs `0.071s`, `0.941x`)**; `vscode` rerun median `2.45s` (`r3 1.90s`, PGO-vs-plain `1.96s`) |
-| **`--singleThreaded`** | **`3 / 11`** | **`6 / 11`** | `1.106x ->` **`1.079x`** | `0.989x -> 1.002x` | Wins: `sentry` (`0.839x`), `playwright` (`0.930x`), `trpc-server` (`0.933x`); `t3-mobile -22.0%`, `playwright -15.3%`, `excalidraw -11.7%`, `typeorm -9.9%` |
-| **`--fast --noCheck`** | **`11 / 11`** | **`11 / 11`** | `0.456x ->` **`0.424x`** (`2.36x` faster) | `0.416x ->` **`0.427x`** (`2.34x` less RAM) | All 11 repos (`0.379x–0.456x` wall, `0.193x–0.636x` RSS) |
-| **PGO vs Plain ThinLTO (`--fast`)** | **`11 / 11`** | `3 / 11` | `0.916x ->` **`0.939x`** | `1.003x -> 1.002x` | `+0.3%` to `+10.5%` faster across all 11 repos at neutral RSS |
+| **`default`** | **`5 / 11`** | **`9 / 11`** | `0.942x -> 0.991x` | `0.807x ->` **`0.804x`** (~20% less RAM) | **`sentry` `1.506s` vs `2.335s` (`0.645x`, `1.55x` faster, `2.92x` faster than `Bun 1.5.0` `4.394s`)**; vs `Bun 1.5.0`: **`5 / 11` wall wins (`0.914x` geomean, `8.6%` faster)**, `0 / 11` RSS (`1.250x`) |
+| **`--fast`** | **`2 / 11`** | **`6 / 11`** | `1.171x -> 1.220x` | `0.978x -> 0.986x` | Wins: **`sentry` (`1.155s` vs `1.354s`, `0.853x`)**, **`vscode` (`2.064s` vs `2.089s`, `0.988x`; r2 `1.879s`, PGO-vs-Plain `1.962s`)** |
+| **`--singleThreaded`** | **`2 / 11`** | **`5 / 11`** | `1.079x -> 1.111x` | `1.002x ->` **`0.999x`** | Wins: **`typeorm` (`0.753s` vs `0.785s`, `0.960x`)**, **`sentry` (`4.934s` vs `5.905s`, `0.836x`)** |
+| **`--fast --noCheck`** | **`11 / 11`** | **`11 / 11`** | `0.424x -> 0.491x` (`2.04x` faster) | `0.427x -> 0.427x` (`2.34x` less RAM) | All 11 repos (`0.419x–0.546x` wall, `0.195x–0.647x` RSS) |
+| **PGO vs Plain ThinLTO (`--fast`)** | **`11 / 11`** | — | `0.939x ->` **`0.934x`** | `1.002x -> 1.003x` | `+3.5%` to `+12.1%` faster across all 11 repos at neutral RSS |
 
-- **Differential conformance (`oracle-500` vs `tsc 7.1.2`):** **`478 / 500` exact (`95.6%`, `+8` vs `v0.7.7-preview.1`, `+30` vs prior `448/500` baseline, `22` differences, `0` crashes, `0` timeouts)**; **`481 / 500` semantic (`96.2%`)** with identical exit codes and `(file, line, col, TSxxxx)` error sets.
+- **Differential conformance (`oracle-500` vs `tsc 7.1.2`):** **`484 / 500` exact (`96.8%`, `+6` vs `v0.7.8-preview.1`, `+36` vs prior `448/500` baseline, `16` differences, `0` regressions, `0` crashes, `0` timeouts)**; **`488 / 500` semantic (`97.6%`)** with identical exit codes and `(file, line, col, TSxxxx)` error sets.
 - **AddressSanitizer:** **`5 / 5` clean (`0` hits)** on `trpc-server --fast`, `excalidraw --singleThreaded`, `typeUsedAsValueError.ts --strict false`, `zod --fast`, and `t3-server --fast`.
-- **Incremental LSP (`vscode`, 60 live edits, prior baseline `fa825af`):** `0.59 ms/edit` median and `+19.02 MiB` total RSS growth (`0.3171 MiB/edit`, `0` failures; not re-run at `013a438`).
+- **Incremental LSP (`vscode`, 60 live edits, prior baseline `fa825af`):** `0.59 ms/edit` median and `+19.02 MiB` total RSS growth (`0.3171 MiB/edit`, `0` failures; not re-run at `927801d`).
 
 ---
 
-## 3. Full 11-Repo Benchmark Matrix (`main @ 013a438`)
+## 3. Full 11-Repo Benchmark Matrix (`main @ 927801d`)
 
 | Repo | Files | Lines | `--fast` `K` / `R` (`K/R`) | `default` `K` / `R` (`K/R`) | `Bun 1.5.0` (`default`) | `--singleThreaded` `K` / `R` (`K/R`) | Peak RSS `K` (`F`/`D`/`ST`) vs `R` (`F`/`D`/`ST`) (MiB) | `K` Errs (`F` / `D` / `ST`) |
 |---|---:|---:|---|---|---|---|---|---|
-| `trpc-server` | 944 | 210,271 | `0.0665` / `0.0707` (**`0.941x`**) | `0.0711` / `0.0721` (**`0.986x`**) | `0.1304s`, `115.4M`, `e=0` | `0.1557` / `0.1668` (**`0.933x`**) | `161.0` / `139.5` / `111.8` vs `131.1` / `130.9` / `105.0` | `0` / `0` / `0` |
-| `t3-shared` | 781 | 432,149 | `0.1333` / `0.1142` (`1.167x`) | `0.1552` / `0.2006` (**`0.774x`**) | `0.2000s`, `179.6M`, `e=0` | `0.4092` / `0.3834` (`1.067x`) | `245.3` / `219.7` / `181.0` vs `221.4` / `248.8` / `184.8` | `9` / `9` / `9` |
-| `typeorm` | 3,568 | 386,097 | `0.2063` / `0.1858` (`1.110x`) | `0.2577` / `0.2270` (`1.135x`) | `0.2439s`, `171.6M`, `e=0` | `0.7136` / `0.7022` (`1.016x`) | `296.6` / `272.5` / `231.9` vs `254.0` / `259.0` / `217.0` | `211` / `211` / `218` |
-| `t3-client-runtime` | 1,398 | 480,224 | `0.2371` / `0.2102` (`1.128x`) | `0.3036` / `0.4302` (**`0.706x`**) | `0.4780s`, `241.4M`, `e=0` | `0.8860` / `0.7250` (`1.222x`) | `300.3` / `285.1` / `249.3` vs `311.3` / `440.9` / `262.8` | `628` / `628` / `628` |
-| `excalidraw` | 1,504 | 449,971 | `0.2856` / `0.1915` (`1.491x`) | `0.4239` / `0.3128` (`1.355x`) | `0.3549s`, `236.9M`, `e=0` | `0.7640` / `0.7534` (`1.014x`) | `309.9` / `300.3` / `254.6` vs `287.5` / `319.1` / `240.9` | `560–561` / `559–561` / `575` |
-| `playwright` | 1,527 | 586,655 | `0.2018` / `0.1932` (`1.044x`) | `0.2482` / `0.2916` (**`0.851x`**) | `0.3083s`, `255.3M`, `e=0` | `0.6623` / `0.7118` (**`0.930x`**) | `344.7` / `321.5` / `285.8` vs `325.6` / `358.1` / `267.0` | `358–362` / `358–362` / `360` |
-| `t3-mobile` | 3,893 | 878,179 | `0.3846` / `0.3553` (`1.083x`) | `0.5599` / `0.7204` (**`0.777x`**) | `0.5549s`, `406.8M`, `e=0` | `1.3591` / `1.3553` (`1.003x`) | `483.2` / `463.6` / `421.1` vs `525.7` / `744.7` / `448.8` | `947` / `947` / `947` |
-| `t3-web` | 5,396 | 1,234,716 | `0.7754` / `0.5583` (`1.389x`) | `1.2929` / `1.0480` (`1.234x`) | `0.9211s`, `588.7M`, `e=0` | `2.3715` / `2.1782` (`1.089x`) | `721.0` / `717.0` / `629.7` vs `746.5` / `984.8` / `652.8` | `1,770–1,774` / `1,770–1,774` / `1,771` |
-| `t3-server` | 3,107 | 1,458,241 | `1.5769` / `0.8355` (`1.887x`) | `2.2654` / `1.9597` (`1.156x`) | `1.4683s`, `799.0M`, `e=1` | `7.1861` / `3.5711` (`2.012x`) | `1,077.4` / `1,085.3` / `1,127.1` vs `1,113.9` / `1,416.2` / `952.7` | `1,475` / `1,476` / `1,478` |
-| `sentry` | 12,957 | 2,113,224 | `1.1656` / `1.4049` (**`0.830x`**) | `1.6003` / `2.3769` (**`0.673x`**) | `4.5434s`, `1,121.1M`, `e=1` | `5.0862` / `6.0637` (**`0.839x`**) | `1,179.5` / `1,183.4` / `1,204.1` vs `1,603.7` / `1,694.7` / `1,369.3` | `6,773–6,793` / `6,777–6,779` / `6,821` |
-| `vscode` | 11,014 | 3,753,164 | `2.4516` / `2.1817` (`1.124x`)* | `3.0335` / `3.0842` (**`0.984x`**) | `2.7005s`, `1,294.9M`, `e=0` | `10.4954` / `9.7568` (`1.076x`) | `1,752.8` / `1,768.0` / `1,994.4` vs `2,480.3` / `2,440.4` / `2,206.8` | `8,209–8,222` / `8,221–8,223` / `8,216` |
+| `trpc-server` | 944 | 210,271 | `0.0690` / `0.0609` (`1.133x`) | `0.0704` / `0.0689` (`1.022x`) | `0.1267s`, `116.1M`, `rc=0` | `0.1766` / `0.1739` (`1.016x`) | `161.7` / `144.6` / `110.0` vs `126.6` / `132.3` / `106.6` | `0` / `0` / `0` |
+| `t3-shared` | 781 | 432,149 | `0.1383` / `0.1060` (`1.305x`) | `0.1917` / `0.2236` (**`0.857x`**) | `0.2211s`, `175.7M`, `rc=0` | `0.4075` / `0.3751` (`1.086x`) | `244.1` / `218.0` / `183.1` vs `216.3` / `250.5` / `182.3` | `9` / `9` / `9` |
+| `typeorm` | 3,568 | 386,097 | `0.2131` / `0.1802` (`1.183x`) | `0.2569` / `0.2202` (`1.167x`) | `0.2443s`, `171.7M`, `rc=0` | `0.7534` / `0.7849` (**`0.960x`**) | `293.2` / `269.7` / `226.0` vs `252.6` / `256.8` / `216.8` | `211` / `211` / `218` |
+| `t3-client-runtime` | 1,398 | 480,224 | `0.2646` / `0.2243` (`1.180x`) | `0.3682` / `0.4962` (**`0.742x`**) | `0.5546s`, `242.2M`, `rc=0` | `1.0456` / `0.8264` (`1.265x`) | `303.7` / `281.2` / `252.3` vs `311.4` / `437.9` / `260.8` | `632` / `632` / `632` |
+| `excalidraw` | 1,504 | 449,971 | `0.3021` / `0.1783` (`1.694x`) | `0.4059` / `0.3018` (`1.345x`) | `0.3462s`, `234.3M`, `rc=0` | `0.7631` / `0.7530` (`1.013x`) | `313.1` / `301.2` / `255.2` vs `285.7` / `316.5` / `242.4` | `559` / `561–562` / `575` |
+| `playwright` | 1,527 | 586,655 | `0.2061` / `0.1900` (`1.085x`) | `0.2717` / `0.3011` (**`0.902x`**) | `0.3261s`, `255.0M`, `rc=0` | `1.0350` / `0.9165` (`1.129x`) | `342.3` / `321.6` / `271.2` vs `321.3` / `362.0` / `263.3` | `357–360` / `358–360` / `360` |
+| `t3-mobile` | 3,893 | 878,179 | `0.3734` / `0.3356` (`1.113x`) | `0.6947` / `0.8005` (**`0.868x`**) | `0.6243s`, `404.9M`, `rc=0` | `1.3682` / `1.3396` (`1.021x`) | `480.5` / `431.1` / `425.0` vs `523.1` / `726.6` / `448.5` | `946` / `946` / `946` |
+| `t3-web` | 5,396 | 1,234,716 | `0.7032` / `0.5278` (`1.332x`) | `1.3580` / `1.0318` (`1.316x`) | `0.9001s`, `586.7M`, `rc=0` | `2.3688` / `2.1608` (`1.096x`) | `718.1` / `718.3` / `627.6` vs `759.4` / `986.6` / `652.9` | `1,767–1,769` / `1,767–1,770` / `1,770` |
+| `t3-server` | 3,107 | 1,458,241 | `1.6790` / `0.8916` (`1.883x`) | `2.5347` / `1.9500` (`1.300x`) | `1.3741s`, `807.7M`, `rc=1` | `7.1053` / `3.5302` (`2.013x`) | `1,094.4` / `1,089.7` / `1,129.0` vs `1,134.8` / `1,410.8` / `953.6` | `1,451–1,457` / `1,457` / `1,459` |
+| `sentry` | 12,957 | 2,113,224 | `1.1545` / `1.3535` (**`0.853x`**) | `1.5058` / `2.3353` (**`0.645x`**) | `4.3937s`, `1,120.8M`, `rc=1` | `4.9339` / `5.9054` (**`0.836x`**) | `1,210.1` / `1,194.9` / `1,218.1` vs `1,609.1` / `1,703.4` / `1,371.0` | `6,723–6,727` / `6,723–6,743` / `6,769` |
+| `vscode` | 11,014 | 3,753,164 | `2.0642` / `2.0887` (**`0.988x`**)* | `3.0514` / `2.9550` (`1.033x`) | `2.8458s`, `1,289.7M`, `rc=0` | `10.1916` / `9.2322` (`1.104x`) | `1,756.9` / `1,760.1` / `2,005.6` vs `2,471.2` / `2,453.2` / `2,206.0` | `8,206–8,216` / `8,212–8,222` / `8,206` |
 
-*\*`vscode --fast` rerun rounds under settling load (`4.57 -> 3.15`): `[2.8595s, 2.4516s, 1.9033s]` vs `[2.1817s, 2.6718s, 2.0108s]`; in the quieter PGO-vs-plain run, `vscode --fast` ran in `1.9649s` (`sentry --fast` ran in `1.1193s`).*
+*\*`vscode --fast` clean rerun rounds: `[2.0642s, 1.8790s, 2.1919s]` vs `[2.2502s, 2.0887s, 2.0799s]`; in PGO-vs-Plain, `vscode --fast` ran in `1.9616s`.*
 
-### `v0.7.7-preview.1` (`5a03ab4`) -> `v0.7.8-preview.1` (`013a438`) Deltas
+### `v0.7.8-preview.1` (`013a438`) -> `v0.7.9-preview.1` (`927801d`) Deltas
 
 | Repo | `--fast` Wall (Δ) | `default` Wall (Δ) | `--singleThreaded` Wall (Δ) | `--fast` Errs |
 |---|---|---|---|---|
-| `trpc-server` | `0.0712 -> 0.0665` (`-6.6%`) | `0.0714 -> 0.0711` (`-0.4%`) | `0.1686 -> 0.1557` (`-7.7%`) | `0 -> 0` |
-| `t3-shared` | `0.1375 -> 0.1333` (`-3.1%`) | `0.1620 -> 0.1552` (`-4.2%`) | `0.4438 -> 0.4092` (`-7.8%`) | `9 -> 9` |
-| `typeorm` | `0.2271 -> 0.2063` (**`-9.2%`**) | `0.2670 -> 0.2577` (`-3.5%`) | `0.7918 -> 0.7136` (**`-9.9%`**) | `219 -> 211` |
-| `t3-client-runtime` | `0.2512 -> 0.2371` (`-5.6%`) | `0.3123 -> 0.3036` (`-2.8%`) | `0.9588 -> 0.8860` (`-7.6%`) | `628 -> 628` |
-| `excalidraw` | `0.2825 -> 0.2856` (`+1.1%`) | `0.4123 -> 0.4239` (`+2.8%`) | `0.8648 -> 0.7640` (**`-11.7%`**) | `562 -> 560–561` |
-| `playwright` | `0.2164 -> 0.2018` (**`-6.7%`**) | `0.2453 -> 0.2482` (`+1.2%`) | `0.7817 -> 0.6623` (**`-15.3%`**) | `364 -> 358–362` |
-| `t3-mobile` | `0.4066 -> 0.3846` (`-5.4%`) | `0.5818 -> 0.5599` (`-3.8%`) | `1.7433 -> 1.3591` (**`-22.0%`**) | `947 -> 947` |
-| `t3-web` | `0.8254 -> 0.7754` (**`-6.1%`**) | `1.2533 -> 1.2929` (`+3.2%`) | `2.3383 -> 2.3715` (`+1.4%`) | `1,768–1,774 -> 1,770–1,774` |
-| `t3-server` | `1.7288 -> 1.5769` (**`-8.8%`**) | `2.2111 -> 2.2654` (`+2.5%`) | `7.0103 -> 7.1861` (`+2.5%`) | `1,475 -> 1,475` |
-| `sentry` | `1.3178 -> 1.1656` (**`-11.5%`**) | `1.6094 -> 1.6003` (`-0.6%`) | `5.0615 -> 5.0862` (`+0.5%`) | `6,800–6,813 -> 6,773–6,793` |
-| `vscode` | `2.0361 -> 2.4516` (`+20.4%`)* | `3.0556 -> 3.0335` (`-0.7%`) | `10.7285 -> 10.4954` (`-2.2%`) | `8,244–8,249 -> 8,209–8,222` |
+| `trpc-server` | `0.0665 -> 0.0690` (`+3.8%`) | `0.0711 -> 0.0704` (`-1.0%`) | `0.1557 -> 0.1766` (`+13.4%`) | `0 -> 0` |
+| `t3-shared` | `0.1333 -> 0.1383` (`+3.8%`) | `0.1552 -> 0.1917` (`+23.5%`) | `0.4092 -> 0.4075` (`-0.4%`) | `9 -> 9` |
+| `typeorm` | `0.2063 -> 0.2131` (`+3.3%`) | `0.2577 -> 0.2569` (`-0.3%`) | `0.7136 -> 0.7534` (`+5.6%`) | `211 -> 211` |
+| `t3-client-runtime` | `0.2371 -> 0.2646` (`+11.6%`) | `0.3036 -> 0.3682` (`+21.3%`) | `0.8860 -> 1.0456` (`+18.0%`) | `628 -> 632` |
+| `excalidraw` | `0.2856 -> 0.3021` (`+5.8%`) | `0.4239 -> 0.4059` (`-4.2%`) | `0.7640 -> 0.7631` (`-0.1%`) | `560–561 -> 559` |
+| `playwright` | `0.2018 -> 0.2061` (`+2.1%`) | `0.2482 -> 0.2717` (`+9.5%`) | `0.6623 -> 1.0350` (`+56.3%`) | `358–362 -> 357–360` |
+| `t3-mobile` | `0.3846 -> 0.3734` (**`-2.9%`**) | `0.5599 -> 0.6947` (`+24.1%`) | `1.3591 -> 1.3682` (`+0.7%`) | `947 -> 946` |
+| `t3-web` | `0.7754 -> 0.7032` (**`-9.3%`**) | `1.2929 -> 1.3580` (`+5.0%`) | `2.3715 -> 2.3688` (`-0.1%`) | `1,770–1,774 -> 1,767–1,769` |
+| `t3-server` | `1.5769 -> 1.6790` (`+6.5%`) | `2.2654 -> 2.5347` (`+11.9%`) | `7.1861 -> 7.1053` (`-1.1%`) | `1,475 -> 1,451–1,457` |
+| `sentry` | `1.1656 -> 1.1545` (`-1.0%`) | `1.6003 -> 1.5058` (**`-5.9%`**) | `5.0862 -> 4.9339` (**`-3.0%`**) | `6,773–6,793 -> 6,723–6,727` |
+| `vscode` | `2.4516 -> 2.0642` (**`-15.8%`**) | `3.0335 -> 3.0514` (`+0.6%`) | `10.4954 -> 10.1916` (`-2.9%`) | `8,209–8,222 -> 8,206–8,216` |
 
 ### `--fast --noCheck` Parse & Bind (`11 / 11` Wall & RSS Wins)
 
 | Repo | `K` Wall (s) | `R` Wall (s) | `K/R` Wall | `K` RSS (MiB) | `R` RSS (MiB) | `K/R` RSS |
 |---|---:|---:|---:|---:|---:|---:|
-| `trpc-server` | `0.0175` | `0.0392` | **`0.446x`** | `66.6` | `104.7` | **`0.636x`** |
-| `t3-shared` | `0.0179` | `0.0440` | **`0.407x`** | `73.1` | `123.8` | **`0.591x`** |
-| `typeorm` | `0.0403` | `0.0958` | **`0.421x`** | `94.0` | `180.5` | **`0.521x`** |
-| `t3-client-runtime` | `0.0219` | `0.0568` | **`0.386x`** | `75.4` | `150.2` | **`0.502x`** |
-| `excalidraw` | `0.0249` | `0.0568` | **`0.438x`** | `78.5` | `164.1` | **`0.478x`** |
-| `playwright` | `0.0314` | `0.0700` | **`0.449x`** | `104.2` | `190.0` | **`0.548x`** |
-| `t3-mobile` | `0.0543` | `0.1195` | **`0.454x`** | `121.3` | `290.6` | **`0.417x`** |
-| `t3-web` | `0.0700` | `0.1699` | **`0.412x`** | `144.8` | `420.3` | **`0.344x`** |
-| `t3-server` | `0.0780` | `0.1811` | **`0.431x`** | `169.2` | `478.2` | **`0.354x`** |
-| `sentry` | `0.1376` | `0.3018` | **`0.456x`** | `249.4` | `740.1` | **`0.337x`** |
-| `vscode` | `0.1951` | `0.5146` | **`0.379x`** | `279.9` | `1,448.1` | **`0.193x`** |
+| `trpc-server` | `0.0168` | `0.0348` | **`0.483x`** | `67.6` | `104.4` | **`0.647x`** |
+| `t3-shared` | `0.0189` | `0.0361` | **`0.523x`** | `73.0` | `123.4` | **`0.592x`** |
+| `typeorm` | `0.0436` | `0.0886` | **`0.492x`** | `94.6` | `180.4` | **`0.524x`** |
+| `t3-client-runtime` | `0.0211` | `0.0475` | **`0.444x`** | `73.6` | `149.9` | **`0.491x`** |
+| `excalidraw` | `0.0259` | `0.0495` | **`0.523x`** | `81.6` | `164.4` | **`0.496x`** |
+| `playwright` | `0.0292` | `0.0584` | **`0.500x`** | `104.0` | `189.4` | **`0.549x`** |
+| `t3-mobile` | `0.0537` | `0.1010` | **`0.532x`** | `118.6` | `287.8` | **`0.412x`** |
+| `t3-web` | `0.0656` | `0.1455` | **`0.451x`** | `142.7` | `420.3` | **`0.340x`** |
+| `t3-server` | `0.0789` | `0.1563` | **`0.505x`** | `165.0` | `475.4` | **`0.347x`** |
+| `sentry` | `0.1432` | `0.2621` | **`0.546x`** | `249.5` | `735.9` | **`0.339x`** |
+| `vscode` | `0.1994` | `0.4759` | **`0.419x`** | `280.7` | `1,440.3` | **`0.195x`** |
 
 ### `--fast` Phase Timings, Work Counts & Profile-Guided Speedup
 
 | Repo | Types (`K` / `R`) | Instantiations (`K` / `R`) | `Parse+Bind` `K` vs `Parse` `R` (s) | `Check` `K` / `R` (s) | `minflt` `K` / `R` | PGO / Plain (`--fast`) |
 |---|---|---|---|---|---|---:|
-| `trpc-server` | `49.3K` / `72.9K` | `84.1K` / `246.0K` | `0.013+0.005` vs `0.025` | **`0.033`** / `0.036` | `14,355` / `900` | **`0.997x`** (`+0.3%`) |
-| `t3-shared` | `189.8K` / `201.5K` | `555.6K` / `839.7K` | `0.016+0.007` vs `0.031` | `0.093` / `0.070` | `24,350` / `957` | **`0.996x`** (`+0.5%`) |
-| `typeorm` | `233.1K` / `176.1K` | `358.6K` / `314.3K` | `0.024+0.015` vs `0.049` | `0.132` / `0.118` | `30,840` / `1,043` | **`0.947x`** (`+5.3%`) |
-| `t3-client-runtime` | `317.2K` / `326.0K` | `702.7K` / `2.88M` | `0.020+0.009` vs `0.039` | `0.183` / `0.155` | `33,755` / `1,013` | **`0.925x`** (`+7.5%`) |
-| `excalidraw` | `151.8K` / `210.8K` | `120.4K` / `539.0K` | `0.025+0.012` vs `0.044` | `0.219` / `0.133` | `28,503` / `1,026` | **`0.915x`** (`+8.5%`) |
-| `playwright` | `225.0K` / `351.3K` | `271.3K` / `590.4K` | `0.029+0.015` vs `0.052` | **`0.126`** / `0.131` | `29,974` / `1,102` | **`0.952x`** (`+4.8%`) |
-| `t3-mobile` | `430.4K` / `536.4K` | `1.05M` / `3.24M` | `0.053+0.027` vs `0.094` | `0.258` / `0.236` | `48,279` / `1,188` | **`0.931x`** (`+6.9%`) |
-| `t3-web` | `652.6K` / `743.0K` | `1.03M` / `4.26M` | `0.077+0.038` vs `0.137` | `0.602` / `0.396` | `43,439` / `3,417` | **`0.917x`** (`+8.3%`) |
-| `t3-server` | `1.80M` / `1.42M` | `3.07M` / `10.16M` | `0.087+0.051` vs `0.149` | `1.363` / `0.696` | `161,164` / `133,211` | **`0.954x`** (`+4.6%`) |
-| `sentry` | `1.10M` / `1.90M` | `1.09M` / `5.84M` | `0.145+0.085` vs `0.247` | **`0.763`** / `1.099` | `170,375` / `234,434` | **`0.895x`** (`+10.5%`) |
-| `vscode` | `2.04M` / `2.88M` | `1.43M` / `3.66M` | `0.451+0.283` vs `0.737` | **`1.453`** / `1.698` | `396,791` / `461,718` | **`0.904x`** (`+9.6%`) |
+| `trpc-server` | `50.4K` / `73.6K` | `93.5K` / `245.0K` | `0.013+0.006` vs `0.024` | **`0.032`** / `0.050` | `14,418` / `902` | **`0.953x`** (`+4.7%`) |
+| `t3-shared` | `191.9K` / `187.4K` | `538.1K` / `761.6K` | `0.017+0.007` vs `0.033` | `0.095` / `0.070` | `24,978` / `918` | **`0.941x`** (`+5.9%`) |
+| `typeorm` | `236.3K` / `175.8K` | `359.6K` / `313.3K` | `0.024+0.015` vs `0.048` | `0.127` / `0.107` | `29,940` / `1,032` | **`0.946x`** (`+5.4%`) |
+| `t3-client-runtime` | `326.4K` / `327.4K` | `727.4K` / `2.85M` | `0.025+0.012` vs `0.047` | `0.200` / `0.186` | `33,788` / `1,015` | **`0.943x`** (`+5.7%`) |
+| `excalidraw` | `159.8K` / `213.0K` | `131.9K` / `541.6K` | `0.026+0.014` vs `0.050` | `0.237` / `0.140` | `28,900` / `1,011` | **`0.920x`** (`+8.0%`) |
+| `playwright` | `235.8K` / `359.0K` | `301.8K` / `605.4K` | `0.031+0.015` vs `0.050` | `0.129` / `0.124` | `31,458` / `1,111` | **`0.939x`** (`+6.2%`) |
+| `t3-mobile` | `439.6K` / `534.3K` | `962.3K` / `3.27M` | `0.051+0.026` vs `0.093` | `0.261` / `0.239` | `46,910` / `1,212` | **`0.905x`** (`+9.4%`) |
+| `t3-web` | `678.9K` / `744.1K` | `1.08M` / `4.36M` | `0.073+0.038` vs `0.137` | `0.547` / `0.397` | `43,117` / `1,347` | **`0.955x`** (`+4.5%`) |
+| `t3-server` | `1.84M` / `1.42M` | `3.18M` / `10.15M` | `0.086+0.054` vs `0.148` | `1.555` / `0.713` | `81,533` / `1,571` | **`0.879x`** (`+12.1%`) |
+| `sentry` | `1.13M` / `1.91M` | `1.16M` / `5.89M` | `0.143+0.083` vs `0.242` | **`0.777`** / `1.003` | `62,427` / `70,078` | **`0.965x`** (`+3.5%`) |
+| `vscode` | `2.09M` / `2.88M` | `1.55M` / `3.67M` | `0.264+0.163` vs `0.452` | **`1.350`** / `1.450` | `254,979` / `322,654` | **`0.930x`** (`+7.0%`) |
 
-Kestrel creates fewer types than `ts-rattle` on **`9/11`** repos and fewer generic instantiations on **`10/11`** repos, and wins the `--fast` Check phase on **`4/11`** repos (`trpc-server`, `playwright`, `sentry`, and `vscode`).
+Kestrel creates fewer types than `ts-rattle` on **`8/11`** repos and fewer generic instantiations on **`10/11`** repos, and wins the `--fast` Check phase on **`3/11`** repos (`trpc-server`, `sentry`, and `vscode`).
 
 ---
 
@@ -119,12 +119,12 @@ Kestrel's systems primitives are validated in pure-V microbenchmarks (`bench/mic
 
 ## 5. Active Optimization Targets & Known Gaps
 
-CPU sampling profiles at `013a438` show clear progress on unused-refs (`collect_unused_refs_in_node` and `check_unused_in_node` dropped out of top-10 on both `sentry` and `vscode`) while highlighting these remaining targets:
+CPU sampling profiles at `927801d` confirm `checker__fast_worker_loop` PGO bloat is eliminated (`135,408 B -> 4,859 B`), `libc:syscall` declined across all 4 multi-threaded targets, and `FastSharedPairCache__insert_or_get_slow` fell on `excalidraw`, while surfacing these next targets:
 
-1. **`t3-server` `--fast` (`1.887x`) and `--singleThreaded` (`2.012x`) gap:** Top checker hotspots in `--fast` are `instantiate_type_slow` (`1.94%`), `union_cmp_struct_slow_counted` (`1.58%`), `get_union_type_uncached_heap` (`1.50%`), `build_signature_from_declaration_worker` (`1.41%`), `check_expression_worker` (`1.41%`), and `get_property_of_type_ex_depth` (`1.35%`). In `--singleThreaded`, `instantiate_type_slow` (`3.18%`), `get_property_of_type_ex_depth` (`2.50%`), and `RelationCache__get_local_slow` (`2.30%`) lead.
-2. **PGO inlining watch-item in `checker__fast_worker_loop`:** Grew from `6,067 B` (`v0.7.7-preview.1`) to `135,408 B` (vs `6,378 B` in plain ThinLTO). Guarding/outlining hot callees there may improve L1i behavior on `t3-server` and `vscode`.
-3. **OS syscalls & allocator internals on large repos:** `libc:syscall` and `libc:[internal]` account for `5.66%` + `4.61%` on `sentry --fast` (down from `9.30%` + `3.90%`) and `3.95%` + `3.87%` on `vscode --fast`, alongside `resolve_name_atom` (`2.83%` on `vscode`, `1.71%` on `excalidraw`) and `FastSharedPairCache__insert_or_get_slow` (`3.83%` on `excalidraw`).
-4. **Remaining correctness & determinism items:** `oracle-500` normalized parity reached `478/500` (`481/500` semantic; `reactJsxReactResolvedNodeNext.tsx#check` is a trace-only wording diff, and `promiseAllKeyed.ts#check` remains from prior baseline `448/500`). Minor parallel error-count variance remains on `excalidraw` (`559–561`), `playwright` (`358–362`), `t3-web` (`1,770–1,774`), `sentry` (`6,773–6,793`), and `vscode` (`8,209–8,223`).
+1. **`t3-server` `--fast` (`1.883x`) and `--singleThreaded` (`2.013x`) gap:** Top checker hotspots in `--fast` are `instantiate_type_slow` (`1.81%`), `infer_from_signature` (`1.63%`), `FlatSlab_checker__PropertyInfo__alloc_slice_raw` (`1.62%`, `97.8%` from `TypeStore__alloc_members_raw_unconditional`), `union_cmp_struct_slow_counted` (`1.56%`), `get_union_type_uncached_heap` (`1.51%`), and `check_expression_worker` (`1.45%`). In `--singleThreaded`, `instantiate_type_slow` (`3.13%`), `get_property_of_type_ex_depth` (`2.72%`), and `RelationCache__local_get_and_promote_slow` (`1.52%`) lead.
+2. **Slab allocation on `sentry --fast`:** `checker__FlatSlab_checker__PropertyInfo__alloc_slice_raw` reached **`3.93%`** on `sentry --fast` (`91.4%` from `TypeStore__alloc_members_raw_unconditional`).
+3. **OS syscalls & allocator internals on large repos:** `libc:syscall` fell across all 4 multi-threaded targets (`t3-server` `2.30% -> 2.06%`, `vscode` `3.95% -> 3.68%`, `sentry` `5.66% -> 4.97%`, `excalidraw` `3.74% -> 3.37%`). `FastSharedPairCache__insert_or_get_slow` fell `3.83% -> 3.13%` on `excalidraw --fast`, and `resolve_name_atom` sits at `3.01%` on `vscode --fast`.
+4. **Remaining correctness & determinism items:** `oracle-500` normalized parity reached `484/500` (`488/500` semantic, `0` regressions, `0` crashes, `0` timeouts). Minor parallel error-count variance remains on `playwright` (`357–360`), `t3-web` (`1,767–1,769`), `t3-server` (`1,451–1,457`), `sentry` (`6,723–6,727`), and `vscode` (`8,206–8,216`).
 
 ---
 

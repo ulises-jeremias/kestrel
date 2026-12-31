@@ -1,7 +1,7 @@
 # Kestrel TypeScript 7.x Compatibility & Verification
 
 > Target baseline: **TypeScript 7.x** (`tsc 7.1.2` / `typescript-go`).
-> Verified snapshot: **`v0.7.8-preview.1`** (`main @ 013a438`, `2026-12-30`, `V 0.5.3 f6e6698`).
+> Verified snapshot: **`v0.7.9-preview.1`** (`main @ 927801d`, `2026-12-31`, `V 0.5.3 f6e6698`).
 
 Kestrel implements TypeScript 7.x parsing, module resolution, type checking, emit, project builds, CLI behavior, and LSP/API tooling natively in V, bundling unmodified `lib/lib*.d.ts` declarations and `lib/loc/*.json.gz` localized diagnostic tables (see [NOTICE.md](NOTICE.md)).
 
@@ -35,44 +35,54 @@ Kestrel implements TypeScript 7.x parsing, module resolution, type checking, emi
 
 - **`--lsp --stdio` / `--lsp --pipe`:** `Content-Length`-framed JSON-RPC 2.0 server supporting incremental overlay edits, semantic/syntactic diagnostics, hover, go-to-definition, references, completions, signature help, document symbols, formatting, rename, and code actions.
 - **`--api --stdio` (and `--async --stdio`):** Length-framed MessagePack RPC (`--api`) or async JSON-RPC (`--api --async`) with `CallbackFS` virtual filesystem hooks for embedded tooling.
-- **Bounded memory lifetime (prior baseline `fa825af`, not re-run at `013a438`):** 60 consecutive live edits on `vscode` completed with `0` failures, `0.59 ms` median edit latency, and `+19.02 MiB` total RSS added (`0.3171 MiB/edit`).
+- **Bounded memory lifetime (prior baseline `fa825af`, not re-run at `927801d`):** 60 consecutive live edits on `vscode` completed with `0` failures, `0.59 ms` median edit latency, and `+19.02 MiB` total RSS added (`0.3171 MiB/edit`).
 
 ---
 
-## 4. Verified Conformance & Sanitizer Status (`main @ 013a438`)
+## 4. Verified Conformance & Sanitizer Status (`main @ 927801d`)
 
 | Check | Result | Scope & Details |
 |---|---|---|
-| **Differential conformance (`oracle-500` vs `tsc 7.1.2`)** | **`478 / 500` exact (`95.6%`)** | **`481 / 500` semantic (`96.2%`)**, `22` normalized diffs, **`0` crashes**, **`0` timeouts** across 500 sampled TypeScript compiler suites (`+8` vs `v0.7.7-preview.1`, `+30` vs prior `448 / 500` baseline) |
-| **`trpc-server` real-world check** | **`0` errors (3 / 3 modes)** | Matches `ts-rattle` (`0`) and `Bun 1.5.0` (`0`) across `--fast`, `default`, and `--singleThreaded` |
+| **Differential conformance (`oracle-500` vs `tsc 7.1.2`)** | **`484 / 500` exact (`96.8%`)** | **`488 / 500` semantic (`97.6%`)**, `16` normalized diffs, **`0` regressions**, **`0` crashes**, **`0` timeouts** across 500 sampled TypeScript compiler suites (`+6` vs `v0.7.8-preview.1`, `+36` vs prior `448 / 500` baseline) |
+| **`trpc-server` real-world check** | **`0` errors (3 / 3 modes)** | Matches `ts-rattle` (`0`) across `--fast`, `default`, and `--singleThreaded` |
 | **ASan memory-safety checks** | **`0` hits (5 / 5 checks)** | `clang` `-O0 -g -fsanitize=address -fno-omit-frame-pointer` (`detect_leaks=0:halt_on_error=1:symbolize=1`) on `trpc-server --fast` (`rc=0`), `excalidraw --singleThreaded` (`rc=2`), `typeUsedAsValueError.ts --strict false` (`rc=2`), `zod --fast` (`rc=2`), and `t3-server --fast` (`rc=2`) |
-| **Parse & Bind (`--fast --noCheck`)** | **`11 / 11` clean `rc=0`** | All 11 real-world repos finish cleanly in `0.0175s–0.1951s` (`66.6–279.9 MiB` RSS) |
-| **Separate profile training corpus** | **`14 / 14` clean exits** | `0` panics across `zod`, `hono`, `drizzle-orm`, `tanstack-query`, `nestjs`, `synthetic-stress`, and `effect` (`--fast` and `--singleThreaded`; `zod --fast` completes cleanly in `0.2213s` on the PGO binary, `-40.2%` vs `v0.7.7-preview.1`, and `zod --singleThreaded` in `1.4870s`) |
+| **Parse & Bind (`--fast --noCheck`)** | **`11 / 11` clean `rc=0`** | All 11 real-world repos finish cleanly in `0.0168s–0.1994s` (`67.6–280.7 MiB` RSS) |
+| **Separate profile training corpus** | **`14 / 14` clean exits** | `0` panics across `zod`, `hono`, `drizzle-orm`, `tanstack-query`, `nestjs`, `synthetic-stress`, and `effect` (`--fast` and `--singleThreaded`; `zod --fast` completes cleanly in `0.2140s` with **`1,464` errors, `-60` vs `v0.7.8-preview.1`**, and `zod --singleThreaded` in `1.6167s` with **`1,495` errors, `-45`**) |
 | **Upstream V toolchain alignment** | **`11 / 11` issues + `2` PRs landed** | All 11 compiler/stdlib issues reported while building Kestrel have landed in `V 0.5.3 f6e6698` (`0` open) |
 
-### Real-World Diagnostic Progress (`--fast`, `fa825af -> 013a438`)
+### Newly Fixed `oracle-500` Cases (`v0.7.8-preview.1 -> v0.7.9-preview.1`, `6` Fixed, `0` New)
 
-Every single repository in the 11-repo corpus improved or held on error count with `0` panics (`v0.7.7-preview.1` -> `v0.7.8-preview.1` also trimmed `typeorm`, `excalidraw`, `playwright`, `sentry`, and `vscode`):
+- `corpus/compiler/declarationEmitUnserializableTypes.ts#check`
+- `corpus/compiler/genericMappedTypeAsClause.ts#check`
+- `corpus/compiler/promiseAllKeyed.ts#check`
+- `corpus/compiler/widenedTypes.ts#check`
+- `corpus/conformance/controlFlow/controlFlowBindingPatternOrder.ts#check`
+- `corpus/conformance/es6/destructuring/destructuringArrayBindingPatternAndAssignment2.ts#check`
+
+### Real-World Diagnostic Progress (`--fast`, `fa825af -> 927801d`)
+
+Broad error reductions landed again with `0` panics across all 33 cells (`v0.7.8-preview.1 -> v0.7.9-preview.1` trimmed `excalidraw`, `playwright`, `t3-mobile`, `t3-web`, `t3-server`, `sentry`, `vscode`, and `zod`):
 
 - `trpc-server`: `0 -> 0`
 - `t3-shared`: `102 -> 9` (`TS18047: 6`, `TS2345: 1`, `TS2322: 1`, `TS2532: 1`)
-- `typeorm`: `220 -> 211` (`218` `--singleThreaded`, `-8` vs `v0.7.7-preview.1`)
-- `t3-client-runtime`: `1,091 -> 628`
-- `excalidraw`: `653 -> 560–561` (`575` `--singleThreaded`)
-- `playwright`: `378–382 -> 358–362` (`360` `--singleThreaded`)
-- `t3-mobile`: `1,164 -> 947` (all 3 modes)
-- `t3-web`: `2,050–2,059 -> 1,770–1,774` (`1,771` `--singleThreaded`)
-- `t3-server`: `3,854 -> 1,475` (`-2,379` errors; `1,478` `--singleThreaded`)
-- `sentry`: `6,993–7,006 -> 6,773–6,793` (`6,821` `--singleThreaded`, down from `6,800–6,813`)
-- `vscode`: `8,349–8,377 -> 8,209–8,222` (`8,216` `--singleThreaded`, down from `8,244–8,249`)
+- `typeorm`: `220 -> 211` (`218` `--singleThreaded`)
+- `t3-client-runtime`: `1,091 -> 632` (`+4` vs `628` at `v0.7.8-preview.1`)
+- `excalidraw`: `653 -> 559` (`561–562` `default`, `575` `--singleThreaded`)
+- `playwright`: `378–382 -> 357–360` (`360` `--singleThreaded`)
+- `t3-mobile`: `1,164 -> 946` (all 3 modes)
+- `t3-web`: `2,050–2,059 -> 1,767–1,769` (`1,770` `--singleThreaded`)
+- `t3-server`: `3,854 -> 1,451–1,457` (`-18` vs `v0.7.8-preview.1`; `1,459` `--singleThreaded`, `-19`)
+- `sentry`: `6,993–7,006 -> 6,723–6,727` (**`-48`** vs `v0.7.8-preview.1`; `6,769` `--singleThreaded`, **`-52`**)
+- `vscode`: `8,349–8,377 -> 8,206–8,216` (`8,206` `--singleThreaded`, `-10`)
+- `zod` (held-out verification repo): `1,524 -> 1,464` (**`-60`** vs `v0.7.8-preview.1`; `1,495` `--singleThreaded`, **`-45`**)
 
 ---
 
-## 5. Known Remaining Gaps (`main @ 013a438`)
+## 5. Known Remaining Gaps (`main @ 927801d`)
 
-- **Remaining `oracle-500` differences (`22 / 500` normalized, `19 / 500` semantic):** The 3 semantic-only diffs (identical exit codes and `(file, line, col, TSxxxx)` sets) are `reactJsxReactResolvedNodeNext.tsx#check` (only new diff vs `v0.7.7-preview.1`; trace-cache wording), `typesVersionsDeclarationEmit.multiFileBackReferenceToSelf.ts#check` (`'7.1.2'` vs `'7.2.0'` trace version string), and `controlFlowBindingPatternOrder.ts#check` (missing elaboration sub-lines). Remaining from prior baseline `448/500`: `corpus/compiler/promiseAllKeyed.ts#check` (1 extra `TS2339`), plus 18 corner-case differences in strict checking, error-code selection, and declaration/module-interop emit.
-- **Real-world diagnostic gaps:** Compared with `ts-rattle` and `Bun 1.5.0` (which emit `0` errors on `9/11` repos and `1` error on `t3-server` and `sentry`), Kestrel still reports diagnostics on `t3-shared` (`9`), `typeorm` (`211–218`), `playwright` (`358–362`), `excalidraw` (`559–575`), `t3-client-runtime` (`628`), `t3-mobile` (`947`), `t3-server` (`1,475–1,478`), `t3-web` (`1,770–1,774`), `sentry` (`6,773–6,821`), and `vscode` (`8,209–8,223`).
-- **Parallel error-count variance:** Repeated parallel runs show small variance on `excalidraw` (`559–561`), `playwright` (`358–362`), `t3-web` (`1,770–1,774`), `sentry` (`6,773–6,793`), and `vscode` (`8,209–8,223`).
+- **Remaining `oracle-500` differences (`16 / 500` normalized, `12 / 500` semantic):** The 4 semantic-only diffs (identical exit codes and `(file, line, col, TSxxxx)` error sets) are `esModuleInteropPrettyErrorRelatedInformation.ts#check`, `narrowingMutualSubtypes.ts#check`, plus trace-only `reactJsxReactResolvedNodeNext.tsx#check` and `typesVersionsDeclarationEmit.multiFileBackReferenceToSelf.ts#check`. The remaining 12 corner-case diffs cover strict checking, JS property/assignment inference, variance/recursion ordering, and `giant.ts`.
+- **Real-world diagnostic gaps:** Compared with `ts-rattle` (which emits `0` errors on `9/11` repos and `1` error on `t3-server` and `sentry`; `Bun 1.5.0` exits `0` on `9/11` and `rc=1` on `t3-server` and `sentry`), Kestrel still reports diagnostics on `t3-shared` (`9`), `typeorm` (`211–218`), `playwright` (`357–360`), `excalidraw` (`559–575`), `t3-client-runtime` (`632`), `t3-mobile` (`946`), `t3-server` (`1,451–1,459`), `t3-web` (`1,767–1,770`), `sentry` (`6,723–6,769`), and `vscode` (`8,206–8,222`).
+- **Parallel error-count variance:** Repeated parallel runs show small variance on `playwright` (`357–360`), `t3-web` (`1,767–1,769`), `t3-server` (`1,451–1,457`), `sentry` (`6,723–6,727`), and `vscode` (`8,206–8,216`).
 - **`TS2859` recursion-limit diagnostics:** `0` across `10/11` repos; `sentry` reports `41` across both `--fast` and `--singleThreaded`.
 
 ---
