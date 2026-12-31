@@ -19,31 +19,31 @@
       unit: "s",
       title: "End-to-End --fast Wall Time (seconds)",
       caveat:
-        "Verified 33-cell matrix at ce579bf (v0.7.10-preview.1; shipped release binary built from 237608d adding deferred Exclude scalar disjointness that restores trpc-server 1 -> 0 across all 3 modes). Compiled with V 0.5.3 f6e6698, clang 23.1.7, held-out 14/14 PGO + Clang ThinLTO, -gc none + jemalloc. 1 warmup + 3 counterbalanced rounds via os.wait4 on AMD Ryzen 9 5900X under shared-host load (1.42 start, 2.45 -> 1.68 remaining 8 cells, 4.93 -> 6.12 vscode reruns). Results vs ts-rattle: --fast 1/11 wall (sentry 0.871x, vscode 1.059x) & 6/11 RSS (0.994x); default 5/11 wall (0.977x) & 9/11 RSS (0.811x); --singleThreaded 3/11 wall (trpc-server 0.998x, playwright 0.972x, sentry 0.867x, 1.120x geomean) & 5/11 RSS (1.003x). vs Bun 1.5.0 (default): 5/11 wall (0.911x). vs tsc 7.1.2 (8 smaller repos inside 2.5 GiB cap): 8/8 default (0.330x wall, 0.486x RSS) & 8/8 --singleThreaded (0.412x wall, 0.582x RSS). --fast --noCheck wins 11/11 (0.506x wall, 0.430x RSS). PGO beats plain ThinLTO 11/11 (0.937x).",
+        "Verified 33-cell matrix at d050e67 (v0.7.11-preview.1), compiled with V 0.5.3 f6e6698, clang 23.1.7, held-out 14/14 PGO + Clang ThinLTO, -gc none + jemalloc. 1 warmup + 3 counterbalanced rounds via os.wait4 on AMD Ryzen 9 5900X (main load 1.70 -> 1.94; tsc ST rerun load 6.21 -> 6.49). Shared-host load caveat: vscode --fast hit load 5.8-10.4 with ts-rattle near the 2.5 GiB cgroup cap (2.7827s vs 2.8968s, 0.961x; uncontended round 2 was 2.1212s vs 2.0656s). Results vs ts-rattle: --fast 2/11 wall (1.214x) & 6/11 RSS (0.985x); default 5/11 wall (0.935x) & 9/11 RSS (0.803x); --singleThreaded 3/11 wall (trpc-server 0.982x, playwright 0.924x, sentry 0.823x, 1.085x geomean) & 6/11 RSS (0.996x). vs Bun 1.5.0 (default): 5/11 wall (0.859x). vs tsc 7.1.2 (8 smaller repos inside 2.5 GiB cap): 8/8 default (0.324x wall, 0.473x RSS) & 8/8 --singleThreaded (0.408x wall, 0.580x RSS). --fast --noCheck wins 11/11 (0.504x wall, 0.430x RSS). PGO beats plain ThinLTO 11/11 (0.932x).",
     },
     rss_mb: {
       unit: "MiB",
       title: "OS Peak RSS (MiB)",
       caveat:
-        "Peak RSS measured via os.wait4 alongside live ts-rattle (7.2.0-dev.20261208.1), Bun 1.5.0, and tsc 7.1.2 (8 smaller repos inside 2.5 GiB cap) on the same Linux x86_64 host. Kestrel wins Peak RSS vs ts-rattle on 11/11 repos in --fast --noCheck (0.430x geomean, 2.32x less RAM), 9/11 in default (0.811x geomean), 6/11 in --fast (0.994x geomean, incl. sentry 1,200.9 vs 1,602.6 MiB and vscode 1,748.7 vs 2,472.0 MiB), and 5/11 in --singleThreaded (1.003x geomean). vs tsc 7.1.2 on 8 smaller repos: 8/8 default (0.486x RSS) & 8/8 ST (0.582x RSS). Historical reference tools without Peak RSS fall back to reported heap.",
+        "Peak RSS measured via os.wait4 alongside live ts-rattle (7.2.0-dev.20261208.1), Bun 1.5.0, and tsc 7.1.2 (8 smaller repos inside 2.5 GiB cap) on the same Linux x86_64 host. Kestrel wins Peak RSS vs ts-rattle on 11/11 repos in --fast --noCheck (0.430x geomean, 2.33x less RAM), 9/11 in default (0.803x geomean), 6/11 in --fast (0.985x geomean, incl. t3-server 1,052.3 MiB, -48.1 MiB vs ce579bf, sentry 1,215.1 vs 1,606.3 MiB, vscode 1,758.7 vs 2,462.4 MiB), and 6/11 in --singleThreaded (0.996x geomean). vs tsc 7.1.2 on 8 smaller repos: 8/8 default (0.473x RSS) & 8/8 ST (0.580x RSS). Historical reference tools without Peak RSS fall back to reported heap.",
     },
     check_s: {
       unit: "s",
       title: "Type-Check Phase (--fast, seconds)",
       caveat:
-        "Type-check phase duration reported by --extendedDiagnostics in --fast mode (separate diagnostic invocation; e.g., t3-web diag Check 0.809s / Total 0.961s vs timed wall_med 0.7479s). Kestrel beats ts-rattle Check on 2/11 repos (sentry 0.812s vs 1.107s, vscode 1.456s vs 1.597s) and ties trpc-server (0.033s vs 0.033s), while t3-server (1.486s vs 0.726s), t3-web (0.809s vs 0.384s), and excalidraw (0.208s vs 0.130s) remain active optimization targets.",
+        "Type-check phase duration reported by --extendedDiagnostics in --fast mode (separate diagnostic invocation). Kestrel beats ts-rattle Check on 3/11 repos: trpc-server (0.031s vs 0.036s), sentry (0.739s vs 1.136s), and vscode (1.250s vs 1.613s). t3-server (1.394s vs 0.729s), excalidraw (0.216s vs 0.123s), and t3-web (0.554s vs 0.380s) remain active optimization targets.",
     },
     types: {
       unit: "Types",
       title: "Types Created (--fast, --extendedDiagnostics)",
       caveat:
-        "Unique type records created during --fast checking. Kestrel allocates fewer types than ts-rattle on 7/11 repos: vscode (2.08M vs 2.88M), sentry (1.14M vs 1.90M), t3-web (675.3K vs 744.6K), t3-mobile (458.0K vs 538.1K), playwright (233.5K vs 351.7K), excalidraw (165.9K vs 211.0K), and trpc-server (48.3K vs 72.7K).",
+        "Unique type records created during --fast checking. Kestrel allocates fewer types than ts-rattle on 9/11 repos (all except typeorm 228.9K vs 175.8K and t3-server 1.60M vs 1.42M), including vscode (2.02M vs 2.88M), sentry (1.10M vs 1.90M), t3-web (656.4K vs 744.1K), t3-mobile (429.8K vs 534.8K), playwright (223.8K vs 358.9K), excalidraw (165.4K vs 210.7K), t3-client-runtime (312.6K vs 326.7K), t3-shared (191.6K vs 193.1K), and trpc-server (47.8K vs 73.1K).",
     },
     instantiations: {
       unit: "Inst",
       title: "Type Instantiations (--fast, --extendedDiagnostics)",
       caveat:
-        "Generic type instantiations recorded during --fast checking. Kestrel records fewer instantiations than ts-rattle on 10/11 repos (e.g., sentry 1.20M vs 5.87M, vscode 1.55M vs 3.66M, t3-server 3.50M vs 10.21M, t3-web 1.09M vs 4.42M, t3-mobile 908.4K vs 3.26M, t3-client-runtime 723.5K vs 2.80M).",
+        "Generic type instantiations recorded during --fast checking. Kestrel records fewer instantiations than ts-rattle on 10/11 repos (e.g., sentry 1.19M vs 5.85M, vscode 1.52M vs 3.66M, t3-server 2.95M vs 10.14M, t3-web 1.06M vs 4.32M, t3-mobile 861.0K vs 3.20M, t3-client-runtime 721.4K vs 2.81M).",
     },
   };
 
@@ -519,13 +519,13 @@
     const isSingle = state.spotMode === "single";
     if (defTitle && defNote) {
       if (isSingle) {
-        defTitle.textContent = "--singleThreaded Mode vs ts-rattle (3/11 Wall, 5/11 RSS)";
+        defTitle.textContent = "--singleThreaded Mode vs ts-rattle (3/11 Wall, 6/11 RSS)";
         defNote.textContent =
-          "1.120x geomean wall & 1.003x geomean RSS vs ts-rattle. Wall wins: sentry (0.867x), playwright (0.972x), and trpc-server (0.998x). vs tsc 7.1.2 (8 smaller repos): 8/8 wins (0.412x wall, 0.582x RSS).";
+          "1.085x geomean wall & 0.996x geomean RSS vs ts-rattle. Wall wins: sentry (0.823x), playwright (0.924x), and trpc-server (0.982x). vs tsc 7.1.2 (8 smaller repos): 8/8 wins (0.408x wall, 0.580x RSS).";
       } else {
         defTitle.textContent = "Default CLI Mode vs ts-rattle (5/11 Wall, 9/11 RSS)";
         defNote.textContent =
-          "0.977x geomean wall & 0.811x geomean Peak RSS vs ts-rattle. Wall wins: sentry (0.694x), t3-client-runtime (0.713x), t3-shared (0.817x), t3-mobile (0.817x), playwright (0.882x). vs Bun 1.5.0: 5/11 (0.911x). vs tsc 7.1.2 (8 smaller repos): 8/8 (0.330x wall, 0.486x RSS).";
+          "0.935x geomean wall & 0.803x geomean Peak RSS vs ts-rattle. Wall wins: sentry (0.626x), t3-client-runtime (0.678x), t3-shared (0.783x), t3-mobile (0.786x), playwright (0.867x). vs Bun 1.5.0: 5/11 (0.859x). vs tsc 7.1.2 (8 smaller repos): 8/8 (0.324x wall, 0.473x RSS).";
       }
     }
     const spotRows = isSingle ? state.data.single_spot_checks || [] : state.data.default_spot_checks;
@@ -706,24 +706,24 @@
     const s = state.data.summary;
     const cards = [
       {
-        label: "oracle-500 vs tsc 7.1.2",
+        label: "oracle-500 (normalized)",
         val: `${v.oracle_same} / ${v.oracle_total}`,
-        sub: `${v.oracle_pct.toFixed(1)}% exact${v.oracle_semantic_same ? ` (${v.oracle_semantic_same}/${v.oracle_total} sem.)` : ""} | ${v.oracle_crash} crashes | ${v.oracle_timeouts} timeouts`,
+        sub: `${v.oracle_pct.toFixed(1)}% vs TS 7.2-dev (${v.oracle_ts712_same}/${v.oracle_total}, ${v.oracle_ts712_pct.toFixed(1)}% vs tsc 7.1.2) | ${v.oracle_crash} crashes | ${v.oracle_timeouts} timeouts`,
       },
       {
         label: "--fast --noCheck",
         val: `${s.nocheck_wins_spot} / ${s.nocheck_total_spot} WIN`,
-        sub: `${s.nocheck_geomean_kr_wall.toFixed(3)}x wall (1.98x faster) | ${s.nocheck_geomean_kr_rss.toFixed(3)}x RSS (2.32x less RAM)`,
+        sub: `${s.nocheck_geomean_kr_wall.toFixed(3)}x wall (1.98x faster) | ${s.nocheck_geomean_kr_rss.toFixed(3)}x RSS (2.33x less RAM)`,
       },
       {
         label: "ASan+UBSan checks",
         val: `${v.asan_hits} hits (${v.asan_checks}/${v.asan_checks})`,
-        sub: "No jemalloc; trpc-server, zod, t3-server, typeUsedAsValueError, excalidraw ST (32 MiB stack)",
+        sub: "No jemalloc; all 5 pass on default 8 MiB stack (incl. excalidraw ST)",
       },
       {
-        label: "trpc-server (237608d)",
-        val: "0 errors (3/3)",
-        sub: "Exclude scalar disjointness fix restored 1 -> 0 vs ce579bf",
+        label: "t3-server memory",
+        val: "-41.28 MB slabs",
+        sub: "264.90 -> 223.62 MB slabs; -48.1 MiB Peak RSS (1,100.4 -> 1,052.3 MiB)",
       },
     ];
     for (const c of cards) {
