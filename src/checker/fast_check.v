@@ -317,11 +317,11 @@ pub mut:
 }
 
 // ============================================================================
-// ResSymL2Slot: Per-worker 16K direct-mapped L2 symbol resolution cache
+// ResSymL2Slot: Per-worker 32K direct-mapped L2 symbol resolution cache
 // ============================================================================
 
-pub const res_sym_l2_slots = 16384
-pub const res_sym_l2_mask = u64(16383)
+pub const res_sym_l2_slots = 32768
+pub const res_sym_l2_mask = u64(32767)
 
 pub struct ResSymL2Slot {
 pub mut:
