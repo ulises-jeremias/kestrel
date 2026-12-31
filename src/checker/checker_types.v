@@ -1293,6 +1293,155 @@ fn (mut c Checker) check_cached_sym_expando(sym_id GlobalSymbolId, links SymbolL
 }
 
 @[noinline]
+fn (mut c Checker) is_namespace_import_symbol(sym_id GlobalSymbolId) bool {
+	if (c.env.symbol_flags(sym_id) & binder.sym_alias) == 0 {
+		return false
+	}
+	d0 := c.env.symbol_decl_first(sym_id) or { return false }
+	sf := c.env.source_file(d0.file_id)
+	if isnil(sf) {
+		return false
+	}
+	return sf.kind(d0.node) == .namespace_import
+}
+
+@[noinline]
+fn (mut c Checker) try_wrap_es_module_namespace_type(sym_id_in GlobalSymbolId, mod_sym GlobalSymbolId) mem.TypeId {
+	if c.env.options.es_module_interop != .ts_true || mod_sym == sym_id_in
+		|| !c.is_namespace_import_symbol(sym_id_in) {
+		return mem.nil_type_id
+	}
+	if links := c.symbol_links.get(u64(sym_id_in)) {
+		if links.resolved_type != mem.nil_type_id {
+			return links.resolved_type
+		}
+	}
+	eq_gid := c.env.get_export(mod_sym, c.export_eq_atom) or { return mem.nil_type_id }
+	eq_resolved := c.resolve_alias(eq_gid)
+	if eq_resolved == nil_global_symbol_id || eq_resolved == mod_sym {
+		return mem.nil_type_id
+	}
+	eq_ty := c.get_type_of_symbol(eq_resolved)
+	if eq_ty == mem.nil_type_id || eq_ty == c.store.error_type || eq_ty == c.store.resolving_type
+		|| (c.store.flags(eq_ty) & tf_any) != 0 {
+		return mem.nil_type_id
+	}
+	call_sigs := c.get_call_signatures_of_type(eq_ty)
+	ctor_sigs := c.get_construct_signatures_of_type(eq_ty)
+	if call_sigs.len == 0 && ctor_sigs.len == 0 {
+		return mem.nil_type_id
+	}
+	mut seen := mem.new_flat_map_u32(16)
+	defer {
+		seen.free()
+	}
+	mut props := []PropertyInfo{}
+	defer {
+		unsafe {
+			props.free()
+		}
+	}
+	c.collect_module_export_props(mod_sym, mut props, mut seen, 0)
+	if (c.store.flags(eq_ty) & tf_intersection) != 0 {
+		ed := c.store.get(eq_ty)
+		for i in 0 .. ed.scalar1 {
+			m := c.store.type_list_at(ed.scalar0 + i)
+			if (c.store.flags(m) & tf_object) != 0 {
+				rm := c.resolve_structured_type_members(m)
+				for pi in 0 .. rm.props_len {
+					c.upsert_property_info(mut props, c.store.prop_at(rm.props_start + pi))
+				}
+			}
+		}
+	} else if (c.store.flags(eq_ty) & tf_object) != 0 {
+		rm := c.resolve_structured_type_members(eq_ty)
+		for pi in 0 .. rm.props_len {
+			c.upsert_property_info(mut props, c.store.prop_at(rm.props_start + pi))
+		}
+	}
+	def_atom := c.intern_atom('default')
+	mut has_def := false
+	for p in props {
+		if p.name_atom == def_atom {
+			has_def = true
+			break
+		}
+	}
+	if !has_def {
+		props << new_property_info(def_atom, eq_ty)
+	}
+	wrapped := c.create_anonymous_object_type(props, []mem.SignatureId{}, []mem.SignatureId{},
+		[]IndexInfo{}, of_anonymous | of_members_resolved)
+	if !c.resolving_symbols.contains(u64(eq_resolved)) {
+		mut sl := c.symbol_links.get_or_default(u64(sym_id_in), SymbolLinks{})
+		sl.resolved_type = wrapped
+		c.symbol_links.set(u64(sym_id_in), sl)
+	}
+	return wrapped
+}
+
+fn (mut c Checker) is_cyclic_self_value_ref(sym_id GlobalSymbolId) bool {
+	sym := c.env.get_symbol_compact(sym_id)
+	name_atom := sym.name_atom
+	if name_atom == mem.empty_atom_id {
+		return false
+	}
+	d0 := c.env.symbol_decl_first(sym_id) or { return false }
+	prev_sf, prev_bf, prev_idx := c.enter_file(d0.file_id)
+	defer {
+		c.restore_file(prev_sf, prev_bf, prev_idx)
+	}
+	dk := c.sf.kind(d0.node)
+	mut body := mem.nil_node_id
+	if dk == .function_declaration {
+		body = c.sf.tree.body_of(d0.node)
+	} else if dk == .variable_declaration && c.sf.tree.type_of(d0.node) == mem.nil_node_id {
+		init_n := c.sf.tree.initializer_of(d0.node)
+		if init_n != mem.nil_node_id {
+			unw := binder.skip_parentheses(c.sf, init_n)
+			uk := c.sf.kind(unw)
+			if uk == .arrow_function || uk == .function_expression {
+				body = c.sf.tree.body_of(unw)
+			}
+		}
+	}
+	if body == mem.nil_node_id {
+		return false
+	}
+	mut expr := mem.nil_node_id
+	if c.sf.kind(body) == .block {
+		stmts := c.sf.tree.list_slice(c.sf.tree.statements_of(body))
+		if stmts.len == 1 && c.sf.kind(stmts[0]) == .return_statement {
+			expr = c.sf.tree.expression_of(stmts[0])
+		}
+	} else {
+		expr = body
+	}
+	if expr == mem.nil_node_id {
+		return false
+	}
+	unw_e := binder.skip_parentheses(c.sf, expr)
+	return c.sf.kind(unw_e) == .identifier && c.sf.tree.identifier_text(unw_e) == c.atom_text(name_atom)
+}
+
+fn (mut c Checker) has_deferred_return_fn_expr(start_fn_len int) bool {
+	for fn_idx in start_fn_len .. c.active_fn_expr_nodes.len {
+		fn_entry := c.active_fn_expr_nodes[fn_idx]
+		fn_fid := mem.FileId(fn_entry >> 32)
+		fn_node := mem.NodeId(u32(fn_entry))
+		prev_sf, prev_bf, prev_idx := c.enter_file(fn_fid)
+		par := c.sf.tree.parent(fn_node)
+		is_def := par != mem.nil_node_id
+			&& c.sf.kind(par) in [.property_assignment, .return_statement]
+		c.restore_file(prev_sf, prev_bf, prev_idx)
+		if is_def {
+			return true
+		}
+	}
+	return false
+}
+
+@[noinline]
 fn (mut c Checker) handle_cyclic_symbol_resolution(sym_id GlobalSymbolId) mem.TypeId {
 	if ctid := c.active_class_ctors.get(u64(sym_id)) {
 		return ctid
@@ -1300,7 +1449,19 @@ fn (mut c Checker) handle_cyclic_symbol_resolution(sym_id GlobalSymbolId) mem.Ty
 	c.rules.note_cycle()
 	c.note_non_rel_cycle()
 	if c.no_implicit_any() && c.in_return_expr {
+		if c.is_cyclic_self_value_ref(sym_id) {
+			return c.store.any_type
+		}
+		start_fn_len := int(c.resolving_symbols.get_or_default(u64(sym_id), u8(if c.active_fn_expr_nodes.len > 255 {
+			255
+		} else {
+			c.active_fn_expr_nodes.len
+		})))
 		if err_node := c.inferring_return_syms.get(u64(sym_id)) {
+			if start_fn_len < c.active_fn_expr_nodes.len
+				&& c.has_deferred_return_fn_expr(start_fn_len) {
+				return c.store.any_type
+			}
 			if !c.cyclic_return_hit.contains(u64(sym_id)) {
 				c.cyclic_return_hit.set(u64(sym_id), 1)
 				sym := c.env.get_symbol_compact(sym_id)
@@ -1313,11 +1474,6 @@ fn (mut c Checker) handle_cyclic_symbol_resolution(sym_id GlobalSymbolId) mem.Ty
 				}
 			}
 		}
-		start_fn_len := int(c.resolving_symbols.get_or_default(u64(sym_id), u8(if c.active_fn_expr_nodes.len > 255 {
-			255
-		} else {
-			c.active_fn_expr_nodes.len
-		})))
 		for fn_idx in start_fn_len .. c.active_fn_expr_nodes.len {
 			fn_entry := c.active_fn_expr_nodes[fn_idx]
 			if !c.cyclic_fn_expr_hit.contains(fn_entry) {
@@ -1342,6 +1498,12 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	sym_id := c.resolve_alias(sym_id_in)
 	if sym_id == nil_global_symbol_id {
 		return c.store.error_type
+	}
+	if sym_id != sym_id_in && c.env.options.es_module_interop == .ts_true {
+		wrapped_ns := c.try_wrap_es_module_namespace_type(sym_id_in, sym_id)
+		if wrapped_ns != mem.nil_type_id {
+			return wrapped_ns
+		}
 	}
 	if links := c.symbol_links.get(u64(sym_id)) {
 		if links.resolved_type != mem.nil_type_id {
@@ -4017,7 +4179,11 @@ fn (mut c Checker) get_type_from_type_query_node(node mem.NodeId) mem.TypeId {
 			}
 		} else if c.sf.kind(expr_name) == .identifier
 			&& c.sf.tree.identifier_text(expr_name) == 'undefined' {
-			base_ty = c.store.undefined_type
+			base_ty = if c.strict_null_checks() {
+				c.store.undefined_type
+			} else {
+				c.store.any_type
+			}
 		}
 		if base_ty == mem.nil_type_id {
 			name_txt := binder.declaration_name_to_string(c.sf, expr_name)
@@ -4031,6 +4197,9 @@ fn (mut c Checker) get_type_from_type_query_node(node mem.NodeId) mem.TypeId {
 		}
 	} else {
 		base_ty = c.get_type_of_symbol(sym_id)
+	}
+	if !c.strict_null_checks() && base_ty == c.store.undefined_type {
+		base_ty = c.store.any_type
 	}
 	if ta_nodes.len > 0 {
 		tv := if ta_nodes.len <= 8 {
@@ -11059,6 +11228,418 @@ fn (c &Checker) tuple_tp_mask_slow(start u32, len u32, depth int, ring &UnionCal
 	return acc, exact
 }
 
+@[direct_array_access]
+fn (c &Checker) mapper_targets_tp_mask_excl(m MapperId, excl &mem.TypeId, excl_n int, depth int, ring &UnionCallRing) (u64, bool) {
+	if m == nil_mapper_id {
+		return u64(0), true
+	}
+	if depth > 3 {
+		return ~u64(0), false
+	}
+	md := c.store.mappers.get(u32(m))
+	if md.kind == .simple {
+		return c.compute_type_tp_mask_excl(md.target(), excl, excl_n, depth + 1, ring)
+	}
+	if md.kind == .array {
+		ln := md.list_len()
+		st_i := md.list_start()
+		p_ptr := c.store.mapper_pairs.view_ptr(st_i, ln)
+		mut acc := u64(0)
+		mut exact := true
+		if !isnil(p_ptr) {
+			for i in 0 .. int(ln) {
+				tm, tex := c.compute_type_tp_mask_excl(unsafe { p_ptr[i].target }, excl,
+					excl_n, depth + 1, ring)
+				acc |= tm
+				if !tex {
+					exact = false
+				}
+				if acc == ~u64(0) {
+					return ~u64(0), exact
+				}
+			}
+			return acc, exact
+		}
+		for i in 0 .. ln {
+			tm, tex := c.compute_type_tp_mask_excl(c.store.mapper_pairs.get(st_i + i).target,
+				excl, excl_n, depth + 1, ring)
+			acc |= tm
+			if !tex {
+				exact = false
+			}
+			if acc == ~u64(0) {
+				return ~u64(0), exact
+			}
+		}
+		return acc, exact
+	}
+	if md.kind == .merged {
+		m1, e1 := c.mapper_targets_tp_mask_excl(md.mapper1(), excl, excl_n, depth + 1,
+			ring)
+		m2, e2 := c.mapper_targets_tp_mask_excl(md.mapper2(), excl, excl_n, depth + 1,
+			ring)
+		return m1 | m2, e1 && e2
+	}
+	return ~u64(0), false
+}
+
+@[direct_array_access; noinline]
+fn (c &Checker) compute_sig_tp_mask_excl(sig_id mem.SignatureId, excl &mem.TypeId, excl_n int, depth int, ring &UnionCallRing) (u64, bool) {
+	if sig_id == mem.nil_signature_id {
+		return u64(0), true
+	}
+	if depth > 8 {
+		return ~u64(0), false
+	}
+	base_sig := c.store.get_sig(sig_id)
+	if base_sig.is_no_free_tv()
+		|| ((c.store.get_sig_tp_var_bits(sig_id) & 3) == 1 && base_sig.type_params_len == 0) {
+		return u64(0), true
+	}
+	if base_sig.is_lazy_shell() || base_sig.type_params_len != 0
+		|| base_sig.resolved_ret_type == mem.nil_type_id {
+		return ~u64(0), false
+	}
+	mut acc := u64(0)
+	mut exact := true
+	if base_sig.this_param_type != mem.nil_type_id
+		&& (c.store.get_tp_var_bits(base_sig.this_param_type) & 3) != 1 {
+		tm, te := c.compute_type_tp_mask_excl(base_sig.this_param_type, excl, excl_n,
+			depth + 1, ring)
+		acc |= tm
+		if !te {
+			exact = false
+		}
+		if acc == ~u64(0) {
+			return ~u64(0), exact
+		}
+	}
+	for pi in 0 .. base_sig.params_len {
+		pt := c.store.sig_param_at(base_sig.params_start + pi).param_type
+		if (c.store.get_tp_var_bits(pt) & 3) == 1 {
+			continue
+		}
+		pm, pe := c.compute_type_tp_mask_excl(pt, excl, excl_n, depth + 1, ring)
+		acc |= pm
+		if !pe {
+			exact = false
+		}
+		if acc == ~u64(0) {
+			return ~u64(0), exact
+		}
+	}
+	if (c.store.get_tp_var_bits(base_sig.resolved_ret_type) & 3) != 1 {
+		rm, re := c.compute_type_tp_mask_excl(base_sig.resolved_ret_type, excl, excl_n,
+			depth + 1, ring)
+		acc |= rm
+		if !re {
+			exact = false
+		}
+		if acc == ~u64(0) {
+			return ~u64(0), exact
+		}
+	}
+	if base_sig.has_type_predicate() {
+		spred := c.store.sig_predicate(sig_id)
+		if (c.store.get_tp_var_bits(spred.target_type) & 3) != 1 {
+			pm, pe := c.compute_type_tp_mask_excl(spred.target_type, excl, excl_n,
+				depth + 1, ring)
+			acc |= pm
+			if !pe {
+				exact = false
+			}
+		}
+	}
+	return acc, exact
+}
+
+@[direct_array_access]
+fn (c &Checker) compute_type_tp_mask_excl(ty mem.TypeId, excl &mem.TypeId, excl_n int, depth int, ring &UnionCallRing) (u64, bool) {
+	if ty == mem.nil_type_id {
+		return u64(0), true
+	}
+	if depth > 8 {
+		return ~u64(0), false
+	}
+	d := c.store.get(ty)
+	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return u64(0), true
+	}
+	if d.kind == .type_parameter {
+		if tp_in_slice(excl, excl_n, ty) {
+			return u64(0), true
+		}
+		return u64(1) << (u32(ty) & 63), true
+	}
+	ib := d.extra_u8 >> 4
+	tv := if ib != 0 { ib } else { c.store.get_tp_var_bits(ty) }
+	if (tv & 3) == 1 {
+		return u64(0), true
+	}
+	match d.kind {
+		.union, .intersection, .template_literal {
+			ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
+			mut acc := u64(0)
+			mut exact := true
+			if !isnil(ptr) {
+				for i in 0 .. int(d.scalar1) {
+					tm, tex := c.compute_type_tp_mask_excl(unsafe { ptr[i] }, excl,
+						excl_n, depth + 1, ring)
+					acc |= tm
+					if !tex {
+						exact = false
+					}
+					if acc == ~u64(0) {
+						return ~u64(0), exact
+					}
+				}
+				return acc, exact
+			}
+			for i in 0 .. d.scalar1 {
+				tm, tex := c.compute_type_tp_mask_excl(c.store.type_list_at(d.scalar0 + i),
+					excl, excl_n, depth + 1, ring)
+				acc |= tm
+				if !tex {
+					exact = false
+				}
+				if acc == ~u64(0) {
+					return ~u64(0), exact
+				}
+			}
+			return acc, exact
+		}
+		.tuple {
+			t_ptr := c.store.tuple_elems.view_ptr(d.scalar0, d.scalar1)
+			mut acc := u64(0)
+			mut exact := true
+			if !isnil(t_ptr) {
+				for i in 0 .. int(d.scalar1) {
+					tm, tex := c.compute_type_tp_mask_excl(unsafe { t_ptr[i].element_type },
+						excl, excl_n, depth + 1, ring)
+					acc |= tm
+					if !tex {
+						exact = false
+					}
+					if acc == ~u64(0) {
+						return ~u64(0), exact
+					}
+				}
+				return acc, exact
+			}
+			for i in 0 .. d.scalar1 {
+				tm, tex := c.compute_type_tp_mask_excl(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+					excl, excl_n, depth + 1, ring)
+				acc |= tm
+				if !tex {
+					exact = false
+				}
+				if acc == ~u64(0) {
+					return ~u64(0), exact
+				}
+			}
+			return acc, exact
+		}
+		.type_reference {
+			if d.type0 == mem.nil_type_id {
+				return ~u64(0), false
+			}
+			td0 := c.store.get(d.type0)
+			td0_ib := td0.extra_u8 >> 4
+			td0_tv := if td0_ib != 0 { td0_ib } else { c.store.get_tp_var_bits(d.type0) }
+			if (td0_tv & 3) != 1 {
+				is_top_iface := td0.kind == .interface && (td0.object_flags & of_anonymous) == 0
+				is_top_alias := (td0.object_flags & of_alias_target) != 0
+					&& td0.symbol != nil_global_symbol_id
+				is_top_class := td0.kind == .object && td0.symbol != nil_global_symbol_id
+					&& (c.env.symbol_flags(td0.symbol) & binder.sym_class) != 0
+				is_top_sym_alias := !is_top_alias && td0.symbol != nil_global_symbol_id
+					&& (c.env.symbol_flags(td0.symbol) & binder.sym_type_alias) != 0
+				if (!is_top_iface && !is_top_alias && !is_top_class && !is_top_sym_alias)
+					|| !c.interface_is_top_level(td0.symbol) {
+					return ~u64(0), false
+				}
+			}
+			ptr := c.store.type_lists.view_ptr(d.scalar0, d.scalar1)
+			mut acc := u64(0)
+			mut exact := true
+			if !isnil(ptr) {
+				for i in 0 .. int(d.scalar1) {
+					tm, tex := c.compute_type_tp_mask_excl(unsafe { ptr[i] }, excl,
+						excl_n, depth + 1, ring)
+					acc |= tm
+					if !tex {
+						exact = false
+					}
+					if acc == ~u64(0) {
+						return ~u64(0), exact
+					}
+				}
+				return acc, exact
+			}
+			for i in 0 .. d.scalar1 {
+				tm, tex := c.compute_type_tp_mask_excl(c.store.type_list_at(d.scalar0 + i),
+					excl, excl_n, depth + 1, ring)
+				acc |= tm
+				if !tex {
+					exact = false
+				}
+				if acc == ~u64(0) {
+					return ~u64(0), exact
+				}
+			}
+			return acc, exact
+		}
+		.index, .string_mapping {
+			return c.compute_type_tp_mask_excl(d.type0, excl, excl_n, depth + 1, ring)
+		}
+		.indexed_access, .substitution {
+			m0, e0 := c.compute_type_tp_mask_excl(d.type0, excl, excl_n, depth + 1, ring)
+			m1, e1 := c.compute_type_tp_mask_excl(d.type1, excl, excl_n, depth + 1, ring)
+			return m0 | m1, e0 && e1
+		}
+		.conditional {
+			ex := c.store.type_extra_of(d)
+			m0, e0 := c.compute_type_tp_mask_excl(d.type0, excl, excl_n, depth + 1, ring)
+			m1, e1 := c.compute_type_tp_mask_excl(d.type1, excl, excl_n, depth + 1, ring)
+			m2, e2 := c.compute_type_tp_mask_excl(ex.type2, excl, excl_n, depth + 1, ring)
+			m3, e3 := c.compute_type_tp_mask_excl(ex.type3, excl, excl_n, depth + 1, ring)
+			return m0 | m1 | m2 | m3, e0 && e1 && e2 && e3
+		}
+		.interface {
+			if (d.object_flags & of_anonymous) == 0 && c.interface_is_top_level(d.symbol) {
+				return u64(0), true
+			}
+			return ~u64(0), false
+		}
+		.object {
+			if (d.object_flags & of_single_signature_type) != 0 {
+				return c.compute_sig_tp_mask_excl(mem.SignatureId(d.scalar0), excl, excl_n,
+					depth + 1, ring)
+			}
+			if d.symbol != nil_global_symbol_id
+				&& (c.env.symbol_flags(d.symbol) & (binder.sym_class | binder.sym_enum | binder.sym_value_module)) != 0 {
+				return u64(0), true
+			}
+			if (d.object_flags & of_instantiated) != 0 && d.type0 != mem.nil_type_id
+				&& d.scalar0 != 0 && c.store.get_members(ty) == none {
+				m1 := MapperId(d.scalar0)
+				mt1, e1 := c.mapper_targets_tp_mask_excl(m1, excl, excl_n, depth + 1, ring)
+				m2 := MapperId(d.scalar1)
+				mt2, e2 := if m2 != nil_mapper_id {
+					c.mapper_targets_tp_mask_excl(m2, excl, excl_n, depth + 1, ring)
+				} else {
+					u64(0), true
+				}
+				mut acc := mt1 | mt2
+				mut exact := e1 && e2
+				if acc == ~u64(0) {
+					return ~u64(0), exact
+				}
+				if (c.store.get_tp_var_bits(d.type0) & 3) != 1 {
+					mut inner_excl := [16]mem.TypeId{}
+					mut inner_n := 0
+					if excl_n > 16 {
+						return ~u64(0), false
+					}
+					for i in 0 .. excl_n {
+						inner_excl[i] = unsafe { excl[i] }
+					}
+					inner_n = excl_n
+					if !extract_mapper_sources(c.store, m1, unsafe { &inner_excl[0] },
+						mut &inner_n, 0) {
+						return ~u64(0), false
+					}
+					if m2 != nil_mapper_id
+						&& !extract_mapper_sources(c.store, m2, unsafe { &inner_excl[0] },
+							mut &inner_n, 0) {
+						return ~u64(0), false
+					}
+					t0m, e0 := c.compute_type_tp_mask_excl(d.type0, unsafe { &inner_excl[0] },
+						inner_n, depth + 1, ring)
+					acc |= t0m
+					if !e0 {
+						exact = false
+					}
+				}
+				return acc, exact
+			}
+			if rm := c.store.get_members(ty) {
+				if rm.props_len <= 24 && rm.call_sigs_len <= 6 && rm.ctor_sigs_len <= 4
+					&& rm.indices_len <= 4 {
+					mut acc := u64(0)
+					mut exact := true
+					for pi in 0 .. rm.props_len {
+						p := c.store.prop_at(rm.props_start + pi)
+						if (c.store.get_tp_var_bits(p.prop_type) & 3) != 1 {
+							pm, pe := c.compute_type_tp_mask_excl(p.prop_type, excl,
+								excl_n, depth + 1, ring)
+							acc |= pm
+							if !pe {
+								exact = false
+							}
+						}
+						if p.has_write() {
+							wt := c.store.prop_write_type(p)
+							if (c.store.get_tp_var_bits(wt) & 3) != 1 {
+								wm, we := c.compute_type_tp_mask_excl(wt, excl, excl_n,
+									depth + 1, ring)
+								acc |= wm
+								if !we {
+									exact = false
+								}
+							}
+						}
+						if acc == ~u64(0) {
+							return ~u64(0), exact
+						}
+					}
+					for ci in 0 .. rm.call_sigs_len {
+						sm, se := c.compute_sig_tp_mask_excl(c.store.sig_list_at(rm.call_sigs_start + ci),
+							excl, excl_n, depth + 1, ring)
+						acc |= sm
+						if !se {
+							exact = false
+						}
+						if acc == ~u64(0) {
+							return ~u64(0), exact
+						}
+					}
+					for ci in 0 .. rm.ctor_sigs_len {
+						sm, se := c.compute_sig_tp_mask_excl(c.store.sig_list_at(rm.ctor_sigs_start + ci),
+							excl, excl_n, depth + 1, ring)
+						acc |= sm
+						if !se {
+							exact = false
+						}
+						if acc == ~u64(0) {
+							return ~u64(0), exact
+						}
+					}
+					for ii in 0 .. rm.indices_len {
+						ix := c.store.index_at(rm.indices_start + ii)
+						km, ke := c.compute_type_tp_mask_excl(ix.key_type, excl, excl_n,
+							depth + 1, ring)
+						vm, ve := c.compute_type_tp_mask_excl(ix.value_type, excl, excl_n,
+							depth + 1, ring)
+						acc |= km | vm
+						if !ke || !ve {
+							exact = false
+						}
+						if acc == ~u64(0) {
+							return ~u64(0), exact
+						}
+					}
+					return acc, exact
+				}
+			}
+			return ~u64(0), false
+		}
+		else {
+			return ~u64(0), false
+		}
+	}
+}
+
 @[direct_array_access; noinline]
 fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int, ring &UnionCallRing) (u64, bool) {
 	if (d.object_flags & of_single_signature_type) != 0 {
@@ -11080,8 +11661,26 @@ fn (c &Checker) object_tp_mask_slow(ty mem.TypeId, d &TypeData, depth int, ring 
 		}
 		mut acc := mt1 | mt2
 		mut exact := e1 && e2
+		if acc == ~u64(0) {
+			return ~u64(0), exact
+		}
 		if (c.store.get_tp_var_bits(d.type0) & 3) != 1 {
-			t0m, e0 := c.compute_type_tp_mask_ring(d.type0, depth + 1, ring)
+			mut excl_tps := [16]mem.TypeId{}
+			mut excl_n := 0
+			ok1 := extract_mapper_sources(c.store, m1, unsafe { &excl_tps[0] }, mut &excl_n,
+				0)
+			ok2 := ok1 && (m2 == nil_mapper_id
+				|| extract_mapper_sources(c.store, m2, unsafe { &excl_tps[0] }, mut &excl_n,
+					0))
+			if !ok2 {
+				return ~u64(0), false
+			}
+			t0m, e0 := if excl_n == 0 {
+				c.compute_type_tp_mask_ring(d.type0, depth + 1, ring)
+			} else {
+				c.compute_type_tp_mask_excl(d.type0, unsafe { &excl_tps[0] }, excl_n,
+					depth + 1, ring)
+			}
 			acc |= t0m
 			if !e0 {
 				exact = false
@@ -11540,7 +12139,7 @@ fn (c &Checker) type_could_reference_tp_mask(ty mem.TypeId, mask u64, depth int)
 	if mask == ~u64(0) || depth > 8 {
 		return true
 	}
-	if depth == 0 && !isnil(unsafe { c.worker_ring() }) {
+	if depth == 0 {
 		return (c.get_type_tp_mask(ty) & mask) != 0
 	}
 	d := c.store.get(ty)
@@ -21105,7 +21704,17 @@ fn (mut c Checker) get_base_constraint_of_type_inner(ty mem.TypeId, depth int) m
 		ip_buf.free()
 	}
 	if d.kind == .indexed_access {
-		obj_d := c.store.get(d.type0)
+		mut obj_t := d.type0
+		mut obj_d := c.store.get(obj_t)
+		if obj_d.kind == .type_reference && c.alias_expand_depth < 12 && obj_d.type0 != mem.nil_type_id
+			&& (c.store.get(obj_d.type0).object_flags & of_alias_target) != 0 {
+			exp_obj := c.expand_deferred_alias_type_ref(obj_t)
+			if exp_obj != mem.nil_type_id && exp_obj != obj_t
+				&& c.store.get(exp_obj).kind == .mapped {
+				obj_t = exp_obj
+				obj_d = c.store.get(obj_t)
+			}
+		}
 		if obj_d.kind == .mapped && obj_d.type0 != mem.nil_type_id {
 			idx_sub := if d.type1 != mem.nil_type_id {
 				d.type1
