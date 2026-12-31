@@ -3214,12 +3214,10 @@ fn (mut c Checker) relate_identical(source mem.TypeId, target mem.TypeId, sd &Ty
 		return .true_
 	}
 	if sd.kind == .conditional && td.kind == .conditional {
-		s_ex := c.store.type_extra_of(sd)
-		t_ex := c.store.type_extra_of(td)
 		if c.relate_types(sd.type0, td.type0, mut state) != .false_
 			&& c.relate_types(sd.type1, td.type1, mut state) != .false_
-			&& c.relate_types(s_ex.type2, t_ex.type2, mut state) != .false_
-			&& c.relate_types(s_ex.type3, t_ex.type3, mut state) != .false_ {
+			&& c.relate_types(c.cond_true_type(source), c.cond_true_type(target), mut state) != .false_
+			&& c.relate_types(c.cond_false_type(source), c.cond_false_type(target), mut state) != .false_ {
 			return .true_
 		}
 		return .false_
@@ -3495,13 +3493,11 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		}
 	}
 	if sd.kind == .conditional {
-		s_ex := c.store.type_extra_of(sd)
 		if td.kind == .conditional {
-			t_ex := c.store.type_extra_of(td)
 			if c.is_type_identical_to(sd.type0, td.type0)
 				&& c.is_type_identical_to(sd.type1, td.type1)
-				&& c.relate_types(s_ex.type2, t_ex.type2, mut state) != .false_
-				&& c.relate_types(s_ex.type3, t_ex.type3, mut state) != .false_ {
+				&& c.relate_types(c.cond_true_type(source), c.cond_true_type(target), mut state) != .false_
+				&& c.relate_types(c.cond_false_type(source), c.cond_false_type(target), mut state) != .false_ {
 				return .true_
 			}
 		}
@@ -3525,8 +3521,9 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		if state.kind == .assignable && state.depth < 16 {
 			saved_err := state.error_node
 			state.error_node = mem.nil_node_id
-			mut t_branch := s_ex.type2
-			if s_ex.type2 == sd.type0 {
+			s_true := c.cond_true_type(source)
+			mut t_branch := s_true
+			if s_true == sd.type0 {
 				mut ibuf := [2]mem.TypeId{}
 				ibuf[0] = sd.type0
 				ibuf[1] = sd.type1
@@ -3586,7 +3583,7 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 				}
 				ip_buf.free()
 			}
-			mut f_branch := s_ex.type3
+			mut f_branch := c.cond_false_type(source)
 			if (c.store.flags(t_branch) & tf_any) != 0 && (c.store.flags(f_branch) & tf_any) == 0 {
 				t_branch = c.store.never_type
 			} else if (c.store.flags(f_branch) & tf_any) != 0
@@ -3622,13 +3619,19 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		}
 		if state.kind == .assignable && c.store.kind(td.type0) != .type_parameter
 			&& !c.object_could_contain_type_vars(td.type1) && state.depth < 16 {
-			t_ex := c.store.type_extra_of(td)
-			if t_ex.type2 != mem.nil_type_id && t_ex.type3 != mem.nil_type_id {
+			t_true := c.cond_true_type(target)
+			if t_true != mem.nil_type_id {
 				saved_err := state.error_node
 				saved_ovr := state.error_node_override
 				state.error_node = mem.nil_node_id
-				ok2 := c.relate_types(source, t_ex.type2, mut state) != .false_
-				ok3 := ok2 && c.relate_types(source, t_ex.type3, mut state) != .false_
+				ok2 := c.relate_types(source, t_true, mut state) != .false_
+				mut ok3 := false
+				if ok2 {
+					t_false := c.cond_false_type(target)
+					if t_false != mem.nil_type_id {
+						ok3 = c.relate_types(source, t_false, mut state) != .false_
+					}
+				}
 				state.error_node = saved_err
 				state.error_node_override = saved_ovr
 				if ok3 {
@@ -3645,12 +3648,10 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		}
 	}
 	if sd.kind == .conditional && td.kind == .conditional {
-		s_ex := c.store.type_extra_of(sd)
-		t_ex := c.store.type_extra_of(td)
 		if c.is_type_identical_to(sd.type0, td.type0)
 			&& c.is_type_identical_to(sd.type1, td.type1)
-			&& c.relate_types(s_ex.type2, t_ex.type2, mut state) != .false_
-			&& c.relate_types(s_ex.type3, t_ex.type3, mut state) != .false_ {
+			&& c.relate_types(c.cond_true_type(source), c.cond_true_type(target), mut state) != .false_
+			&& c.relate_types(c.cond_false_type(source), c.cond_false_type(target), mut state) != .false_ {
 			return .true_
 		}
 	}

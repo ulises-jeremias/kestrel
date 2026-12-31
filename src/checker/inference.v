@@ -1662,11 +1662,10 @@ fn (mut c Checker) ctx_has_tp_inner(mut ctx InferenceContext, ty mem.TypeId, d &
 		}
 		.conditional {
 			ctx.tp_seen_any_tp = true
-			ex := c.store.type_extra_of(d)
 			return c.ctx_has_tp_worker(mut ctx, d.type0, depth + 1)
 				|| c.ctx_has_tp_worker(mut ctx, d.type1, depth + 1)
-				|| c.ctx_has_tp_worker(mut ctx, ex.type2, depth + 1)
-				|| c.ctx_has_tp_worker(mut ctx, ex.type3, depth + 1)
+				|| c.cond_branch_ctx_has_tp(mut ctx, d, true, depth + 1)
+				|| c.cond_branch_ctx_has_tp(mut ctx, d, false, depth + 1)
 		}
 		.mapped {
 			ctx.tp_seen_any_tp = true
@@ -1881,11 +1880,10 @@ fn (mut c Checker) ctx_has_tp_under_mapper(mut ctx InferenceContext, ty mem.Type
 				|| c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
 		}
 		.conditional {
-			ex := c.store.type_extra_of(d)
 			return c.ctx_has_tp_under_mapper(mut ctx, d.type0, mapper, depth + 1)
 				|| c.ctx_has_tp_under_mapper(mut ctx, d.type1, mapper, depth + 1)
-				|| c.ctx_has_tp_under_mapper(mut ctx, ex.type2, mapper, depth + 1)
-				|| c.ctx_has_tp_under_mapper(mut ctx, ex.type3, mapper, depth + 1)
+				|| c.cond_branch_ctx_has_tp_under_mapper(mut ctx, d, true, mapper, depth + 1)
+				|| c.cond_branch_ctx_has_tp_under_mapper(mut ctx, d, false, mapper, depth + 1)
 		}
 		.mapped {
 			ex := c.store.type_extra_of(d)
@@ -2125,44 +2123,213 @@ fn (mut c Checker) infer_types_indexed_access(mut ctx InferenceContext, source m
 	}
 }
 
+fn (mut c Checker) cond_branch_ctx_has_tp(mut ctx InferenceContext, d &TypeData, is_true bool, depth int) bool {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	if tmpl == mem.nil_type_id {
+		return true
+	}
+	if tm == nil_mapper_id {
+		return c.ctx_has_tp_worker(mut ctx, tmpl, depth)
+	}
+	if c.store.kind(tmpl) == .type_parameter && c.mapper_is_pure_structural(tm, 0) {
+		return c.ctx_has_tp_worker(mut ctx, c.store.map_type_param(tm, tmpl), depth)
+	}
+	if c.ctx_has_tp_worker(mut ctx, tmpl, depth) {
+		return true
+	}
+	if !c.type_contains_type_parameter(tmpl) {
+		return false
+	}
+	mut tbuf := [16]mem.TypeId{}
+	n := c.extract_mapper_targets(tm, unsafe { &tbuf[0] }, 0, 0)
+	if n < 0 {
+		return true
+	}
+	for i in 0 .. n {
+		if c.ctx_has_tp_worker(mut ctx, tbuf[i], depth) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) cond_branch_ctx_has_tp_under_mapper(mut ctx InferenceContext, d &TypeData, is_true bool, mapper MapperId, depth int) bool {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	if tmpl == mem.nil_type_id {
+		return true
+	}
+	if tm == nil_mapper_id {
+		return c.ctx_has_tp_under_mapper(mut ctx, tmpl, mapper, depth)
+	}
+	if c.store.kind(tmpl) == .type_parameter && c.mapper_is_pure_structural(tm, 0) {
+		return c.ctx_has_tp_under_mapper(mut ctx, c.store.map_type_param(tm, tmpl), mapper, depth)
+	}
+	if c.ctx_has_tp_under_mapper(mut ctx, tmpl, mapper, depth) {
+		return true
+	}
+	if !c.type_contains_type_parameter(tmpl) {
+		return false
+	}
+	mut tbuf := [16]mem.TypeId{}
+	n := c.extract_mapper_targets(tm, unsafe { &tbuf[0] }, 0, 0)
+	if n < 0 {
+		return true
+	}
+	for i in 0 .. n {
+		if c.ctx_has_tp_under_mapper(mut ctx, tbuf[i], mapper, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (c &Checker) cond_tmpl_is_never(tmpl mem.TypeId, tm MapperId) bool {
+	if tmpl == mem.nil_type_id {
+		return false
+	}
+	if (c.store.flags(tmpl) & tf_never) != 0 {
+		return true
+	}
+	if tm != nil_mapper_id && c.store.kind(tmpl) == .type_parameter
+		&& c.mapper_is_pure_structural(tm, 0) {
+		return (c.store.flags(c.store.map_type_param(tm, tmpl)) & tf_never) != 0
+	}
+	return false
+}
+
+@[inline]
+fn (c &Checker) cond_branch_tmpl_is_never(d &TypeData, is_true bool) bool {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	return c.cond_tmpl_is_never(tmpl, tm)
+}
+
+fn (c &Checker) cond_branch_tmpl_as_tp(d &TypeData, is_true bool) mem.TypeId {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	if tmpl == mem.nil_type_id {
+		return mem.nil_type_id
+	}
+	if tm == nil_mapper_id {
+		return if c.store.kind(tmpl) == .type_parameter { tmpl } else { mem.nil_type_id }
+	}
+	if c.store.kind(tmpl) == .type_parameter && c.mapper_is_pure_structural(tm, 0) {
+		mapped := c.store.map_type_param(tm, tmpl)
+		return if c.store.kind(mapped) == .type_parameter { mapped } else { mem.nil_type_id }
+	}
+	return mem.nil_type_id
+}
+
+fn (mut c Checker) cond_branch_prefers_literal_inference(d &TypeData, is_true bool, type_params []mem.TypeId, depth int) bool {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	if tmpl == mem.nil_type_id {
+		return false
+	}
+	if tm == nil_mapper_id {
+		return c.param_prefers_literal_inference_depth(tmpl, type_params, depth)
+	}
+	if c.store.kind(tmpl) == .type_parameter && c.mapper_is_pure_structural(tm, 0) {
+		return c.param_prefers_literal_inference_depth(c.store.map_type_param(tm, tmpl),
+			type_params, depth)
+	}
+	if c.param_prefers_literal_inference_depth(tmpl, type_params, depth) {
+		return true
+	}
+	if !c.type_contains_type_parameter(tmpl) {
+		return false
+	}
+	mut tbuf := [16]mem.TypeId{}
+	n := c.extract_mapper_targets(tm, unsafe { &tbuf[0] }, 0, 0)
+	if n < 0 {
+		return false
+	}
+	for i in 0 .. n {
+		if c.param_prefers_literal_inference_depth(tbuf[i], type_params, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut c Checker) cond_branch_collect_free_tps(d &TypeData, is_true bool, mut out []mem.TypeId, mut seen []mem.TypeId, depth int) {
+	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
+	if tmpl == mem.nil_type_id {
+		return
+	}
+	if tm == nil_mapper_id {
+		c.collect_free_tps_in_type(tmpl, mut out, mut seen, depth)
+		return
+	}
+	if c.store.kind(tmpl) == .type_parameter && c.mapper_is_pure_structural(tm, 0) {
+		c.collect_free_tps_in_type(c.store.map_type_param(tm, tmpl), mut out, mut seen, depth)
+		return
+	}
+	c.collect_free_tps_in_type(tmpl, mut out, mut seen, depth)
+	if !c.type_contains_type_parameter(tmpl) {
+		return
+	}
+	mut tbuf := [16]mem.TypeId{}
+	n := c.extract_mapper_targets(tm, unsafe { &tbuf[0] }, 0, 0)
+	if n < 0 {
+		return
+	}
+	for i in 0 .. n {
+		c.collect_free_tps_in_type(tbuf[i], mut out, mut seen, depth)
+	}
+}
+
 @[noinline]
-fn (mut c Checker) infer_types_conditional(mut ctx InferenceContext, source mem.TypeId, td &TypeData, contravariant bool, depth int) {
-	t_ex := c.store.type_extra_of(td)
+fn (mut c Checker) infer_types_conditional(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, td &TypeData, contravariant bool, depth int) {
 	if c.store.kind(source) == .conditional {
 		sd := c.store.get(source)
-		s_ex := c.store.type_extra_of(sd)
 		if c.ctx_has_type_param(mut ctx, td.type0) {
 			c.infer_types(mut ctx, sd.type0, td.type0, contravariant, depth + 1)
 		}
 		if c.ctx_has_type_param(mut ctx, td.type1) {
 			c.infer_types(mut ctx, sd.type1, td.type1, contravariant, depth + 1)
 		}
-		if c.ctx_has_type_param(mut ctx, t_ex.type2) {
-			c.infer_types(mut ctx, s_ex.type2, t_ex.type2, contravariant, depth + 1)
+		if c.cond_branch_ctx_has_tp(mut ctx, td, true, 0) {
+			t_true := c.cond_true_type(target)
+			if c.ctx_has_type_param(mut ctx, t_true) {
+				c.infer_types(mut ctx, c.cond_true_type(source), t_true, contravariant, depth + 1)
+			}
 		}
-		if c.ctx_has_type_param(mut ctx, t_ex.type3) {
-			c.infer_types(mut ctx, s_ex.type3, t_ex.type3, contravariant, depth + 1)
+		if c.cond_branch_ctx_has_tp(mut ctx, td, false, 0) {
+			t_false := c.cond_false_type(target)
+			if c.ctx_has_type_param(mut ctx, t_false) {
+				c.infer_types(mut ctx, c.cond_false_type(source), t_false, contravariant, depth + 1)
+			}
 		}
 		return
 	}
 	if (c.store.flags(td.type1) & (tf_any | tf_unknown)) != 0 {
-		if c.ctx_has_type_param(mut ctx, t_ex.type2) {
-			c.infer_types(mut ctx, source, t_ex.type2, contravariant, depth + 1)
+		if c.cond_branch_ctx_has_tp(mut ctx, td, true, 0) {
+			t_true := c.cond_true_type(target)
+			if c.ctx_has_type_param(mut ctx, t_true) {
+				c.infer_types(mut ctx, source, t_true, contravariant, depth + 1)
+			}
 		}
 		return
 	}
 	if (c.store.flags(td.type1) & tf_non_primitive) != 0
 		&& (c.store.flags(source) & (tf_object | tf_intersection)) != 0 {
-		if c.ctx_has_type_param(mut ctx, t_ex.type2) {
-			c.infer_types(mut ctx, source, t_ex.type2, contravariant, depth + 1)
+		if c.cond_branch_ctx_has_tp(mut ctx, td, true, 0) {
+			t_true := c.cond_true_type(target)
+			if c.ctx_has_type_param(mut ctx, t_true) {
+				c.infer_types(mut ctx, source, t_true, contravariant, depth + 1)
+			}
 		}
 		return
 	}
-	if c.ctx_has_type_param(mut ctx, t_ex.type2) {
-		c.infer_types(mut ctx, source, t_ex.type2, contravariant, depth + 1)
+	if c.cond_branch_ctx_has_tp(mut ctx, td, true, 0) {
+		t_true := c.cond_true_type(target)
+		if c.ctx_has_type_param(mut ctx, t_true) {
+			c.infer_types(mut ctx, source, t_true, contravariant, depth + 1)
+		}
 	}
-	if c.ctx_has_type_param(mut ctx, t_ex.type3) {
-		c.infer_types(mut ctx, source, t_ex.type3, contravariant, depth + 1)
+	if c.cond_branch_ctx_has_tp(mut ctx, td, false, 0) {
+		t_false := c.cond_false_type(target)
+		if c.ctx_has_type_param(mut ctx, t_false) {
+			c.infer_types(mut ctx, source, t_false, contravariant, depth + 1)
+		}
 	}
 }
 
@@ -4922,7 +5089,7 @@ fn (mut c Checker) infer_types_slow(mut ctx InferenceContext, source mem.TypeId,
 		return
 	}
 	if td.kind == .conditional {
-		c.infer_types_conditional(mut ctx, source, td, contravariant, depth)
+		c.infer_types_conditional(mut ctx, source, target, td, contravariant, depth)
 		return
 	}
 	if td.kind == .type_reference && td.type0 != mem.nil_type_id
@@ -5467,13 +5634,14 @@ fn (mut c Checker) infer_types_target_union(mut ctx InferenceContext, source mem
 			if (s_tp_n > 1 || (s_tp_n >= 1 && has_tp_other)) && !contravariant
 				&& c.store.kind(tm) == .conditional {
 				cd_t := c.store.get(tm)
-				cd_ex := c.store.type_extra_of(cd_t)
-				if (c.store.flags(cd_ex.type3) & tf_never) != 0
-					&& c.store.kind(cd_ex.type2) == .type_parameter {
-					idx := ctx.find_param_index(cd_ex.type2)
-					if idx >= 0 {
-						ctx.add_fallback_candidate(idx, source)
-						continue
+				if c.cond_branch_tmpl_is_never(cd_t, false) {
+					tp_cand := c.cond_branch_tmpl_as_tp(cd_t, true)
+					if tp_cand != mem.nil_type_id {
+						idx := ctx.find_param_index(tp_cand)
+						if idx >= 0 {
+							ctx.add_fallback_candidate(idx, source)
+							continue
+						}
 					}
 				}
 				if c.store.kind(cd_t.type0) == .type_parameter
@@ -5630,13 +5798,14 @@ fn (mut c Checker) infer_types_target_union_large_slow(mut ctx InferenceContext,
 		}
 		if has_multi_tp_cond && c.store.kind(tm) == .conditional {
 			cd_t := c.store.get(tm)
-			cd_ex := c.store.type_extra_of(cd_t)
-			if (c.store.flags(cd_ex.type3) & tf_never) != 0
-				&& c.store.kind(cd_ex.type2) == .type_parameter {
-				idx := ctx.find_param_index(cd_ex.type2)
-				if idx >= 0 {
-					ctx.add_fallback_candidate(idx, source)
-					continue
+			if c.cond_branch_tmpl_is_never(cd_t, false) {
+				tp_cand := c.cond_branch_tmpl_as_tp(cd_t, true)
+				if tp_cand != mem.nil_type_id {
+					idx := ctx.find_param_index(tp_cand)
+					if idx >= 0 {
+						ctx.add_fallback_candidate(idx, source)
+						continue
+					}
 				}
 			}
 			if c.store.kind(cd_t.type0) == .type_parameter
@@ -10000,10 +10169,9 @@ fn (mut c Checker) param_prefers_literal_inference_depth(p_ty mem.TypeId, type_p
 		if sim != mem.nil_type_id && sim != eff {
 			return c.param_prefers_literal_inference_depth(sim, type_params, depth + 1)
 		}
-		ex := c.store.type_extra_of(d)
 		return c.param_prefers_literal_inference_depth(d.type0, type_params, depth + 1)
-			|| c.param_prefers_literal_inference_depth(ex.type2, type_params, depth + 1)
-			|| c.param_prefers_literal_inference_depth(ex.type3, type_params, depth + 1)
+			|| c.cond_branch_prefers_literal_inference(d, true, type_params, depth + 1)
+			|| c.cond_branch_prefers_literal_inference(d, false, type_params, depth + 1)
 	}
 	if d.kind == .indexed_access {
 		sim := c.simplify_infer_target_type(eff, 0)
@@ -10389,13 +10557,8 @@ fn (mut c Checker) collect_free_tps_in_type(ty mem.TypeId, mut out []mem.TypeId,
 				c.collect_free_tps_in_type(d.type1, mut out, mut seen, depth + 1)
 			}
 			if d.kind == .conditional {
-				ex := c.store.type_extra_of(d)
-				if ex.type2 != mem.nil_type_id {
-					c.collect_free_tps_in_type(ex.type2, mut out, mut seen, depth + 1)
-				}
-				if ex.type3 != mem.nil_type_id {
-					c.collect_free_tps_in_type(ex.type3, mut out, mut seen, depth + 1)
-				}
+				c.cond_branch_collect_free_tps(d, true, mut out, mut seen, depth + 1)
+				c.cond_branch_collect_free_tps(d, false, mut out, mut seen, depth + 1)
 			}
 		}
 		.object {
@@ -10457,12 +10620,15 @@ fn (mut c Checker) resolve_deferred_conditional_for_sig(ty mem.TypeId, depth int
 			continue
 		}
 		if !c.object_could_contain_type_vars(d.type1) {
-			ex := c.store.type_extra_of(d)
 			ck_k := c.store.kind(d.type0)
 			if ck_k !in [.type_parameter, .indexed_access, .conditional, .substitution]
 				&& c.is_type_assignable_to(d.type0, d.type1) {
-				cur = ex.type2
-				continue
+				next := c.cond_true_type(cur)
+				if next != mem.nil_type_id {
+					cur = next
+					continue
+				}
+				break
 			}
 			if !c.type_contains_never_simple(d.type1, 0) {
 				mut ftps := []mem.TypeId{cap: 4}
@@ -10480,8 +10646,12 @@ fn (mut c Checker) resolve_deferred_conditional_for_sig(ty mem.TypeId, depth int
 							ftps.free()
 							seen.free()
 						}
-						cur = ex.type3
-						continue
+						next := c.cond_false_type(cur)
+						if next != mem.nil_type_id {
+							cur = next
+							continue
+						}
+						break
 					}
 				}
 				unsafe {
