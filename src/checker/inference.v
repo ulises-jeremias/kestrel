@@ -3213,22 +3213,48 @@ fn wim_fixed_mask(ctx &InferenceContext) u32 {
 	return fm
 }
 
+@[inline]
+fn wim_hash_no_prior_no_fixed_le4(source mem.TypeId, target mem.TypeId, base_meta u32, tp0 mem.TypeId, tp1 mem.TypeId, tp2 mem.TypeId, tp3 mem.TypeId, n_inf int) u64 {
+	mut h := (u64(u32(source)) << 32) | u64(u32(target))
+	h = fast_mix64(h ^ (u64(base_meta) * u64(0x9e37_79b9_7f4a_7c15)))
+	if n_inf >= 1 {
+		h = fast_mix64(h ^ u64(u32(tp0)))
+	}
+	if n_inf >= 2 {
+		h = fast_mix64(h ^ u64(u32(tp1)))
+	}
+	if n_inf >= 3 {
+		h = fast_mix64(h ^ u64(u32(tp2)))
+	}
+	if n_inf >= 4 {
+		h = fast_mix64(h ^ u64(u32(tp3)))
+	}
+	return h
+}
+
 @[direct_array_access; noinline]
 fn wim_build_key(mut m WorkerInferMemo, ctx &InferenceContext, source mem.TypeId, target mem.TypeId, base_meta u32, fixed_mask u32, has_prior bool) (bool, u64) {
 	mut klen := 0
 	n_inf := ctx.inferences.len
+	mut h := (u64(u32(source)) << 32) | u64(u32(target))
+	h = fast_mix64(h ^ (u64(base_meta) * u64(0x9e37_79b9_7f4a_7c15)))
 	if n_inf > 8 {
 		m.key_scratch[klen] = fixed_mask
+		h = fast_mix64(h ^ u64(fixed_mask))
 		klen++
 	}
 	for i in 0 .. n_inf {
-		m.key_scratch[klen] = u32(ctx.inferences[i].type_parameter)
+		v := u32(ctx.inferences[i].type_parameter)
+		m.key_scratch[klen] = v
+		h = fast_mix64(h ^ u64(v))
 		klen++
 	}
 	if fixed_mask != 0 {
 		for i in 0 .. n_inf {
 			if ctx.inferences[i].is_fixed {
-				m.key_scratch[klen] = u32(ctx.inferences[i].inferred_type)
+				v := u32(ctx.inferences[i].inferred_type)
+				m.key_scratch[klen] = v
+				h = fast_mix64(h ^ u64(v))
 				klen++
 			}
 		}
@@ -3241,32 +3267,39 @@ fn wim_build_key(mut m WorkerInferMemo, ctx &InferenceContext, source mem.TypeId
 			if tot > wim_max_prior_cands || klen + 3 + inf.candidates.len + inf.contra_candidates.len + inf.fallback_candidates.len > 120 {
 				return false, 0
 			}
-			m.key_scratch[klen] = u32(inf.candidates.len)
+			cl := u32(inf.candidates.len)
+			m.key_scratch[klen] = cl
+			h = fast_mix64(h ^ u64(cl))
 			klen++
 			for t in inf.candidates {
-				m.key_scratch[klen] = u32(t)
+				v := u32(t)
+				m.key_scratch[klen] = v
+				h = fast_mix64(h ^ u64(v))
 				klen++
 			}
-			m.key_scratch[klen] = u32(inf.contra_candidates.len)
+			ccl := u32(inf.contra_candidates.len)
+			m.key_scratch[klen] = ccl
+			h = fast_mix64(h ^ u64(ccl))
 			klen++
 			for t in inf.contra_candidates {
-				m.key_scratch[klen] = u32(t)
+				v := u32(t)
+				m.key_scratch[klen] = v
+				h = fast_mix64(h ^ u64(v))
 				klen++
 			}
-			m.key_scratch[klen] = u32(inf.fallback_candidates.len)
+			fcl := u32(inf.fallback_candidates.len)
+			m.key_scratch[klen] = fcl
+			h = fast_mix64(h ^ u64(fcl))
 			klen++
 			for t in inf.fallback_candidates {
-				m.key_scratch[klen] = u32(t)
+				v := u32(t)
+				m.key_scratch[klen] = v
+				h = fast_mix64(h ^ u64(v))
 				klen++
 			}
 		}
 	}
 	m.key_scratch_len = u8(klen)
-	mut h := (u64(u32(source)) << 32) | u64(u32(target))
-	h = fast_mix64(h ^ (u64(base_meta) * u64(0x9e37_79b9_7f4a_7c15)))
-	for i in 0 .. klen {
-		h = fast_mix64(h ^ u64(m.key_scratch[i]))
-	}
 	return true, h
 }
 
@@ -3355,14 +3388,24 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 			tp1 := if n_inf >= 2 { ctx.inferences[1].type_parameter } else { mem.nil_type_id }
 			commit_hash = fast_mix64(((u64(u32(source)) << 32) | u64(u32(target))) ^ (u64(commit_meta) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(tp0)) * u64(0xbf58_476d_1ce4_e5b9)) ^ u64(u32(tp1)))
 		} else if has_prior {
-			ok_b, bh := wim_build_key(mut m, ctx, source, target, commit_meta, fixed_mask,
-				false)
-			if !ok_b {
-				return
+			if fixed_mask == 0 && n_inf <= 4 {
+				tp0 := ctx.inferences[0].type_parameter
+				tp1 := if n_inf >= 2 { ctx.inferences[1].type_parameter } else { mem.nil_type_id }
+				tp2 := if n_inf >= 3 { ctx.inferences[2].type_parameter } else { mem.nil_type_id }
+				tp3 := if n_inf >= 4 { ctx.inferences[3].type_parameter } else { mem.nil_type_id }
+				commit_hash = wim_hash_no_prior_no_fixed_le4(source, target, commit_meta,
+					tp0, tp1, tp2, tp3, n_inf)
+			} else {
+				ok_b, bh := wim_build_key(mut m, ctx, source, target, commit_meta, fixed_mask,
+					false)
+				if !ok_b {
+					return
+				}
+				commit_hash = bh
 			}
-			commit_hash = bh
 		}
 	}
+	direct_commit_le4 := commit_use_pool && !commit_has_prior && fixed_mask == 0 && n_inf <= 4
 	mut total_added := 0
 	if param_hit {
 		if !commit_has_prior {
@@ -3384,7 +3427,7 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 			return
 		}
 	}
-	ks_len := int(m.key_scratch_len)
+	ks_len := if direct_commit_le4 { n_inf } else { int(m.key_scratch_len) }
 	if (commit_use_pool && int(m.key_pool_len) + ks_len > wim_max_keys_u32)
 		|| int(m.deltas_len) + total_added > wim_max_deltas {
 		m.key_pool_len = 0
@@ -3398,8 +3441,16 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 	if commit_use_pool {
 		k_start = m.key_pool_len
 		k_len = u16(ks_len)
-		unsafe {
-			C.memcpy(&m.key_pool[int(k_start)], &m.key_scratch[0], u64(ks_len) * u64(sizeof(u32)))
+		if direct_commit_le4 {
+			for i in 0 .. n_inf {
+				unsafe {
+					m.key_pool[int(k_start) + i] = u32(ctx.inferences[i].type_parameter)
+				}
+			}
+		} else {
+			unsafe {
+				C.memcpy(&m.key_pool[int(k_start)], &m.key_scratch[0], u64(ks_len) * u64(sizeof(u32)))
+			}
 		}
 		m.key_pool_len += u32(ks_len)
 	}
@@ -3557,6 +3608,57 @@ fn wim_slot_matches(m &WorkerInferMemo, s &WorkerInferMemoSlot, source mem.TypeI
 		}
 	}
 	return true
+}
+
+@[direct_array_access; inline]
+fn wim_slot_matches_tp_pool(m &WorkerInferMemo, s &WorkerInferMemoSlot, ctx &InferenceContext, source mem.TypeId, target mem.TypeId, key_hash u64, base_meta u32, n_inf int, depth int) bool {
+	if (s.meta >> 31) == 0 || s.source != source || s.target != target || s.key_hash != key_hash {
+		return false
+	}
+	if (s.meta & u32(0x8000_007f | 0x0000_ff00)) != base_meta {
+		return false
+	}
+	start_d := int((s.meta >> 24) & 0x0f)
+	if start_d != depth {
+		if (s.meta & (u32(1) << 7)) != 0 {
+			return false
+		}
+		max_rd := int((s.meta >> 16) & 0xff)
+		if depth + max_rd >= 6 {
+			return false
+		}
+	}
+	if int(s.key_len) != n_inf {
+		return false
+	}
+	ks := int(s.key_start)
+	if ks + n_inf > int(m.key_pool_len) {
+		return false
+	}
+	for i in 0 .. n_inf {
+		if unsafe { m.key_pool[ks + i] } != u32(ctx.inferences[i].type_parameter) {
+			return false
+		}
+	}
+	return true
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_types_after_memo_saving_key(mut m WorkerInferMemo, mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) {
+	saved_klen := m.key_scratch_len
+	mut saved_key := [128]u32{}
+	if saved_klen > 0 {
+		unsafe {
+			C.memcpy(&saved_key[0], &m.key_scratch[0], u64(saved_klen) * u64(sizeof(u32)))
+		}
+	}
+	c.infer_types_after_memo(mut ctx, source, target, sd, td, contravariant, depth)
+	if saved_klen > 0 {
+		m.key_scratch_len = saved_klen
+		unsafe {
+			C.memcpy(&m.key_scratch[0], &saved_key[0], u64(saved_klen) * u64(sizeof(u32)))
+		}
+	}
 }
 
 @[inline]
@@ -4079,10 +4181,16 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 	// 1. Check BLIND WorkerInferMemo key first (no prior_cands; handles !param_hit walks even when tot > 24).
 	blind_meta := base_meta & ~(u32(1) << 6)
 	blind_use_pool := fixed_mask != 0 || n_inf > 2
+	blind_direct_le4 := blind_use_pool && fixed_mask == 0 && n_inf <= 4
 	mut blind_hash := u64(0)
 	mut ok_bk := true
 	if !blind_use_pool {
 		blind_hash = fast_mix64(((u64(u32(source)) << 32) | u64(u32(target))) ^ (u64(blind_meta) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(tp0)) * u64(0xbf58_476d_1ce4_e5b9)) ^ u64(u32(tp1)))
+	} else if blind_direct_le4 {
+		tp2 := if n_inf >= 3 { ctx.inferences[2].type_parameter } else { mem.nil_type_id }
+		tp3 := if n_inf >= 4 { ctx.inferences[3].type_parameter } else { mem.nil_type_id }
+		blind_hash = wim_hash_no_prior_no_fixed_le4(source, target, blind_meta, tp0, tp1,
+			tp2, tp3, n_inf)
 	} else {
 		ok_bk, blind_hash = wim_build_key(mut m, ctx, source, target, blind_meta, fixed_mask,
 			false)
@@ -4091,34 +4199,65 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 		bb := int(fast_mix64(blind_hash) & wim_bucket_mask) << 1
 		unsafe {
 			bs0 := &m.slots[bb]
-			if (!has_prior || bs0.delta_len == 0)
-				&& wim_slot_matches(m, bs0, source, target, blind_hash, blind_meta, blind_use_pool,
-				tp0, tp1, depth) {
-				$if kestrel_prof ? {
-					if mut pw := prof_worker(c.worker_id) {
-						pw.infer_memo_hits++
-					}
-				}
-				if _unlikely_(ctx.sw_recording && (bs0.meta & (u32(1) << 7)) != 0) {
-					ctx.memo_depth_capped = true
-				}
-				ctx.wim_replay_deltas(m, bs0.delta_start, bs0.delta_len)
-				return true
-			}
 			bs1 := &m.slots[bb + 1]
-			if (!has_prior || bs1.delta_len == 0)
-				&& wim_slot_matches(m, bs1, source, target, blind_hash, blind_meta, blind_use_pool,
-				tp0, tp1, depth) {
-				$if kestrel_prof ? {
-					if mut pw := prof_worker(c.worker_id) {
-						pw.infer_memo_hits++
+			if blind_direct_le4 {
+				if (!has_prior || bs0.delta_len == 0)
+					&& wim_slot_matches_tp_pool(m, bs0, ctx, source, target, blind_hash,
+					blind_meta, n_inf, depth) {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.infer_memo_hits++
+						}
 					}
+					if _unlikely_(ctx.sw_recording && (bs0.meta & (u32(1) << 7)) != 0) {
+						ctx.memo_depth_capped = true
+					}
+					ctx.wim_replay_deltas(m, bs0.delta_start, bs0.delta_len)
+					return true
 				}
-				if _unlikely_(ctx.sw_recording && (bs1.meta & (u32(1) << 7)) != 0) {
-					ctx.memo_depth_capped = true
+				if (!has_prior || bs1.delta_len == 0)
+					&& wim_slot_matches_tp_pool(m, bs1, ctx, source, target, blind_hash,
+					blind_meta, n_inf, depth) {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.infer_memo_hits++
+						}
+					}
+					if _unlikely_(ctx.sw_recording && (bs1.meta & (u32(1) << 7)) != 0) {
+						ctx.memo_depth_capped = true
+					}
+					ctx.wim_replay_deltas(m, bs1.delta_start, bs1.delta_len)
+					return true
 				}
-				ctx.wim_replay_deltas(m, bs1.delta_start, bs1.delta_len)
-				return true
+			} else {
+				if (!has_prior || bs0.delta_len == 0)
+					&& wim_slot_matches(m, bs0, source, target, blind_hash, blind_meta,
+					blind_use_pool, tp0, tp1, depth) {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.infer_memo_hits++
+						}
+					}
+					if _unlikely_(ctx.sw_recording && (bs0.meta & (u32(1) << 7)) != 0) {
+						ctx.memo_depth_capped = true
+					}
+					ctx.wim_replay_deltas(m, bs0.delta_start, bs0.delta_len)
+					return true
+				}
+				if (!has_prior || bs1.delta_len == 0)
+					&& wim_slot_matches(m, bs1, source, target, blind_hash, blind_meta,
+					blind_use_pool, tp0, tp1, depth) {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.infer_memo_hits++
+						}
+					}
+					if _unlikely_(ctx.sw_recording && (bs1.meta & (u32(1) << 7)) != 0) {
+						ctx.memo_depth_capped = true
+					}
+					ctx.wim_replay_deltas(m, bs1.delta_start, bs1.delta_len)
+					return true
+				}
 			}
 		}
 	}
@@ -4210,22 +4349,11 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 	diag0 := c.file_diagnostics.len
 	sup0 := c.suppressed_diag_hit
 
-	mut saved_klen := u8(0)
-	mut saved_key := [128]u32{}
-	if ok_k && use_key_pool && m.key_scratch_len > 0 {
-		saved_klen = m.key_scratch_len
-		unsafe {
-			C.memcpy(&saved_key[0], &m.key_scratch[0], u64(saved_klen) * u64(sizeof(u32)))
-		}
-	}
-
-	c.infer_types_after_memo(mut ctx, source, target, sd, td, contravariant, depth)
-
-	if saved_klen > 0 {
-		m.key_scratch_len = saved_klen
-		unsafe {
-			C.memcpy(&m.key_scratch[0], &saved_key[0], u64(saved_klen) * u64(sizeof(u32)))
-		}
+	if ok_k && use_key_pool && (has_prior || !blind_direct_le4) {
+		c.infer_types_after_memo_saving_key(mut m, mut ctx, source, target, sd, td,
+			contravariant, depth)
+	} else {
+		c.infer_types_after_memo(mut ctx, source, target, sd, td, contravariant, depth)
 	}
 	st_taken := ctx.memo_steps - steps0
 	if sw_rec_started {
@@ -6631,6 +6759,69 @@ fn (mut c Checker) infer_try_mark_sig_no_free_tv(sig_id mem.SignatureId, sig &Si
 }
 
 @[noinline]
+fn (mut c Checker) infer_from_signature_lazy_params_slow(mut ctx InferenceContext, eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, eff_tsig &SignatureData, s_has_rest bool, contravariant bool, depth int) bool {
+	mut t_lm := LazyInferMask{}
+	mut inferred_any := false
+	if s_has_rest {
+		s_rest_i := eff_ssig.params_len - 1
+		for i in 0 .. eff_tsig.params_len {
+			raw_tp := c.store.sig_param_at(eff_tsig.params_start + i).param_type
+			tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp, mut t_lm)
+			if !tp_ok {
+				continue
+			}
+			need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+			if !need_inf {
+				continue
+			}
+			sp_ty := if i < s_rest_i {
+				c.infer_sig_param_type(eff_ssig, i)
+			} else {
+				c.get_sig_param_type_at(eff_ssig_id, i, true)
+			}
+			if sp_ty == mem.nil_type_id {
+				break
+			}
+			c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
+				depth)
+		}
+	} else {
+		n := if eff_ssig.params_len < eff_tsig.params_len {
+			eff_ssig.params_len
+		} else {
+			eff_tsig.params_len
+		}
+		for i in 0 .. n {
+			raw_tp := c.store.sig_param_at(eff_tsig.params_start + i).param_type
+			tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp, mut t_lm)
+			if !tp_ok {
+				continue
+			}
+			need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+			if !need_inf {
+				continue
+			}
+			inferred_any = true
+			sp_ty := c.infer_sig_param_type(eff_ssig, i)
+			c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
+				depth)
+		}
+	}
+	t_ret, t_ret_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, eff_tsig.resolved_ret_type,
+		mut t_lm)
+	if t_ret_ok {
+		need_ret, ret_idx := c.infer_target_slot_kind_fast(ctx, t_ret)
+		if need_ret {
+			inferred_any = true
+			eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+			c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx, contravariant,
+				depth)
+		}
+	}
+	return inferred_any
+}
+
+@[noinline]
 fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.SignatureId, t_call0 mem.SignatureId, contravariant bool, depth int) {
 	tsig := c.store.get_sig(t_call0)
 	if tsig.is_no_free_tv() {
@@ -6687,7 +6878,7 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 		ctx.skip_identical = true
 	}
 	t_is_lazy := eff_tsig.is_lazy_shell()
-	mut t_lm := LazyInferMask{}
+	s_is_lazy := eff_ssig.is_lazy_shell()
 	t_has_rest := eff_tsig.params_len > 0
 		&& c.store.sig_param_at(eff_tsig.params_start + eff_tsig.params_len - 1).is_rest
 	mut all_slots_skipped := !used_s_ctx && eff_tsig_id == t_call0 && t_tv_bits == 0
@@ -6696,85 +6887,114 @@ fn (mut c Checker) infer_from_signature(mut ctx InferenceContext, s_call0 mem.Si
 	if t_has_rest {
 		c.infer_from_sig_rest_param(mut ctx, eff_ssig_id, eff_ssig, eff_tsig_id, eff_tsig,
 			contravariant, depth)
+		mut t_lm := LazyInferMask{}
+		t_ret, t_ret_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, eff_tsig.resolved_ret_type,
+			mut t_lm)
+		if t_ret_ok {
+			need_ret, ret_idx := c.infer_target_slot_kind_fast(ctx, t_ret)
+			if need_ret {
+				eff_s_ret := if s_is_lazy {
+					c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+				} else {
+					eff_ssig.resolved_ret_type
+				}
+				c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx, contravariant,
+					depth)
+			}
+		}
 	} else {
 		s_has_rest := eff_ssig.params_len > 0
 			&& c.store.sig_param_at(eff_ssig.params_start + eff_ssig.params_len - 1).is_rest
-		if s_has_rest {
-			all_slots_skipped = false
-			s_rest_i := eff_ssig.params_len - 1
-			for i in 0 .. eff_tsig.params_len {
-				raw_tp := c.store.sig_param_at(eff_tsig.params_start + i).param_type
-				tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp,
-					mut t_lm)
-				if !tp_ok {
-					continue
-				}
-				need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
-				if !need_inf {
-					continue
-				}
-				sp_ty := if i < s_rest_i {
-					c.infer_sig_param_type(eff_ssig, i)
-				} else {
-					c.get_sig_param_type_at(eff_ssig_id, i, true)
-				}
-				if sp_ty == mem.nil_type_id {
-					break
-				}
-				// Parameter position flips variance!
-				c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
-					depth)
-			}
+		if t_is_lazy {
+			c.infer_from_signature_lazy_params_slow(mut ctx, eff_ssig_id, eff_ssig,
+				eff_tsig, s_has_rest, contravariant, depth)
 		} else {
-			n := if eff_ssig.params_len < eff_tsig.params_len {
+			if s_has_rest {
 				all_slots_skipped = false
-				eff_ssig.params_len
-			} else {
-				eff_tsig.params_len
-			}
-			if n == 1 {
-				raw_tp := c.store.sig_param_at(eff_tsig.params_start).param_type
-				tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp,
-					mut t_lm)
-				if tp_ok {
-					need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
-					if need_inf {
-						all_slots_skipped = false
-						sp_ty := c.infer_sig_param_type(eff_ssig, 0)
-						c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx,
-							!contravariant, depth)
-					}
-				}
-			} else {
-				for i in 0 .. n {
-					raw_tp := c.store.sig_param_at(eff_tsig.params_start + i).param_type
-					tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp,
-						mut t_lm)
-					if !tp_ok {
+				s_rest_i := eff_ssig.params_len - 1
+				for i in 0 .. eff_tsig.params_len {
+					tp_ty := c.store.sig_param_at(eff_tsig.params_start + i).param_type
+					if tp_ty == mem.nil_type_id {
 						continue
 					}
 					need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
 					if !need_inf {
 						continue
 					}
-					all_slots_skipped = false
-					sp_ty := c.infer_sig_param_type(eff_ssig, i)
+					sp_ty := if i < s_rest_i {
+						if s_is_lazy {
+							c.infer_sig_param_type(eff_ssig, i)
+						} else {
+							c.store.sig_param_at(eff_ssig.params_start + i).param_type
+						}
+					} else {
+						c.get_sig_param_type_at(eff_ssig_id, i, true)
+					}
+					if sp_ty == mem.nil_type_id {
+						break
+					}
 					// Parameter position flips variance!
 					c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
 						depth)
 				}
+			} else {
+				n := if eff_ssig.params_len < eff_tsig.params_len {
+					all_slots_skipped = false
+					eff_ssig.params_len
+				} else {
+					eff_tsig.params_len
+				}
+				if n == 1 {
+					tp_ty := c.store.sig_param_at(eff_tsig.params_start).param_type
+					if tp_ty != mem.nil_type_id {
+						need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+						if need_inf {
+							all_slots_skipped = false
+							sp_ty := if s_is_lazy {
+								c.infer_sig_param_type(eff_ssig, 0)
+							} else {
+								c.store.sig_param_at(eff_ssig.params_start).param_type
+							}
+							c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx,
+								!contravariant, depth)
+						}
+					}
+				} else {
+					for i in 0 .. n {
+						tp_ty := c.store.sig_param_at(eff_tsig.params_start + i).param_type
+						if tp_ty == mem.nil_type_id {
+							continue
+						}
+						need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+						if !need_inf {
+							continue
+						}
+						all_slots_skipped = false
+						sp_ty := if s_is_lazy {
+							c.infer_sig_param_type(eff_ssig, i)
+						} else {
+							c.store.sig_param_at(eff_ssig.params_start + i).param_type
+						}
+						// Parameter position flips variance!
+						c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx,
+							!contravariant, depth)
+					}
+				}
 			}
-		}
-	}
-	t_ret, t_ret_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, eff_tsig.resolved_ret_type,
-		mut t_lm)
-	if t_ret_ok {
-		need_ret, ret_idx := c.infer_target_slot_kind_fast(ctx, t_ret)
-		if need_ret {
-			all_slots_skipped = false
-			eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
-			c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx, contravariant,
-				depth)
+			t_ret := eff_tsig.resolved_ret_type
+			if t_ret != mem.nil_type_id {
+				need_ret, ret_idx := c.infer_target_slot_kind_fast(ctx, t_ret)
+				if need_ret {
+					all_slots_skipped = false
+					eff_s_ret := if s_is_lazy {
+						c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+					} else {
+						eff_ssig.resolved_ret_type
+					}
+					c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx,
+						contravariant, depth)
+				}
+			}
 		}
 	}
 	if all_slots_skipped {
@@ -8233,8 +8453,239 @@ fn (mut c Checker) resolve_call_multi_precheck_args(sigs []mem.SignatureId, elig
 	}
 }
 
+@[direct_array_access; inline]
+fn ovl_seen_insert_ptr(table &u32, mask u32, sig_id mem.SignatureId) bool {
+	key := u32(sig_id) + 1
+	h := (key ^ (key >> 16)) * u32(0x45d9_f3b)
+	mut idx := (h ^ (h >> 16)) & mask
+	for _ in 0 .. int(mask) + 1 {
+		cur := unsafe { table[int(idx)] }
+		if cur == 0 {
+			unsafe {
+				mut t := &u32(table)
+				t[int(idx)] = key
+			}
+			return true
+		}
+		if cur == key {
+			return false
+		}
+		idx = (idx + 1) & mask
+	}
+	return false
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) resolve_call_multi_sig_large_slow(expr mem.NodeId, sigs []mem.SignatureId, is_new bool, type_args []mem.TypeId, args []mem.NodeId, init_pre []mem.TypeId, synthetic_arg0 mem.TypeId) (mem.SignatureId, mem.TypeId) {
+	mut has_const_tp := false
+	mut cand_count := 0
+	mut only_sig := mem.nil_signature_id
+	mut elig_mask := u64(0)
+	mut elig_hi_buf := [4]u64{}
+	mut elig_hi_heap := []u64{}
+	mut elig_hi_ptr := unsafe { &elig_hi_buf[0] }
+	if sigs.len > 320 {
+		elig_hi_heap = []u64{len: (sigs.len - 64 + 63) >> 6}
+		elig_hi_ptr = unsafe { &elig_hi_heap[0] }
+	}
+	eff_arg_min, eff_arg_max := c.count_expanded_args_bounds(args)
+	for s_idx, sid in sigs {
+		sd := c.store.get_sig(sid)
+		has_rest_sd := (sd.flags & sig_has_rest_parameter) != 0
+		if eff_arg_max >= c.effective_sig_min_arg_count(sid, type_args, eff_arg_max)
+			&& (has_rest_sd || eff_arg_min <= int(sd.params_len)) {
+			cand_count++
+			only_sig = sid
+			if s_idx < 64 {
+				elig_mask |= u64(1) << u32(s_idx)
+			} else {
+				hi_i := s_idx - 64
+				unsafe {
+					elig_hi_ptr[hi_i >> 6] |= u64(1) << u32(hi_i & 63)
+				}
+			}
+			if !has_const_tp {
+				for ti in 0 .. sd.type_params_len {
+					tp := c.store.type_list_at(sd.type_params_start + ti)
+					if (c.store.get(tp).extra_u8 & 2) != 0 {
+						has_const_tp = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if cand_count == 1 && only_sig != mem.nil_signature_id {
+		if elig_hi_heap.cap > 0 {
+			unsafe {
+				elig_hi_heap.free()
+			}
+		}
+		return c.resolve_call_single_sig_ex(expr, only_sig, is_new, type_args, args, init_pre)
+	}
+	if cand_count == 0 {
+		if elig_hi_heap.cap > 0 {
+			unsafe {
+				elig_hi_heap.free()
+			}
+		}
+		return c.resolve_call_no_cand_overload_failure_slow(expr, sigs, type_args, args)
+	}
+	is_super := is_new
+		&& c.sf.kind(binder.skip_parentheses(c.sf, c.sf.tree.expression_of(expr))) == .super_keyword
+	mut pre_arg_buf := [16]mem.TypeId{}
+	mut pre_arg_types := if args.len <= 16 {
+		ptr_view(unsafe { &pre_arg_buf[0] }, args.len)
+	} else {
+		[]mem.TypeId{len: args.len}
+	}
+	if synthetic_arg0 != mem.nil_type_id && args.len > 0 {
+		pre_arg_types[0] = synthetic_arg0
+	}
+	if !has_const_tp {
+		c.resolve_call_multi_precheck_args(sigs, elig_mask, args, init_pre, mut pre_arg_types)
+	}
+	mut call_cache, cc_buf := unsafe { c.acquire_call_arg_cache(args, cand_count > 1) }
+	prev_cc := c.active_call_cache
+	c.active_call_cache = unsafe { &call_cache }
+	prev_sup := c.suppress_errors
+	prev_sup_hit := c.suppressed_diag_hit
+	prev_strict_ovl := c.in_strict_overload_pass
+	c.suppress_errors = true
+	c.in_strict_overload_pass = false
+	mut has_any_arg := false
+	for pt in pre_arg_types {
+		if pt != mem.nil_type_id && (c.store.flags(pt) & tf_any) != 0 {
+			has_any_arg = true
+			break
+		}
+	}
+	mut seen_stack := [64]u32{}
+	mut seen_heap := []u32{}
+	mut seen_len := 64
+	mut seen_mask := u32(63)
+	mut seen_ptr := unsafe { &seen_stack[0] }
+	if cand_count > 48 {
+		mut cap := 128
+		target := cand_count * 2
+		for cap < target {
+			cap <<= 1
+		}
+		seen_heap = []u32{len: cap}
+		seen_len = cap
+		seen_mask = u32(cap - 1)
+		seen_ptr = unsafe { &seen_heap[0] }
+	}
+	n_ovl_passes := if has_any_arg { 2 } else { 1 }
+	for pass_idx in 0 .. n_ovl_passes {
+		c.in_strict_overload_pass = has_any_arg && pass_idx == 0
+		if pass_idx > 0 {
+			unsafe {
+				vmemset(seen_ptr, 0, seen_len * int(sizeof(u32)))
+			}
+		}
+		for s_idx, sig_id in sigs {
+			if s_idx < 64 {
+				if (elig_mask & (u64(1) << u32(s_idx))) == 0 {
+					continue
+				}
+			} else {
+				hi_i := s_idx - 64
+				if (unsafe { elig_hi_ptr[hi_i >> 6] } & (u64(1) << u32(hi_i & 63))) == 0 {
+					continue
+				}
+			}
+			if !ovl_seen_insert_ptr(seen_ptr, seen_mask, sig_id) {
+				continue
+			}
+			diag_mark := c.file_diagnostics.len
+			c.suppressed_diag_hit = false
+			res_sig, ret_ty, ok := c.try_resolve_signature(expr, sig_id, type_args, args,
+				pre_arg_types, false)
+			if ok {
+				if seen_heap.cap > 0 {
+					unsafe {
+						seen_heap.free()
+					}
+				}
+				if elig_hi_heap.cap > 0 {
+					unsafe {
+						elig_hi_heap.free()
+					}
+				}
+				c.in_strict_overload_pass = prev_strict_ovl
+				had_sup := c.suppressed_diag_hit
+				c.suppress_errors = prev_sup
+				c.suppressed_diag_hit = prev_sup_hit || had_sup
+				if had_sup && !prev_sup {
+					r_sig2, r_ty2 := c.resolve_call_suppressed_diag_rerun_slow(expr,
+						sig_id, is_new, is_super, type_args, args, pre_arg_types,
+						mut call_cache, cc_buf, prev_cc, prev_strict_ovl)
+					if args.len > 16 {
+						unsafe {
+							pre_arg_types.free()
+						}
+					}
+					return r_sig2, r_ty2
+				}
+				c.active_call_cache = prev_cc
+				c.release_call_arg_cache(mut call_cache, cc_buf)
+				c.resolved_call_sigs.set(node_key(c.sf.file_id, expr), res_sig)
+				if is_new && !is_super && (c.store.get_sig(sig_id).flags & sig_abstract) != 0 {
+					c.error_at_node(expr, 2511)
+				}
+				c.in_strict_overload_pass = prev_strict_ovl
+				if args.len > 16 {
+					unsafe {
+						pre_arg_types.free()
+					}
+				}
+				return res_sig, ret_ty
+			}
+			if c.file_diagnostics.len > diag_mark {
+				c.file_diagnostics.trim(diag_mark)
+				call_cache.trim_gen++
+			}
+		}
+	}
+	if seen_heap.cap > 0 {
+		unsafe {
+			seen_heap.free()
+		}
+	}
+	if elig_hi_heap.cap > 0 {
+		unsafe {
+			elig_hi_heap.free()
+		}
+	}
+	c.in_strict_overload_pass = prev_strict_ovl
+	c.suppress_errors = prev_sup
+	c.suppressed_diag_hit = prev_sup_hit
+	call_cache.can_rollback = false
+	unsafe {
+		for mut e in call_cache.entries {
+			if e.fn_param_types.cap > 0 {
+				e.fn_param_types.free()
+			}
+			if e.diags.cap > 0 {
+				e.diags.free()
+			}
+		}
+		if call_cache.entries.len > 0 && !isnil(cc_buf) && call_cache.entries.data == cc_buf {
+			vmemset(cc_buf, 0, call_cache.entries.len * int(sizeof(CallArgCacheEntry)))
+		}
+	}
+	call_cache.entries.clear()
+	return c.resolve_call_overload_failure_ex(expr, sigs, type_args, args, pre_arg_types,
+		prev_cc, mut call_cache, cc_buf)
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.SignatureId, is_new bool, type_args []mem.TypeId, args []mem.NodeId, init_pre []mem.TypeId, synthetic_arg0 mem.TypeId) (mem.SignatureId, mem.TypeId) {
+	if _unlikely_(sigs.len > 8) {
+		return c.resolve_call_multi_sig_large_slow(expr, sigs, is_new, type_args, args,
+			init_pre, synthetic_arg0)
+	}
 	// Pre-check non-context-sensitive arguments ONCE across all overload candidates
 	// so nested overloaded calls (e.g. Effect `pipe`/`dual`) remain O(N) instead of O(M^D).
 	mut has_const_tp := false
@@ -8249,16 +8700,14 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 			&& (has_rest_sd || eff_arg_min <= int(sd.params_len)) {
 			cand_count++
 			only_sig = sid
-			if s_idx < 64 {
-				elig_mask |= u64(1) << u32(s_idx)
-			}
-		}
-		if !has_const_tp {
-			for ti in 0 .. sd.type_params_len {
-				tp := c.store.type_list_at(sd.type_params_start + ti)
-				if (c.store.get(tp).extra_u8 & 2) != 0 {
-					has_const_tp = true
-					break
+			elig_mask |= u64(1) << u32(s_idx)
+			if !has_const_tp {
+				for ti in 0 .. sd.type_params_len {
+					tp := c.store.type_list_at(sd.type_params_start + ti)
+					if (c.store.get(tp).extra_u8 & 2) != 0 {
+						has_const_tp = true
+						break
+					}
 				}
 			}
 		}
@@ -8306,21 +8755,12 @@ fn (mut c Checker) resolve_call_multi_sig_ex(expr mem.NodeId, sigs []mem.Signatu
 	for pass_idx in 0 .. n_ovl_passes {
 		c.in_strict_overload_pass = has_any_arg && pass_idx == 0
 		for s_idx, sig_id in sigs {
-			if s_idx < 64 {
-				if (elig_mask & (u64(1) << u32(s_idx))) == 0 {
-					continue
-				}
-			} else {
-				sd0 := c.store.get_sig(sig_id)
-				has_rest0 := (sd0.flags & sig_has_rest_parameter) != 0
-				if eff_arg_max < c.effective_sig_min_arg_count(sig_id, type_args, eff_arg_max)
-					|| (!has_rest0 && eff_arg_min > int(sd0.params_len)) {
-					continue
-				}
+			if (elig_mask & (u64(1) << u32(s_idx))) == 0 {
+				continue
 			}
 			mut dup_sig := false
 			for pi in 0 .. s_idx {
-				if pi < 64 && (elig_mask & (u64(1) << u32(pi))) == 0 {
+				if (elig_mask & (u64(1) << u32(pi))) == 0 {
 					continue
 				}
 				if sigs[pi] == sig_id {
@@ -11861,4 +12301,124 @@ fn (mut c Checker) get_contextual_element_type(arr_ctx_in mem.TypeId, idx int) m
 		return c.store.type_list_at(d.scalar0)
 	}
 	return mem.nil_type_id
+}
+
+pub fn wim_key_parity_check_for_test() bool {
+	mut m := WorkerInferMemo{}
+	mut pool := [64]u32{}
+	m.key_pool = unsafe { &pool[0] }
+	source := mem.TypeId(101)
+	target := mem.TypeId(202)
+	for n_inf in 0 .. 7 {
+		mut ctx := InferenceContext{
+			inferences: []InferenceInfo{len: n_inf}
+		}
+		for i in 0 .. n_inf {
+			ctx.inferences[i].type_parameter = mem.TypeId(1000 + i * 17)
+		}
+		base_meta := (u32(1) << 31) | u32(n_inf)
+		ok, h_slow := wim_build_key(mut m, &ctx, source, target, base_meta, 0, false)
+		if !ok {
+			return false
+		}
+		mut ref_h := (u64(u32(source)) << 32) | u64(u32(target))
+		ref_h = fast_mix64(ref_h ^ (u64(base_meta) * u64(0x9e37_79b9_7f4a_7c15)))
+		for i in 0 .. int(m.key_scratch_len) {
+			ref_h = fast_mix64(ref_h ^ u64(m.key_scratch[i]))
+		}
+		if h_slow != ref_h || int(m.key_scratch_len) != n_inf {
+			return false
+		}
+		if n_inf <= 4 {
+			tp0 := if n_inf >= 1 { ctx.inferences[0].type_parameter } else { mem.nil_type_id }
+			tp1 := if n_inf >= 2 { ctx.inferences[1].type_parameter } else { mem.nil_type_id }
+			tp2 := if n_inf >= 3 { ctx.inferences[2].type_parameter } else { mem.nil_type_id }
+			tp3 := if n_inf >= 4 { ctx.inferences[3].type_parameter } else { mem.nil_type_id }
+			h_fast := wim_hash_no_prior_no_fixed_le4(source, target, base_meta, tp0,
+				tp1, tp2, tp3, n_inf)
+			if h_fast != h_slow || h_fast != ref_h {
+				return false
+			}
+			for i in 0 .. n_inf {
+				pool[i] = u32(ctx.inferences[i].type_parameter)
+			}
+			m.key_pool_len = u32(n_inf)
+			slot := WorkerInferMemoSlot{
+				source:    source
+				target:    target
+				key_hash:  h_fast
+				meta:      base_meta
+				key_start: 0
+				key_len:   u16(n_inf)
+			}
+			if !wim_slot_matches_tp_pool(&m, &slot, &ctx, source, target, h_fast, base_meta,
+				n_inf, 0) {
+				return false
+			}
+			if n_inf > 0 {
+				orig := ctx.inferences[n_inf - 1].type_parameter
+				ctx.inferences[n_inf - 1].type_parameter = mem.TypeId(u32(orig) + 1)
+				if wim_slot_matches_tp_pool(&m, &slot, &ctx, source, target, h_fast,
+					base_meta, n_inf, 0) {
+					return false
+				}
+				ctx.inferences[n_inf - 1].type_parameter = orig
+			}
+			if wim_slot_matches_tp_pool(&m, &slot, &ctx, source, mem.TypeId(u32(target) + 1),
+				h_fast, base_meta, n_inf, 0) {
+				return false
+			}
+		}
+		if n_inf > 0 {
+			ctx.inferences[0].is_fixed = true
+			ctx.inferences[0].inferred_type = mem.TypeId(555 + n_inf)
+			ctx.inferences[0].candidates = [mem.TypeId(700 + n_inf)]
+			ctx.inferences[0].contra_candidates = [mem.TypeId(800 + n_inf)]
+			ctx.inferences[0].fallback_candidates = [mem.TypeId(900 + n_inf)]
+			fm := wim_fixed_mask(&ctx)
+			meta_p := base_meta | (u32(1) << 6) | ((fm & 0xff) << 8)
+			ok_p, h_p := wim_build_key(mut m, &ctx, source, target, meta_p, fm, true)
+			if !ok_p {
+				return false
+			}
+			mut ref_p := (u64(u32(source)) << 32) | u64(u32(target))
+			ref_p = fast_mix64(ref_p ^ (u64(meta_p) * u64(0x9e37_79b9_7f4a_7c15)))
+			for i in 0 .. int(m.key_scratch_len) {
+				ref_p = fast_mix64(ref_p ^ u64(m.key_scratch[i]))
+			}
+			if h_p != ref_p {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+pub fn ovl_seen_dedup_check_for_test(sigs []u32) []u32 {
+	mut stack := [64]u32{}
+	mut heap := []u32{}
+	mut mask := u32(63)
+	mut ptr := unsafe { &stack[0] }
+	if sigs.len > 48 {
+		mut cap := 128
+		target := sigs.len * 2
+		for cap < target {
+			cap <<= 1
+		}
+		heap = []u32{len: cap}
+		mask = u32(cap - 1)
+		ptr = unsafe { &heap[0] }
+	}
+	mut out := []u32{cap: sigs.len}
+	for s in sigs {
+		if ovl_seen_insert_ptr(ptr, mask, mem.SignatureId(s)) {
+			out << s
+		}
+	}
+	if heap.cap > 0 {
+		unsafe {
+			heap.free()
+		}
+	}
+	return out
 }
