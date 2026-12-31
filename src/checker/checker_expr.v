@@ -4219,45 +4219,158 @@ fn (mut c Checker) report_nullable_property_access(expr mem.NodeId, obj_ty mem.T
 	}
 }
 
+struct PropAccessIdentResult {
+	ty     mem.TypeId
+	is_mod bool
+}
+
 @[noinline]
-fn (mut c Checker) check_property_access_module_fast(node mem.NodeId, expr mem.NodeId, atom mem.AtomId, prop_name_in string) mem.TypeId {
-	mut prop_name := prop_name_in
+fn (mut c Checker) check_property_access_module_sym(node mem.NodeId, rsym_id GlobalSymbolId, atom mem.AtomId) mem.TypeId {
+	mut exp_gid := if e := c.env.get_export(rsym_id, atom) {
+		e
+	} else {
+		nil_global_symbol_id
+	}
+	if exp_gid == nil_global_symbol_id {
+		exp_gid = c.lookup_symbol_module_export(rsym_id, c.atom_text(atom), 0)
+	}
+	if exp_gid == nil_global_symbol_id {
+		if eq := c.env.get_export(rsym_id, c.export_eq_atom) {
+			eq_res := c.resolve_alias(eq)
+			if e := c.env.get_export(eq_res, atom) {
+				exp_gid = e
+			}
+		}
+	}
+	if exp_gid != nil_global_symbol_id {
+		exp_resolved := c.resolve_alias(exp_gid)
+		ef := c.env.symbol_flags(exp_resolved)
+		if (ef & (binder.sym_value | binder.sym_value_module | binder.sym_namespace_module | binder.sym_alias)) != 0 {
+			res_ty := c.get_type_of_symbol(exp_gid)
+			if isnil(c.bf) || c.bf.flows.nodes.len <= 1 || c.bf.flow_of(node) == mem.nil_flow_id {
+				return res_ty
+			}
+			return c.get_flow_type_of_reference(node, res_ty, res_ty, mem.nil_node_id)
+		}
+	}
+	return mem.nil_type_id
+}
+
+@[noinline]
+fn (mut c Checker) check_property_access_module_fast(node mem.NodeId, expr mem.NodeId, atom mem.AtomId) mem.TypeId {
 	expr_sym := c.get_resolved_symbol(expr)
 	if expr_sym != nil_global_symbol_id {
 		rsym_id := c.resolve_alias(expr_sym)
 		rsym_flags := c.env.symbol_flags(rsym_id)
 		if (rsym_flags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
-			mut exp_gid := if e := c.env.get_export(rsym_id, atom) {
-				e
+			return c.check_property_access_module_sym(node, rsym_id, atom)
+		}
+	}
+	return mem.nil_type_id
+}
+
+@[noinline]
+fn (mut c Checker) check_property_access_ident(node mem.NodeId, expr mem.NodeId, atom mem.AtomId) PropAccessIdentResult {
+	expr_atom := c.sf.tree.identifier_atom(expr)
+	if expr_atom == c.undefined_atom {
+		return PropAccessIdentResult{
+			ty: c.store.undefined_type
+		}
+	}
+	// Resolve via canonical `mtag = 1` (`get_resolved_symbol`), which already powers
+	// module_fast, flow narrowing, and cross-worker `shared_resolved_sym_cache`.
+	// Reuse `expr_sym` directly for non-module value operands so `ident.prop` never
+	// falls through into a second `mtag = 0` lookup in `check_identifier`.
+	expr_sym := c.get_resolved_symbol(expr)
+	if expr_sym != nil_global_symbol_id {
+		sflags := c.env.symbol_flags(expr_sym)
+		mut can_reuse := (sflags & binder.sym_value) != 0
+		if (sflags & (binder.sym_value_module | binder.sym_namespace_module | binder.sym_alias)) != 0 {
+			rsym := if (sflags & binder.sym_alias) != 0 {
+				c.resolve_alias(expr_sym)
 			} else {
-				nil_global_symbol_id
+				expr_sym
 			}
-			if exp_gid == nil_global_symbol_id {
-				if prop_name == '' {
-					prop_name = c.atom_text(atom)
-				}
-				exp_gid = c.lookup_symbol_module_export(rsym_id, prop_name, 0)
-			}
-			if exp_gid == nil_global_symbol_id {
-				if eq := c.env.get_export(rsym_id, c.export_eq_atom) {
-					eq_res := c.resolve_alias(eq)
-					if e := c.env.get_export(eq_res, atom) {
-						exp_gid = e
+			if rsym != nil_global_symbol_id {
+				rflags := c.env.symbol_flags(rsym)
+				if (rflags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+					mod_ty := c.check_property_access_module_sym(node, rsym, atom)
+					if mod_ty != mem.nil_type_id {
+						return PropAccessIdentResult{
+							ty:     mod_ty
+							is_mod: true
+						}
 					}
 				}
-			}
-			if exp_gid != nil_global_symbol_id {
-				exp_resolved := c.resolve_alias(exp_gid)
-				ef := c.env.symbol_flags(exp_resolved)
-				if (ef & (binder.sym_value | binder.sym_value_module | binder.sym_namespace_module | binder.sym_alias)) != 0 {
-					res_ty := c.get_type_of_symbol(exp_gid)
-					if isnil(c.bf) || c.bf.flows.nodes.len <= 1
-						|| c.bf.flow_of(node) == mem.nil_flow_id {
-						return res_ty
-					}
-					return c.get_flow_type_of_reference(node, res_ty, res_ty, mem.nil_node_id)
+				if !can_reuse && (sflags & binder.sym_alias) != 0 {
+					can_reuse = (rflags & (binder.sym_value | binder.sym_alias)) != 0
 				}
 			}
+		}
+		if expr_atom != mem.empty_atom_id && can_reuse && _likely_(isnil(c.active_call_cache)) {
+			decl_ty := c.get_type_of_symbol(expr_sym)
+			if _unlikely_(c.flow_depth == 0 && !c.suppress_errors && !c.sf.is_declaration_file) {
+				c.check_tdz_usage_before_decl(expr_sym, expr)
+			}
+			if isnil(c.bf) || c.bf.flows.nodes.len <= 1 || c.bf.flow_of(expr) == mem.nil_flow_id {
+				return PropAccessIdentResult{
+					ty: decl_ty
+				}
+			}
+			return PropAccessIdentResult{
+				ty: c.check_identifier_flow_slow(expr, decl_ty)
+			}
+		}
+		return PropAccessIdentResult{
+			ty: c.check_expression(expr)
+		}
+	}
+	if expr_atom != mem.empty_atom_id && _likely_(isnil(c.active_call_cache)) {
+		return PropAccessIdentResult{
+			ty: c.check_identifier_unresolved(expr, expr_atom)
+		}
+	}
+	return PropAccessIdentResult{
+		ty: c.check_expression(expr)
+	}
+}
+
+@[noinline]
+fn (mut c Checker) check_property_access_chain_module_fast(node mem.NodeId, expr mem.NodeId, atom mem.AtomId) mem.TypeId {
+	mut root := expr
+	mut rk := ast.SyntaxKind.property_access_expression
+	mut depth := 0
+	for rk == .property_access_expression && depth < 4 {
+		root = c.sf.tree.expression_of(root)
+		rk = c.sf.kind(root)
+		depth++
+	}
+	if rk == .property_access_expression {
+		return c.check_property_access_module_fast(node, expr, atom)
+	}
+	if rk != .identifier {
+		return mem.nil_type_id
+	}
+	root_atom := c.sf.tree.identifier_atom(root)
+	if root_atom == c.undefined_atom {
+		return mem.nil_type_id
+	}
+	if root_atom == mem.empty_atom_id || root_atom == c.global_this_atom {
+		return c.check_property_access_module_fast(node, expr, atom)
+	}
+	root_sym := c.get_resolved_symbol(root)
+	if root_sym == nil_global_symbol_id {
+		return mem.nil_type_id
+	}
+	rflags := c.env.symbol_flags(root_sym)
+	if (rflags & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+		return c.check_property_access_module_fast(node, expr, atom)
+	}
+	if (rflags & binder.sym_alias) != 0 {
+		rr := c.resolve_alias(root_sym)
+		if rr != nil_global_symbol_id
+			&& (c.env.symbol_flags(rr) & (binder.sym_value_module | binder.sym_namespace_module)) != 0 {
+			return c.check_property_access_module_fast(node, expr, atom)
 		}
 	}
 	return mem.nil_type_id
@@ -4274,19 +4387,31 @@ fn (mut c Checker) check_property_access(node mem.NodeId) mem.TypeId {
 			atom = c.intern_atom(prop_name)
 		}
 	}
+	mut obj_ty := mem.nil_type_id
 	// Fast path: direct module / namespace member access (`Effect.gen`, `React.FC`, `Schema.Struct`)
 	// avoids eagerly resolving all exports of large modules like Effect or React.
+	// Resolve identifier operands once via `mtag = 0` so non-module accesses never pay both
+	// `mtag = 1` (module_fast) and `mtag = 0` (check_identifier) resolution.
 	if pv.question_dot_token == mem.nil_node_id && atom != mem.empty_atom_id {
 		ek := c.sf.kind(pv.expression)
-		if ek == .identifier || ek == .property_access_expression {
-			mod_ty := c.check_property_access_module_fast(node, pv.expression, atom,
-				prop_name)
+		if ek == .identifier {
+			ir := c.check_property_access_ident(node, pv.expression, atom)
+			if ir.is_mod {
+				return ir.ty
+			}
+			obj_ty = ir.ty
+		} else if ek == .property_access_expression {
+			mod_ty := c.check_property_access_chain_module_fast(node, pv.expression, atom)
 			if mod_ty != mem.nil_type_id {
 				return mod_ty
 			}
+			obj_ty = c.check_expression(pv.expression)
+		} else {
+			obj_ty = c.check_expression(pv.expression)
 		}
+	} else {
+		obj_ty = c.check_expression(pv.expression)
 	}
-	obj_ty := c.check_expression(pv.expression)
 	obj_flags := c.store.flags(obj_ty)
 	strict_null := c.strict_null_checks()
 
