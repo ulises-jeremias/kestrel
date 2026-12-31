@@ -6443,7 +6443,7 @@ fn (mut c Checker) report_member_assignability_error(mn mem.NodeId, mtxt string,
 	}
 }
 
-fn (mut c Checker) get_implements_this_mapper(imp_ty mem.TypeId, instance_ty mem.TypeId) (mem.TypeId, MapperId) {
+fn (mut c Checker) get_implements_this_mapper(imp_ty mem.TypeId, instance_ty mem.TypeId) (mem.TypeId, mem.TypeId, MapperId) {
 	imp_d := c.store.types.get_unchecked(u32(imp_ty))
 	if imp_d.kind == .type_reference && imp_d.type0 != mem.nil_type_id {
 		if base_this := c.get_this_type_if_present(imp_d.type0) {
@@ -6472,11 +6472,11 @@ fn (mut c Checker) get_implements_this_mapper(imp_ty mem.TypeId, instance_ty mem
 					tps.free()
 					args.free()
 				}
-				return imp_d.type0, mapper
+				return imp_d.type0, base_this, mapper
 			}
 		}
 	}
-	return mem.nil_type_id, nil_mapper_id
+	return mem.nil_type_id, mem.nil_type_id, nil_mapper_id
 }
 
 fn (mut c Checker) report_implements_member_errors(members []mem.NodeId, instance_ty mem.TypeId, imp_ty mem.TypeId) bool {
@@ -6487,13 +6487,15 @@ fn (mut c Checker) report_implements_member_errors(members []mem.NodeId, instanc
 	if t := c.get_this_type_if_present(imp_ty) {
 		base_this = t
 	}
-	this_mapper := if base_this != mem.nil_type_id && base_this != instance_ty {
-		c.store.create_simple_type_mapper(base_this, instance_ty)
+	bp_this_target := if base_this != mem.nil_type_id && base_this != instance_ty {
+		instance_ty
 	} else {
-		nil_mapper_id
+		mem.nil_type_id
 	}
+	mut this_mapper := nil_mapper_id
 	mut ref_mapper_init := false
 	mut ref_decl := mem.nil_type_id
+	mut ref_base_this := mem.nil_type_id
 	mut ref_mapper := nil_mapper_id
 	mut derived_name := ''
 	mut base_name := ''
@@ -6515,29 +6517,29 @@ fn (mut c Checker) report_implements_member_errors(members []mem.NodeId, instanc
 			continue
 		}
 		atom := c.intern_atom(mtxt)
-		if bp := c.get_property_of_type(imp_ty, atom) {
+		if bp := c.get_property_of_type_ex(imp_ty, atom, bp_this_target) {
 			if dp := c.get_property_of_type(instance_ty, atom) {
 				if !bp.is_private() && !dp.is_private() && bp.is_protected() == dp.is_protected() {
-					bp_ty := if this_mapper != nil_mapper_id
-						&& (c.store.get_tp_var_bits(bp.prop_type) & 3) != 1 {
-						c.instantiate_type(bp.prop_type, this_mapper)
-					} else {
-						bp.prop_type
+					if !ref_mapper_init {
+						ref_mapper_init = true
+						ref_decl, ref_base_this, ref_mapper = c.get_implements_this_mapper(imp_ty,
+							instance_ty)
 					}
-					if !c.is_type_assignable_to(dp.prop_type, bp_ty) {
-						if !ref_mapper_init {
-							ref_mapper_init = true
-							ref_decl, ref_mapper = c.get_implements_this_mapper(imp_ty,
+					mut bp_ty := bp.prop_type
+					if ref_mapper != nil_mapper_id {
+						if raw_bp := c.get_property_of_type_ex(ref_decl, atom, ref_base_this) {
+							bp_ty = c.instantiate_type(raw_bp.prop_type, ref_mapper)
+						}
+					} else if bp_this_target != mem.nil_type_id
+						&& (c.in_progress_props.len > 0 || c.resolving_tr_props_len > 0)
+						&& (c.store.get_tp_var_bits(bp.prop_type) & 3) != 1 {
+						if this_mapper == nil_mapper_id {
+							this_mapper = c.store.create_simple_type_mapper(base_this,
 								instance_ty)
 						}
-						if ref_mapper != nil_mapper_id {
-							if raw_bp := c.get_property_of_type(ref_decl, atom) {
-								raw_bp_ty := c.instantiate_type(raw_bp.prop_type, ref_mapper)
-								if c.is_type_assignable_to(dp.prop_type, raw_bp_ty) {
-									continue
-								}
-							}
-						}
+						bp_ty = c.instantiate_type(bp.prop_type, this_mapper)
+					}
+					if !c.is_type_assignable_to(dp.prop_type, bp_ty) {
 						if derived_name == '' {
 							derived_name = c.type_to_string(instance_ty)
 							base_name = c.type_to_string(imp_ty)
