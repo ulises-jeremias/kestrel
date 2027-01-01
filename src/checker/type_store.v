@@ -5654,66 +5654,6 @@ fn (mut st TypeStore) set_sig_member_id_if_empty(sig mem.SignatureId, mid u32) u
 
 @[noinline]
 fn (mut st TypeStore) publish_single_call_sig_member_fresh(id mem.TypeId, sig mem.SignatureId) &ResolvedMembers {
-	if st.shared {
-		d := st.types.get_unchecked(u32(id))
-		if (d.object_flags & of_single_signature_type) != 0 {
-			if sig != mem.nil_signature_id {
-				existing := st.get_sig_member_id(sig)
-				if existing != 0 {
-					winner := st.set_members_id_if_empty(id, existing)
-					return st.members.get_unchecked(winner)
-				}
-				cs_st := st.sig_lists.alloc_one(u32(sig))
-				mid := st.members.alloc_slot_id()
-				mut rm := unsafe { &st.members.base[mid] }
-				rm.call_sigs_start = cs_st
-				rm.call_sigs_len = 1
-				canon := st.set_sig_member_id_if_empty(sig, mid)
-				winner := st.set_members_id_if_empty(id, canon)
-				return st.members.get_unchecked(winner)
-			}
-			cs_st := st.sig_lists.alloc_one(u32(sig))
-			mid := st.members.alloc_slot_id()
-			mut rm := unsafe { &st.members.base[mid] }
-			rm.call_sigs_start = cs_st
-			rm.call_sigs_len = 1
-			winner := st.set_members_id_if_empty(id, mid)
-			return st.members.get_unchecked(winner)
-		}
-		if !isnil(st.fast_members_cache) {
-			skey := (u64(sig) * u64(0x94d0_49bb_1331_11eb)) ^ u64(0x51a1_0001)
-			fh := fast_pair_hash(skey)
-			if cached_mid := st.fast_members_cache.get_with_hash(skey, fh) {
-				rm := st.members.get_unchecked(cached_mid)
-				if rm.props_len == 0 && rm.call_sigs_len == 1 && rm.ctor_sigs_len == 0
-					&& rm.indices_len == 0 && st.sig_list_at(rm.call_sigs_start) == sig {
-					winner := st.set_members_id_if_empty(id, cached_mid)
-					return st.members.get_unchecked(winner)
-				}
-			}
-			if sig != mem.nil_signature_id {
-				existing := st.get_sig_member_id(sig)
-				if existing != 0 {
-					_ = st.fast_members_cache.insert_or_get_hashed(skey, fh, existing)
-					winner := st.set_members_id_if_empty(id, existing)
-					return st.members.get_unchecked(winner)
-				}
-			}
-			cs_st := st.sig_lists.alloc_one(u32(sig))
-			mid := st.members.alloc_slot_id()
-			mut rm := unsafe { &st.members.base[mid] }
-			rm.call_sigs_start = cs_st
-			rm.call_sigs_len = 1
-			canon := if sig != mem.nil_signature_id {
-				st.set_sig_member_id_if_empty(sig, mid)
-			} else {
-				mid
-			}
-			_ = st.fast_members_cache.insert_or_get_hashed(skey, fh, canon)
-			winner := st.set_members_id_if_empty(id, canon)
-			return st.members.get_unchecked(winner)
-		}
-	}
 	if sig != mem.nil_signature_id {
 		existing := st.get_sig_member_id(sig)
 		if existing != 0 {

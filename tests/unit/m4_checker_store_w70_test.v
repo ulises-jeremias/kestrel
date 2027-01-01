@@ -61,7 +61,7 @@ fn test_w70_is_small_and_med_lo_cache_scaling() {
 	assert st_lo.fast_pair_isect_cache_bytes() == u64(65536) * 16
 	assert st_lo.fast_merged_mapper.alloc_bytes() == u64(32768) * 16
 	assert st_lo.fast_array_mapper.alloc_bytes() == u64(65536) * 16
-	assert st_lo.shared_resolved_sym_cache.alloc_bytes() == u64(262144) * 16
+	assert st_lo.shared_resolved_sym_cache.alloc_bytes() == u64(131072) * 16
 	st_lo.free()
 	unsafe {
 		free(st_lo)

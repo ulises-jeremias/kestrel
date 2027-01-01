@@ -56,7 +56,7 @@ fn test_w60_single_call_sig_member_of_single_sig_and_sibling_reuse() {
 			assert st.get_members_id(tid_inst) == st.get_members_id(tid_anon)
 		}
 
-		// Non-of_single_signature_type objects still deduplicate via fast_members_cache.
+		// Non-of_single_signature_type objects deduplicate via sig_members_by_sig without polluting fast_members_cache.
 		t1 := st.alloc_raw_type(checker.TypeData{
 			flags: checker.tf_object
 			kind:  .object
@@ -70,7 +70,7 @@ fn test_w60_single_call_sig_member_of_single_sig_and_sibling_reuse() {
 		assert rm1.call_sigs_len == 1
 		if is_shared {
 			assert rm1 == rm2
-			assert st.fast_members_cache.count() == 1
+			assert st.fast_members_cache.count() == 0
 		}
 
 		st.free()
