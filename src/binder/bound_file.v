@@ -2,6 +2,7 @@ module binder
 
 import ast
 import diag
+import math.bits
 import mem
 import module as mod
 
@@ -66,6 +67,8 @@ pub const bf_map_jsdoc_throws = u16(1) << 7
 pub const bf_map_symbol = u16(1) << 8
 pub const bf_map_locals = u16(1) << 9
 pub const bf_map_flow = u16(1) << 10
+pub const bf_mod_decls_cached = u16(1) << 11
+pub const bf_has_mod_decls = u16(1) << 12
 pub const bf_has_default_export = u16(1) << 13
 pub const bf_atoms_cached = u16(1) << 14
 pub const bf_lazy_sentinel = u16(1) << 15
@@ -249,8 +252,116 @@ pub fn (mut b BoundFile) set_local_symbol(node mem.NodeId, sym mem.SymbolId) {
 	b.u_local_sym.set(u32(node), u32(sym))
 }
 
+@[inline; noalloc]
+pub fn (b &BoundFile) has_locals_rank() bool {
+	return !isnil(b.u_locals.slots) && b.u_locals.grow == 0
+}
+
+@[inline; noalloc]
+pub fn (b &BoundFile) locals_rank_cap() u32 {
+	return if !isnil(b.u_locals.slots) && b.u_locals.grow == 0 { b.u_locals.len } else { u32(0) }
+}
+
+@[direct_array_access; noinline]
+fn (mut b BoundFile) grow_locals_rank_insert(node mem.NodeId, table SymbolTableId) {
+	if table == nil_symbol_table_id || isnil(b.sf) || b.sf.tree_freed
+		|| int(node) + 5 >= b.sf.tree.pool.words.len {
+		return
+	}
+	uid := b.sf.tree.node_uid(node)
+	if uid >= u32(16_777_216) {
+		return
+	}
+	old_ptr := unsafe { &u64(voidptr(b.u_locals.slots)) }
+	old_cap := b.u_locals.len
+	old_nwords := (old_cap + 63) >> 6
+	old_bases := unsafe { &u16(voidptr(&u8(old_ptr) + (old_nwords * 8))) }
+	old_vals_off := ((old_nwords * 10) + 3) & ~u32(3)
+	old_vals := unsafe { &SymbolTableId(voidptr(&u8(old_ptr) + old_vals_off)) }
+	old_cnt := u32(unsafe { old_bases[old_nwords - 1] }) + u32(bits.ones_count_64(unsafe { old_ptr[old_nwords - 1] }))
+	if old_cnt >= u32(65535) {
+		return
+	}
+	new_cap := if uid + 1 > old_cap { uid + 1 } else { old_cap }
+	new_nwords := (new_cap + 63) >> 6
+	new_vals_off := ((new_nwords * 10) + 3) & ~u32(3)
+	new_cnt := old_cnt + 1
+	total_bytes := new_vals_off + new_cnt * 4
+	raw := mem.alloc_noscan_raw(uint(total_bytes))
+	if isnil(raw) {
+		return
+	}
+	unsafe {
+		C.memset(raw, 0, uint(total_bytes))
+	}
+	mut new_bits := unsafe { &u64(raw) }
+	mut new_bases := unsafe { &u16(voidptr(&u8(raw) + (new_nwords * 8))) }
+	mut new_vals := unsafe { &SymbolTableId(voidptr(&u8(raw) + new_vals_off)) }
+	for w := u32(0); w < old_nwords; w++ {
+		unsafe {
+			new_bits[w] = old_ptr[w]
+		}
+	}
+	tw := uid >> 6
+	tbit := u64(1) << (uid & 63)
+	unsafe {
+		new_bits[tw] |= tbit
+	}
+	mut running := u16(0)
+	for w := u32(0); w < new_nwords; w++ {
+		unsafe {
+			new_bases[w] = running
+		}
+		running += u16(bits.ones_count_64(unsafe { new_bits[w] }))
+	}
+	new_idx := u32(unsafe { new_bases[tw] }) + u32(bits.ones_count_64(unsafe { new_bits[tw] } & (tbit - 1)))
+	for j := u32(0); j < new_idx; j++ {
+		unsafe {
+			new_vals[j] = old_vals[j]
+		}
+	}
+	unsafe {
+		new_vals[new_idx] = table
+	}
+	for j := new_idx; j < old_cnt; j++ {
+		unsafe {
+			new_vals[j + 1] = old_vals[j]
+		}
+	}
+	mem.free_noscan(old_ptr)
+	b.u_locals.slots = unsafe { &UnmanagedSlotU32(raw) }
+	b.u_locals.len = new_cap
+	b.u_locals.mask = ((total_bytes + 7) >> 3) - 1
+	b.u_locals.grow = 0
+}
+
 @[inline]
 pub fn (mut b BoundFile) set_locals(node mem.NodeId, table SymbolTableId) {
+	if _unlikely_(b.has_locals_rank()) {
+		if !isnil(b.sf) && !b.sf.tree_freed && int(node) + 5 < b.sf.tree.pool.words.len {
+			uid := b.sf.tree.node_uid(node)
+			cap := b.u_locals.len
+			if uid < cap {
+				rank_ptr := unsafe { &u64(voidptr(b.u_locals.slots)) }
+				w := uid >> 6
+				bit := u64(1) << (uid & 63)
+				mask := unsafe { rank_ptr[w] }
+				if (mask & bit) != 0 {
+					nwords := (cap + 63) >> 6
+					bases := unsafe { &u16(voidptr(&u8(rank_ptr) + (nwords * 8))) }
+					vals_off := ((nwords * 10) + 3) & ~u32(3)
+					vals := unsafe { &SymbolTableId(voidptr(&u8(rank_ptr) + vals_off)) }
+					idx := u32(unsafe { bases[w] }) + u32(bits.ones_count_64(mask & (bit - 1)))
+					unsafe {
+						vals[idx] = table
+					}
+					return
+				}
+			}
+		}
+		b.grow_locals_rank_insert(node, table)
+		return
+	}
 	b.ensure_locals()
 	b.u_locals.set(u32(node), u32(table))
 }
@@ -372,12 +483,137 @@ pub fn (b &BoundFile) local_symbol_of(node mem.NodeId) mem.SymbolId {
 	return mem.SymbolId(b.u_local_sym.get_or_zero(u32(node)))
 }
 
-@[inline]
+@[direct_array_access; inline]
 pub fn (b &BoundFile) locals_of(node mem.NodeId) SymbolTableId {
-	if _unlikely_(node == mem.nil_node_id) {
+	if _unlikely_(node == mem.nil_node_id || isnil(b.u_locals.slots)) {
+		return nil_symbol_table_id
+	}
+	if b.u_locals.grow == 0 {
+		if _likely_(!isnil(b.sf) && !b.sf.tree_freed && int(node) + 5 < b.sf.tree.pool.words.len) {
+			uid := b.sf.tree.node_uid(node)
+			cap := b.u_locals.len
+			if _likely_(uid < cap) {
+				rank_ptr := unsafe { &u64(voidptr(b.u_locals.slots)) }
+				w := uid >> 6
+				bit := u64(1) << (uid & 63)
+				mask := unsafe { rank_ptr[w] }
+				if (mask & bit) == 0 {
+					return nil_symbol_table_id
+				}
+				nwords := (cap + 63) >> 6
+				bases := unsafe { &u16(voidptr(&u8(rank_ptr) + (nwords * 8))) }
+				vals_off := ((nwords * 10) + 3) & ~u32(3)
+				vals := unsafe { &SymbolTableId(voidptr(&u8(rank_ptr) + vals_off)) }
+				idx := u32(unsafe { bases[w] }) + u32(bits.ones_count_64(mask & (bit - 1)))
+				return unsafe { vals[idx] }
+			}
+		}
 		return nil_symbol_table_id
 	}
 	return SymbolTableId(b.u_locals.get_or_zero(u32(node)))
+}
+
+@[direct_array_access; noinline]
+fn (mut b BoundFile) build_locals_rank() {
+	if isnil(b.sf) || b.sf.is_declaration_file || b.sf.tree_freed {
+		return
+	}
+	if isnil(b.u_locals.slots) || b.u_locals.grow == 0 || b.u_locals.has_zero {
+		return
+	}
+	cnt := b.u_locals.len
+	if cnt == 0 || cnt > u32(65535) {
+		return
+	}
+	max_uid := if b.sf.tree.next_id > 1 {
+		u32(b.sf.tree.next_id - 1)
+	} else {
+		u32(b.sf.node_count)
+	}
+	if max_uid == 0 || max_uid >= u32(16_777_216) {
+		return
+	}
+	cap := max_uid + 1
+	nwords := (cap + 63) >> 6
+	vals_off := ((nwords * 10) + 3) & ~u32(3)
+	total_bytes := vals_off + cnt * 4
+	if u64(total_bytes) > u64(cnt) * 24 + 128 {
+		return
+	}
+	raw := mem.alloc_noscan_raw(uint(total_bytes))
+	if isnil(raw) {
+		return
+	}
+	unsafe {
+		C.memset(raw, 0, uint(total_bytes))
+	}
+	mut bits_ptr := unsafe { &u64(raw) }
+	mut bases_ptr := unsafe { &u16(voidptr(&u8(raw) + (nwords * 8))) }
+	mut vals_ptr := unsafe { &SymbolTableId(voidptr(&u8(raw) + vals_off)) }
+	words := unsafe { &u32(b.sf.tree.pool.words.data) }
+	wlen := b.sf.tree.pool.words.len
+	slots := b.u_locals.slots
+	slots_cap := int(b.u_locals.mask) + 1
+	mut seen := u32(0)
+	for i := 0; i < slots_cap; i++ {
+		s := unsafe { slots[i] }
+		if s.key == 0 {
+			continue
+		}
+		if int(s.key) + 5 >= wlen || s.val == 0 {
+			mem.free_noscan(raw)
+			return
+		}
+		uid := unsafe { words[s.key + 5] }
+		if uid >= cap {
+			mem.free_noscan(raw)
+			return
+		}
+		w := uid >> 6
+		bit := u64(1) << (uid & 63)
+		if (unsafe { bits_ptr[w] } & bit) != 0 {
+			mem.free_noscan(raw)
+			return
+		}
+		unsafe {
+			bits_ptr[w] |= bit
+		}
+		seen++
+	}
+	if seen != cnt {
+		mem.free_noscan(raw)
+		return
+	}
+	mut running := u16(0)
+	for w := u32(0); w < nwords; w++ {
+		unsafe {
+			bases_ptr[w] = running
+		}
+		running += u16(bits.ones_count_64(unsafe { bits_ptr[w] }))
+	}
+	if u32(running) != cnt {
+		mem.free_noscan(raw)
+		return
+	}
+	for i := 0; i < slots_cap; i++ {
+		s := unsafe { slots[i] }
+		if s.key == 0 {
+			continue
+		}
+		uid := unsafe { words[s.key + 5] }
+		w := uid >> 6
+		bit := u64(1) << (uid & 63)
+		mask := unsafe { bits_ptr[w] }
+		idx := u32(unsafe { bases_ptr[w] }) + u32(bits.ones_count_64(mask & (bit - 1)))
+		unsafe {
+			vals_ptr[idx] = SymbolTableId(s.val)
+		}
+	}
+	b.u_locals.free()
+	b.u_locals.slots = unsafe { &UnmanagedSlotU32(raw) }
+	b.u_locals.len = cap
+	b.u_locals.mask = ((total_bytes + 7) >> 3) - 1
+	b.u_locals.grow = 0
 }
 
 @[inline]
@@ -724,6 +960,31 @@ pub fn (b &BoundFile) is_external_or_commonjs_module() bool {
 		|| b.common_js_module_indicator != mem.nil_node_id
 }
 
+// has_mod_decls_cached returns 0 if uncached, 1 if false, 2 if true
+// (matching TypeStore's 2-bit per-file cache encoding).
+@[inline; noalloc]
+pub fn (b &BoundFile) has_mod_decls_cached() u8 {
+	if (b.lazy_init_mask & bf_mod_decls_cached) == 0 {
+		return 0
+	}
+	return if (b.lazy_init_mask & bf_has_mod_decls) != 0 { u8(2) } else { u8(1) }
+}
+
+// has_mod_decls returns true if any bound symbol carries sym_value_module | sym_namespace_module.
+// Uses the lazy_init_mask cache bit when populated by freeze(), otherwise scans symbols read-only.
+@[inline; noalloc]
+pub fn (b &BoundFile) has_mod_decls() bool {
+	if (b.lazy_init_mask & bf_mod_decls_cached) != 0 {
+		return (b.lazy_init_mask & bf_has_mod_decls) != 0
+	}
+	for si in 1 .. b.symbols.items.len {
+		if (b.symbols.items[si].flags & sym_module) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 @[inline]
 pub fn (b &BoundFile) is_effective_external_module(opts &mod.CompilerOptions) bool {
 	if b.is_external_module() {
@@ -767,7 +1028,10 @@ pub fn (mut b BoundFile) freeze() {
 	b.u_sym.shrink_to_fit_readonly_floor(16)
 	b.u_flow.shrink_to_fit_readonly_floor(16)
 	if (b.lazy_init_mask & bf_map_locals) != 0 {
-		b.u_locals.shrink_to_fit_readonly_floor(8)
+		b.build_locals_rank()
+		if !b.has_locals_rank() {
+			b.u_locals.shrink_to_fit_readonly_floor(8)
+		}
 	}
 	if (b.lazy_init_mask & bf_map_local_symbol) != 0 {
 		b.u_local_sym.shrink_to_fit_readonly_floor(8)
@@ -790,6 +1054,18 @@ pub fn (mut b BoundFile) freeze() {
 	if (b.lazy_init_mask & bf_map_cleared_flags) != 0 {
 		b.u_clr_flags.shrink_to_fit_readonly_floor(8)
 	}
+	mut has_mod := false
+	for si in 1 .. b.symbols.items.len {
+		if (b.symbols.items[si].flags & sym_module) != 0 {
+			has_mod = true
+			break
+		}
+	}
+	b.lazy_init_mask = (b.lazy_init_mask & ~bf_has_mod_decls) | bf_mod_decls_cached | (if has_mod {
+		bf_has_mod_decls
+	} else {
+		u16(0)
+	})
 }
 
 // free_post_merge_tables releases next_container map and module_export_symbols
