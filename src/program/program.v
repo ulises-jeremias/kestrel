@@ -1103,13 +1103,12 @@ fn detect_physical_cpu_count() int {
 		1
 	}
 	$if linux && !freestanding && !syscalls {
-		fd := int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), c'/sys/devices/system/cpu/cpu0/topology/thread_siblings_list', voidptr(i64(C.O_RDONLY | C.O_CLOEXEC)), voidptr(i64(0))) })
+		fd := openat_retry_eintr(c'/sys/devices/system/cpu/cpu0/topology/thread_siblings_list',
+			C.O_RDONLY | C.O_CLOEXEC)
 		if fd >= 0 {
 			mut buf := [64]u8{}
-			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(&buf[0]), voidptr(i64(63))) })
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			n := unsafe { C.read(fd, voidptr(&buf[0]), u32(63)) }
+			_ = close_fd(fd)
 			if n > 0 {
 				sibs := parse_cpu_siblings_count(&buf[0], n)
 				if sibs >= 1 && sibs <= logical && logical % sibs == 0 {
@@ -4031,16 +4030,12 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 	$if linux && !freestanding && !syscalls {
 		mut st := C.stat{}
 		if unsafe { C.fstat(fd, &st) } != 0 {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return 4, '', false
 		}
 		ft := st.st_mode & os.s_ifmt
 		if ft != os.s_ifreg {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			if ft == os.s_ifdir {
 				return 2, '', false
 			}
@@ -4048,22 +4043,16 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 		}
 		sz := int(st.st_size)
 		if initial_total > 0 && sz <= initial_total {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return 1, decode_scratch_bytes_exact(scratch, initial_total), false
 		}
 		if sz <= 0 {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return 1, '', false
 		}
 		mut buf := unsafe { malloc_noscan(sz + 1) }
 		if isnil(buf) {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return 4, '', false
 		}
 		mut total := initial_total
@@ -4074,16 +4063,14 @@ fn read_os_source_slow_fd(fd int, scratch &u8, initial_total int) (u8, string, b
 		}
 		rem, _, read_err := read_fd_into_buf_eintr(fd, unsafe { &u8(buf) + total }, sz - total)
 		if read_err != 0 {
+			_ = close_fd(fd)
 			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
 				free(buf)
 			}
 			return 4, '', false
 		}
 		total += rem
-		unsafe {
-			C.syscall(C.SYS_close, voidptr(i64(fd)))
-		}
+		_ = close_fd(fd)
 		if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
 			unsafe {
 				vmemmove(buf, buf + 3, total - 3)
@@ -4139,9 +4126,7 @@ fn read_os_source_fast_buf_opt(path string, scratch &u8, scratch_cap int, borrow
 			total, hit_eof, read_err := read_fd_single_or_eintr(fd, scratch, scratch_cap,
 				use_single)
 			if read_err != 0 {
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-				}
+				_ = close_fd(fd)
 				if read_err == C.EISDIR {
 					return 2, '', false
 				}
@@ -4151,9 +4136,7 @@ fn read_os_source_fast_buf_opt(path string, scratch &u8, scratch_cap int, borrow
 				return 4, '', false
 			}
 			if hit_eof {
-				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
-				}
+				_ = close_fd(fd)
 				if borrow_small {
 					s_b, is_b := borrow_scratch_bytes_exact(scratch, total)
 					return 1, s_b, is_b
@@ -5425,9 +5408,6 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		if no_emit_only && p.is_os_fs
 			&& (!p.options.pretty.is_true() || p.release_cli_no_emit_text) {
 			p.release_non_pretty_source_texts_ex(false, p.release_cli_no_emit_text)
-		}
-		if isnil(p.file_cache) {
-			purge_allocator_pages()
 		}
 		if os.getenv('KESTREL_TRACE_MEM') != '' {
 			trace_prog_memory('pre_check', p.files, p.bound_files, p.atoms, p.leaf_release_allowed)

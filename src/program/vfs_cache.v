@@ -8,8 +8,13 @@ import sync
 import sync.stdatomic
 
 $if linux && !freestanding && !syscalls {
+	#include <fcntl.h>
 	#include <sys/syscall.h>
+	#include <unistd.h>
 
+	fn C.openat(dirfd int, pathname &char, flags int, ...int) int
+	fn C.read(int, voidptr, u32) int
+	fn C.close(int) int
 	fn C.syscall(number i64, args ...voidptr) i64
 }
 
@@ -1381,16 +1386,12 @@ fn init_single_local_io_state() u64 {
 		}
 		buf := unsafe { &u8(mem.alloc_noscan_raw(32768)) }
 		if isnil(buf) {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			stdatomic.store_u64(&unsafe { g_single_local_io_state }.val, 2)
 			return 2
 		}
 		total, hit_eof, read_err := read_fd_into_buf_eintr(fd, buf, 32767)
-		unsafe {
-			C.syscall(C.SYS_close, voidptr(i64(fd)))
-		}
+		_ = close_fd(fd)
 		mut res_v := u64(2)
 		if read_err == 0 && hit_eof && total > 0 {
 			unsafe {
@@ -1469,7 +1470,7 @@ pub fn read_fd_single_or_eintr(fd int, dst &u8, cap int, single_read_local bool)
 			return 0, false, 0
 		}
 		for {
-			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(dst), voidptr(i64(cap))) })
+			n := unsafe { C.read(fd, voidptr(dst), u32(cap)) }
 			if n < 0 {
 				err_no := C.errno
 				if err_no == C.EINTR {
@@ -1488,20 +1489,35 @@ pub fn read_fd_single_or_eintr(fd int, dst &u8, cap int, single_read_local bool)
 }
 
 @[inline]
-fn openat_retry_eintr(path &u8, flags int) int {
+fn close_fd(fd int) int {
+	$if linux && !freestanding && !syscalls {
+		return unsafe { C.close(fd) }
+	}
+	_ = fd
+	return 0
+}
+
+@[inline]
+fn openat_dirfd_retry_eintr(dirfd int, path &u8, flags int) int {
 	$if linux && !freestanding && !syscalls {
 		mut fd := -1
 		for {
-			fd = int(unsafe { C.syscall(C.SYS_openat, voidptr(i64(-100)), voidptr(path), voidptr(i64(flags)), voidptr(i64(0))) })
+			fd = unsafe { C.openat(dirfd, &char(path), flags, 0) }
 			if fd >= 0 || C.errno != C.EINTR {
 				return fd
 			}
 		}
 		return fd
 	}
+	_ = dirfd
 	_ = path
 	_ = flags
 	return -1
+}
+
+@[inline]
+fn openat_retry_eintr(path &u8, flags int) int {
+	return openat_dirfd_retry_eintr(-100, path, flags)
 }
 
 // read_fd_into_buf_eintr reads from `fd` into `dst[..cap]`, retrying `EINTR`
@@ -1514,7 +1530,7 @@ pub fn read_fd_into_buf_eintr(fd int, dst &u8, cap int) (int, bool, int) {
 		}
 		mut total := 0
 		for total < cap {
-			n := int(unsafe { C.syscall(C.SYS_read, voidptr(i64(fd)), voidptr(dst + total), voidptr(i64(cap - total))) })
+			n := unsafe { C.read(fd, voidptr(dst + total), u32(cap - total)) }
 			if n < 0 {
 				err_no := C.errno
 				if err_no == C.EINTR {
@@ -1812,7 +1828,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 					break
 				}
 				unsafe {
-					C.syscall(C.SYS_close, voidptr(i64(fd)))
+					_ = close_fd(fd)
 					if owns_head {
 						mem.free_noscan(head_ptr)
 					}
@@ -1827,7 +1843,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 		}
 		if n1 <= 0 && eof {
 			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
+				_ = close_fd(fd)
 				if owns_head {
 					mem.free_noscan(head_ptr)
 				}
@@ -1846,7 +1862,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 						continue
 					}
 					unsafe {
-						C.syscall(C.SYS_close, voidptr(i64(fd)))
+						_ = close_fd(fd)
 						mem.free_noscan(tbuf)
 						if owns_head {
 							mem.free_noscan(head_ptr)
@@ -1865,9 +1881,7 @@ fn read_os_dir_raw_linux(dir string, mut overflow []u8) (&u8, int, u8, bool) {
 				mem.free_noscan(tbuf)
 			}
 		}
-		unsafe {
-			C.syscall(C.SYS_close, voidptr(i64(fd)))
-		}
+		_ = close_fd(fd)
 		return head_ptr, n1, 1, owns_head
 	}
 	_ = dir
@@ -2306,32 +2320,24 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 		}
 		mut total, hit_eof, read_err := read_fd_single_or_eintr(fd, tls_ptr, 65536, use_single)
 		if read_err != 0 {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			if read_err == C.EISDIR {
 				return '', 4
 			}
 			return '', 3
 		}
 		if hit_eof {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return decode_scratch_bytes_exact(tls_ptr, total), 1
 		}
 		mut st := C.stat{}
 		if unsafe { C.fstat(fd, &st) } != 0 {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return '', 3
 		}
 		ft := st.st_mode & os.s_ifmt
 		if ft != os.s_ifreg {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			if ft == os.s_ifdir {
 				return '', 4
 			}
@@ -2339,16 +2345,12 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 		}
 		sz := int(st.st_size)
 		if sz <= total {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return decode_scratch_bytes_exact(tls_ptr, total), 1
 		}
 		mut buf := unsafe { malloc_noscan(sz + 1) }
 		if isnil(buf) {
-			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
-			}
+			_ = close_fd(fd)
 			return '', 0
 		}
 		unsafe {
@@ -2356,16 +2358,14 @@ fn read_os_file_raw_linux(path string) (string, u8) {
 		}
 		rem, _, slow_err := read_fd_into_buf_eintr(fd, unsafe { &u8(buf) + total }, sz - total)
 		if slow_err != 0 {
+			_ = close_fd(fd)
 			unsafe {
-				C.syscall(C.SYS_close, voidptr(i64(fd)))
 				free(buf)
 			}
 			return '', 3
 		}
 		total += rem
-		unsafe {
-			C.syscall(C.SYS_close, voidptr(i64(fd)))
-		}
+		_ = close_fd(fd)
 		if total >= 3 && unsafe { buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF } {
 			unsafe {
 				vmemmove(buf, buf + 3, total - 3)
@@ -3898,7 +3898,8 @@ pub fn (c &ShardedDirCache) stat(path string) fs.FileStat {
 	if en {
 		self.shard_lock(si)
 		mut ex := self.shards[si].ensure_extra()
-		ex.stat_[path] = res
+		stat_key := if path in ex.stat_ { path } else { path.clone() }
+		ex.stat_[stat_key] = res
 		self.shard_unlock(si)
 	}
 	return res
