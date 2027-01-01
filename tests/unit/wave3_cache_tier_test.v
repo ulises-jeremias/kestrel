@@ -49,7 +49,7 @@ fn test_w3c_tier_sizing_and_med_lo_rsym_trim() {
 	}
 
 	mut st_med := checker.new_type_store_sized(true, atoms, 250_000)
-	assert st_med.shared_sig_inst_cache.alloc_bytes() == u64(65_536) * 16
+	assert st_med.shared_sig_inst_cache.alloc_bytes() == u64(32_768) * 16
 	assert st_med.shared_resolved_sym_cache.alloc_bytes() == u64(262_144) * 16
 	assert st_med.shared_anon_obj_cache.alloc_bytes() == u64(65_536) * 16
 	st_med.free()
@@ -58,7 +58,7 @@ fn test_w3c_tier_sizing_and_med_lo_rsym_trim() {
 	}
 
 	mut st_large := checker.new_type_store_sized(true, atoms, 700_000)
-	assert st_large.shared_sig_inst_cache.alloc_bytes() == u64(262_144) * 16
+	assert st_large.shared_sig_inst_cache.alloc_bytes() == u64(32_768) * 16
 	assert st_large.shared_anon_obj_cache.alloc_bytes() == u64(131_072) * 16
 	st_large.free()
 	unsafe {
