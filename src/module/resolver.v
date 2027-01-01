@@ -1739,9 +1739,11 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 					if !r.single_threaded {
 						r.dir_listing_shards[psi].mu.unlock()
 					}
-					if !inserted && owned_miss.len > 0 && owned_miss.is_lit == 0 {
-						unsafe {
-							owned_miss.free()
+					$if !gcboehm ? {
+						if !inserted && owned_miss.len > 0 && owned_miss.is_lit == 0 {
+							unsafe {
+								owned_miss.free()
+							}
 						}
 					}
 					return miss
@@ -1799,9 +1801,11 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 			if !r.single_threaded {
 				r.dir_listing_shards[psi].mu.unlock()
 			}
-			if owned_parent.len > 0 && owned_parent.is_lit == 0 {
-				unsafe {
-					owned_parent.free()
+			$if !gcboehm ? {
+				if owned_parent.len > 0 && owned_parent.is_lit == 0 {
+					unsafe {
+						owned_parent.free()
+					}
 				}
 			}
 			return existing
@@ -1814,9 +1818,11 @@ fn (mut r ModuleResolver) get_or_load_dir_listing(parent string) DirListingEntry
 	if !r.single_threaded {
 		r.dir_listing_shards[psi].mu.unlock()
 	}
-	if !inserted && owned_parent.len > 0 && owned_parent.is_lit == 0 {
-		unsafe {
-			owned_parent.free()
+	$if !gcboehm ? {
+		if !inserted && owned_parent.len > 0 && owned_parent.is_lit == 0 {
+			unsafe {
+				owned_parent.free()
+			}
 		}
 	}
 	return loaded
