@@ -378,7 +378,7 @@ fn (mut c Checker) check_template_expression(node mem.NodeId, contextual mem.Typ
 		empty_view[mem.TypeId]()
 	}
 	if head_txt != '' {
-		ht := c.store.get_string_literal_type(head_txt, false)
+		ht := c.get_string_literal_type_fast(head_txt, false)
 		if spans.len <= 7 {
 			s_parts[s_n] = ht
 			s_n++
@@ -408,7 +408,7 @@ fn (mut c Checker) check_template_expression(node mem.NodeId, contextual mem.Typ
 		lit := c.sf.tree.get_node_field_row(sp, &ast.slot_literal)
 		lit_txt := if lit != mem.nil_node_id { c.sf.tree.literal_text(lit) } else { '' }
 		if lit_txt != '' {
-			lt := c.store.get_string_literal_type(lit_txt, false)
+			lt := c.get_string_literal_type_fast(lit_txt, false)
 			if spans.len <= 7 {
 				s_parts[s_n] = lt
 				s_n++
@@ -436,18 +436,58 @@ fn (mut c Checker) check_template_expression(node mem.NodeId, contextual mem.Typ
 	return res_tmpl
 }
 
+const typeof_result_literals = [
+	'string',
+	'number',
+	'bigint',
+	'boolean',
+	'symbol',
+	'undefined',
+	'object',
+	'function',
+]!
+
+@[direct_array_access; inline]
+fn parse_js_number_fast(raw string) f64 {
+	n := raw.len
+	if _likely_(n > 0 && n <= 15) {
+		c0 := unsafe { raw.str[0] }
+		if c0 >= `1` && c0 <= `9` {
+			mut acc := u64(c0 - `0`)
+			mut ok := true
+			for i := 1; i < n; i++ {
+				ch := unsafe { raw.str[i] }
+				if ch < `0` || ch > `9` {
+					ok = false
+					break
+				}
+				acc = acc * 10 + u64(ch - `0`)
+			}
+			if ok {
+				return f64(acc)
+			}
+		} else if n == 1 && c0 == `0` {
+			return 0.0
+		}
+	}
+	return scanner.js_number_from_string(raw)
+}
+
+@[inline]
+fn (mut c Checker) get_string_literal_type_fast(s string, fresh bool) mem.TypeId {
+	if s.len == 0 {
+		return c.store.get_string_literal_type_atom(mem.empty_atom_id, fresh)
+	}
+	return c.store.get_string_literal_type_atom(c.intern_atom(s), fresh)
+}
+
 @[noinline]
 fn (mut c Checker) check_typeof_expression(node mem.NodeId) mem.TypeId {
 	c.check_expression(c.sf.tree.expression_of(node))
 	mut s_to := [8]mem.TypeId{}
-	s_to[0] = c.store.get_string_literal_type('string', false)
-	s_to[1] = c.store.get_string_literal_type('number', false)
-	s_to[2] = c.store.get_string_literal_type('bigint', false)
-	s_to[3] = c.store.get_string_literal_type('boolean', false)
-	s_to[4] = c.store.get_string_literal_type('symbol', false)
-	s_to[5] = c.store.get_string_literal_type('undefined', false)
-	s_to[6] = c.store.get_string_literal_type('object', false)
-	s_to[7] = c.store.get_string_literal_type('function', false)
+	for i in 0 .. 8 {
+		s_to[i] = c.get_string_literal_type_fast(typeof_result_literals[i], false)
+	}
 	return c.get_union_type(ptr_view(unsafe { &s_to[0] }, 8))
 }
 
@@ -552,8 +592,9 @@ fn (mut c Checker) check_await_expression(node mem.NodeId, contextual mem.TypeId
 	mut ctx_await := mem.nil_type_id
 	if contextual != mem.nil_type_id
 		&& (c.store.flags(contextual) & (tf_any | tf_unknown | tf_void)) == 0 {
-		pl := if gid := c.env.globals[c.promise_like_atom] {
-			c.store.create_type_reference(c.get_declared_type_of_symbol(gid),
+		pl_gid := c.env.lookup_global_atom(c.promise_like_atom)
+		pl := if pl_gid != nil_global_symbol_id {
+			c.store.create_type_reference(c.get_declared_type_of_symbol(pl_gid),
 				ptr_view(unsafe { &contextual }, 1))
 		} else {
 			mem.nil_type_id
@@ -604,7 +645,8 @@ fn (mut c Checker) check_yield_expression(node mem.NodeId, contextual mem.TypeId
 		if ast_tok != mem.nil_node_id {
 			if contextual != mem.nil_type_id && fn_node != mem.nil_node_id
 				&& binder.is_async_function(c.sf, fn_node) {
-				if gsym := c.env.globals[c.intern_atom('AsyncGenerator')] {
+				gsym := c.env.lookup_global_atom(c.intern_atom('AsyncGenerator'))
+				if gsym != nil_global_symbol_id {
 					eff_ctx = c.store.create_type_reference(c.get_declared_type_of_symbol(gsym),
 						[
 							c.store.any_type,
@@ -673,8 +715,59 @@ fn (mut c Checker) check_postfix_unary_expression(node mem.NodeId) mem.TypeId {
 }
 
 @[noinline]
-fn (mut c Checker) check_jsx_or_class_expr_cold(k ast.SyntaxKind, node mem.NodeId) mem.TypeId {
+fn (mut c Checker) check_numeric_literal_node(node mem.NodeId) mem.TypeId {
+	return c.store.get_number_literal_type(parse_js_number_fast(c.sf.tree.literal_text(node)),
+		true)
+}
+
+@[noinline]
+fn (mut c Checker) check_string_literal_node(node mem.NodeId) mem.TypeId {
+	return c.get_string_literal_type_fast(c.sf.tree.literal_text(node), true)
+}
+
+@[noinline]
+fn (mut c Checker) check_expression_rare_cold(k ast.SyntaxKind, node mem.NodeId) mem.TypeId {
 	match k {
+		.big_int_literal {
+			if (c.sf.tree.flags(node) & ast.nf_ambient) == 0
+				&& int(c.env.options.get_emit_script_target()) < 7 && c.can_emit_diag() {
+				c.error_at_node(node, 2737)
+			}
+			return c.store.get_big_int_literal_type(scanner.parse_valid_big_int(c.sf.tree.literal_text(node)),
+				true)
+		}
+		.regular_expression_literal {
+			gid := c.env.lookup_global_atom(c.intern_atom('RegExp'))
+			if gid != nil_global_symbol_id {
+				return c.get_declared_type_of_symbol(gid)
+			}
+			return c.store.any_type
+		}
+		.non_null_expression {
+			inner := c.check_expression(c.sf.tree.expression_of(node))
+			return c.get_non_nullable_type(inner)
+		}
+		.void_expression {
+			c.check_expression(c.sf.tree.expression_of(node))
+			return c.store.undefined_type
+		}
+		.delete_expression {
+			op_expr := c.sf.tree.expression_of(node)
+			c.check_expression(op_expr)
+			unwrapped := binder.skip_parentheses(c.sf, op_expr)
+			if c.sf.kind(unwrapped) == .property_access_expression {
+				pv := c.sf.tree.as_property_access_expr(unwrapped)
+				if pv.name != mem.nil_node_id && c.sf.kind(pv.name) == .private_identifier
+					&& c.can_emit_diag() {
+					c.error_at_node(unwrapped, 18011)
+					c.error_at_node(unwrapped, 2790)
+				}
+			}
+			return c.store.boolean_type
+		}
+		.spread_element {
+			return c.check_expression(c.sf.tree.expression_of(node))
+		}
 		.class_expression {
 			sym := c.get_resolved_symbol(node)
 			if sym != nil_global_symbol_id {
@@ -753,25 +846,10 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 			return c.store.false_type
 		}
 		.numeric_literal {
-			return c.store.get_number_literal_type(scanner.js_number_from_string(c.sf.tree.literal_text(node)),
-				true)
-		}
-		.big_int_literal {
-			if (c.sf.tree.flags(node) & ast.nf_ambient) == 0
-				&& int(c.env.options.get_emit_script_target()) < 7 && c.can_emit_diag() {
-				c.error_at_node(node, 2737)
-			}
-			return c.store.get_big_int_literal_type(scanner.parse_valid_big_int(c.sf.tree.literal_text(node)),
-				true)
+			return c.check_numeric_literal_node(node)
 		}
 		.string_literal, .no_substitution_template_literal {
-			return c.store.get_string_literal_type(c.sf.tree.literal_text(node), true)
-		}
-		.regular_expression_literal {
-			if gid := c.env.globals[c.intern_atom('RegExp')] {
-				return c.get_declared_type_of_symbol(gid)
-			}
-			return c.store.any_type
+			return c.check_string_literal_node(node)
 		}
 		.template_expression {
 			return c.check_template_expression(node, contextual)
@@ -807,30 +885,8 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 		.satisfies_expression {
 			return c.check_satisfies_expression(node)
 		}
-		.non_null_expression {
-			inner := c.check_expression(c.sf.tree.expression_of(node))
-			return c.get_non_nullable_type(inner)
-		}
 		.type_of_expression {
 			return c.check_typeof_expression(node)
-		}
-		.void_expression {
-			c.check_expression(c.sf.tree.expression_of(node))
-			return c.store.undefined_type
-		}
-		.delete_expression {
-			op_expr := c.sf.tree.expression_of(node)
-			c.check_expression(op_expr)
-			unwrapped := binder.skip_parentheses(c.sf, op_expr)
-			if c.sf.kind(unwrapped) == .property_access_expression {
-				pv := c.sf.tree.as_property_access_expr(unwrapped)
-				if pv.name != mem.nil_node_id && c.sf.kind(pv.name) == .private_identifier
-					&& c.can_emit_diag() {
-					c.error_at_node(unwrapped, 18011)
-					c.error_at_node(unwrapped, 2790)
-				}
-			}
-			return c.store.boolean_type
 		}
 		.await_expression {
 			return c.check_await_expression(node, contextual)
@@ -853,14 +909,13 @@ fn (mut c Checker) check_expression_worker(node mem.NodeId, contextual mem.TypeI
 		.arrow_function, .function_expression {
 			return c.check_function_expression(node, contextual)
 		}
-		.class_expression, .jsx_element, .jsx_self_closing_element, .jsx_fragment {
-			return c.check_jsx_or_class_expr_cold(k, node)
+		.big_int_literal, .regular_expression_literal, .non_null_expression, .void_expression,
+		.delete_expression, .spread_element, .class_expression, .jsx_element,
+		.jsx_self_closing_element, .jsx_fragment {
+			return c.check_expression_rare_cold(k, node)
 		}
 		.meta_property {
 			return c.store.any_type
-		}
-		.spread_element {
-			return c.check_expression(c.sf.tree.expression_of(node))
 		}
 		else {
 			return c.store.any_type
@@ -1078,7 +1133,8 @@ fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomI
 fn (mut c Checker) check_identifier_unresolved(node mem.NodeId, atom mem.AtomId) mem.TypeId {
 	name := c.atom_text(atom)
 	if atom == c.arguments_atom && c.is_in_non_arrow_function(node) {
-		if gid := c.env.globals[c.intern_atom('IArguments')] {
+		gid := c.env.lookup_global_atom(c.intern_atom('IArguments'))
+		if gid != nil_global_symbol_id {
 			return c.get_declared_type_of_symbol(gid)
 		}
 		return c.create_arguments_fallback_type()
@@ -1350,7 +1406,8 @@ fn (mut c Checker) check_identifier_text_fallback(node mem.NodeId) mem.TypeId {
 	sym_id := c.resolve_name(node, name, binder.sym_value | binder.sym_alias)
 	if sym_id == nil_global_symbol_id {
 		if name == 'arguments' && c.is_in_non_arrow_function(node) {
-			if gid := c.env.globals[c.intern_atom('IArguments')] {
+			gid := c.env.lookup_global_atom(c.intern_atom('IArguments'))
+		if gid != nil_global_symbol_id {
 				return c.get_declared_type_of_symbol(gid)
 			}
 			return c.create_arguments_fallback_type()
@@ -2686,10 +2743,10 @@ fn (mut c Checker) extract_syntactic_literal_type_for_disc(init mem.NodeId) mem.
 			return c.store.null_type
 		}
 		.string_literal, .no_substitution_template_literal {
-			return c.store.get_string_literal_type(c.sf.tree.literal_text(sk), false)
+			return c.get_string_literal_type_fast(c.sf.tree.literal_text(sk), false)
 		}
 		.numeric_literal {
-			return c.store.get_number_literal_type(scanner.js_number_from_string(c.sf.tree.literal_text(sk)),
+			return c.store.get_number_literal_type(parse_js_number_fast(c.sf.tree.literal_text(sk)),
 				false)
 		}
 		.identifier {
@@ -5939,10 +5996,10 @@ fn (mut c Checker) check_const_assertion_expr_ctx(expr_in mem.NodeId, contextual
 	k := c.sf.kind(expr)
 	match k {
 		.string_literal, .no_substitution_template_literal {
-			return c.store.get_string_literal_type(c.sf.tree.literal_text(expr), false)
+			return c.get_string_literal_type_fast(c.sf.tree.literal_text(expr), false)
 		}
 		.numeric_literal {
-			return c.store.get_number_literal_type(scanner.js_number_from_string(c.sf.tree.literal_text(expr)),
+			return c.store.get_number_literal_type(parse_js_number_fast(c.sf.tree.literal_text(expr)),
 				false)
 		}
 		.big_int_literal {
@@ -6110,7 +6167,7 @@ fn (mut c Checker) check_prefix_unary_expression(node mem.NodeId) mem.TypeId {
 		}
 		.minus_token {
 			if c.sf.kind(operand) == .numeric_literal {
-				v := -scanner.js_number_from_string(c.sf.tree.literal_text(operand))
+				v := -parse_js_number_fast(c.sf.tree.literal_text(operand))
 				return c.store.get_number_literal_type(v, true)
 			}
 			return if (c.store.flags(op_ty) & tf_big_int_like) != 0 {
@@ -8109,8 +8166,7 @@ fn (mut c Checker) resolve_mapped_members_slow(ty mem.TypeId, d &TypeData) &Reso
 			sp := *c.store.props.get(src_rm.props_start + i)
 			mut pt := sp.prop_type
 			if !is_direct_idx {
-				k_lit := c.store.get_string_literal_type(c.atom_text(sp.name_atom),
-					false)
+				k_lit := c.store.get_string_literal_type_atom(sp.name_atom, false)
 				mapper := c.store.create_simple_type_mapper(d.type0, k_lit)
 				pt = c.instantiate_type(d.type1, mapper)
 			}
@@ -11932,7 +11988,8 @@ fn (mut c Checker) infer_return_type_from_body(fn_node mem.NodeId, body mem.Node
 			ret_types.free()
 		}
 		gname := if is_async { 'AsyncGenerator' } else { 'Generator' }
-		if gid := c.env.globals[c.intern_atom(gname)] {
+		gid := c.env.lookup_global_atom(c.intern_atom(gname))
+		if gid != nil_global_symbol_id {
 			gtarget := c.get_declared_type_of_symbol(gid)
 			mut s_gargs := [3]mem.TypeId{}
 			s_gargs[0] = y_ty
@@ -12004,7 +12061,8 @@ fn (mut c Checker) finalize_inferred_block_return_type(fn_node mem.NodeId, yield
 			}
 		}
 		gname := if is_async { 'AsyncGenerator' } else { 'Generator' }
-		if gid := c.env.globals[c.intern_atom(gname)] {
+		gid := c.env.lookup_global_atom(c.intern_atom(gname))
+		if gid != nil_global_symbol_id {
 			gtarget := c.get_declared_type_of_symbol(gid)
 			mut s_gargs := [3]mem.TypeId{}
 			s_gargs[0] = y_ty
@@ -13002,7 +13060,8 @@ fn (mut c Checker) collect_return_types(node mem.NodeId, mut out []mem.TypeId) {
 }
 
 fn (mut c Checker) wrap_in_promise_type(inner mem.TypeId) mem.TypeId {
-	if gid := c.env.globals[c.promise_atom] {
+	gid := c.env.lookup_global_atom(c.promise_atom)
+	if gid != nil_global_symbol_id {
 		ptarget := c.get_declared_type_of_symbol(gid)
 		return c.create_type_reference_fast(ptarget, ptr_view(unsafe { &inner }, 1))
 	}
@@ -13542,7 +13601,8 @@ fn (mut c Checker) get_property_deferred_alias_tr_slow(ty mem.TypeId, d_head &Ty
 @[noinline]
 fn (mut c Checker) get_property_nonprim_or_global_this_slow(ty mem.TypeId, f TypeFlags, atom mem.AtomId, depth int) ?PropertyInfo {
 	if (f & tf_non_primitive) != 0 {
-		if gid := c.env.globals[c.intern_atom('Object')] {
+		gid := c.env.lookup_global_atom(c.intern_atom('Object'))
+		if gid != nil_global_symbol_id {
 			obj_ty := c.get_declared_type_of_symbol(gid)
 			if obj_ty != mem.nil_type_id && obj_ty != ty {
 				return c.get_property_of_type_ex_depth(obj_ty, atom, mem.nil_type_id, depth + 1)
@@ -13550,7 +13610,7 @@ fn (mut c Checker) get_property_nonprim_or_global_this_slow(ty mem.TypeId, f Typ
 		}
 		return none
 	}
-	gid := c.env.lookup_global(c.atom_text(atom))
+	gid := c.env.lookup_global_atom(atom)
 	if gid != nil_global_symbol_id && !c.resolving_symbols.contains(u64(gid)) {
 		gty := c.get_type_of_symbol(gid)
 		return PropertyInfo{
@@ -16507,7 +16567,8 @@ fn (mut c Checker) check_instanceof_operands_slow(left mem.NodeId, right mem.Nod
 	if c.get_property_of_type(rhs_ty, has_inst_atom) != none {
 		return
 	}
-	if fn_gid := c.env.globals[c.intern_atom('Function')] {
+	fn_gid := c.env.lookup_global_atom(c.intern_atom('Function'))
+	if fn_gid != nil_global_symbol_id {
 		fn_ty := c.get_declared_type_of_symbol(fn_gid)
 		if fn_ty != mem.nil_type_id && c.is_type_assignable_to(rhs_ty, fn_ty) {
 			return
