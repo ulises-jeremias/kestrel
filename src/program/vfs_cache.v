@@ -962,8 +962,14 @@ mut:
 @[direct_array_access]
 fn (mut m UnmanagedPtrStrU8Set) rehash(new_cap int) {
 	mut old := unsafe { m.slots }
-	mut next := mem.make_unmanaged_array[UnmanagedPtrStrSlot](new_cap, new_cap)
-	m.slots = next
+	$if gcboehm ? {
+		// Slots hold raw pointers to GC-managed strings (e.g. rr.job.canon_path);
+		// keep the backing array GC-scanned so Boehm never reclaims live keys.
+		m.slots = []UnmanagedPtrStrSlot{len: new_cap}
+	} $else {
+		mut next := mem.make_unmanaged_array[UnmanagedPtrStrSlot](new_cap, new_cap)
+		m.slots = next
+	}
 	m.mask = u32(new_cap - 1)
 	m.grow = (new_cap * 3) >> 2
 	m.len = 0
@@ -978,7 +984,9 @@ fn (mut m UnmanagedPtrStrU8Set) rehash(new_cap int) {
 			m.len++
 		}
 	}
-	mem.free_unmanaged_array(mut old)
+	$if !gcboehm ? {
+		mem.free_unmanaged_array(mut old)
+	}
 }
 
 @[direct_array_access]
@@ -1017,7 +1025,11 @@ fn (mut m UnmanagedPtrStrU8Set) insert_if_absent(key string) bool {
 }
 
 fn (mut m UnmanagedPtrStrU8Set) clear() {
-	mem.free_unmanaged_array(mut m.slots)
+	$if gcboehm ? {
+		m.slots = []UnmanagedPtrStrSlot{}
+	} $else {
+		mem.free_unmanaged_array(mut m.slots)
+	}
 	m.mask = 0
 	m.len = 0
 	m.grow = 0
