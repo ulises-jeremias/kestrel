@@ -522,8 +522,13 @@ fn migrate_set_shard_locked(mut s SharedHandleSet, mut sh SharedSetShard, cur_ge
 	if cur_gen > 0 || sh.pad0 == 0 {
 		retire_ep := ebr_current_epoch()
 		if isnil(sh.cold) {
-			new_cold := alloc_noscan_item[SharedSetShardCold]()
-			atomic_store_rel_u64(unsafe { &u64(&sh.cold) }, u64(voidptr(new_cold)))
+			$if gcboehm ? {
+				new_cold := &SharedSetShardCold{}
+				atomic_store_rel_u64(unsafe { &u64(&sh.cold) }, u64(voidptr(new_cold)))
+			} $else {
+				new_cold := alloc_noscan_item[SharedSetShardCold]()
+				atomic_store_rel_u64(unsafe { &u64(&sh.cold) }, u64(voidptr(new_cold)))
+			}
 		}
 		mut cold := sh.cold
 		if cold.retired_count < shared_max_gens {
@@ -1270,11 +1275,13 @@ pub fn (mut s SharedHandleSet) free() {
 					free_noscan(earr)
 				}
 			}
-			unsafe {
-				cold.retired_extra.free()
-				cold.retired_extra_epochs.free()
+			$if !gcboehm ? {
+				unsafe {
+					cold.retired_extra.free()
+					cold.retired_extra_epochs.free()
+				}
+				free_noscan(cold)
 			}
-			free_noscan(cold)
 			sh.cold = unsafe { nil }
 		}
 		max_g := int(atomic_load_acq_u64(&sh.gen))
@@ -1529,8 +1536,13 @@ fn migrate_pair_shard_locked(mut m SharedPairMap, mut sh SharedPairShard, cur_ge
 	if cur_gen > 0 || sh.pad0 == 0 {
 		retire_ep := ebr_current_epoch()
 		if isnil(sh.cold) {
-			new_cold := alloc_noscan_item[SharedPairShardCold]()
-			atomic_store_rel_u64(unsafe { &u64(&sh.cold) }, u64(voidptr(new_cold)))
+			$if gcboehm ? {
+				new_cold := &SharedPairShardCold{}
+				atomic_store_rel_u64(unsafe { &u64(&sh.cold) }, u64(voidptr(new_cold)))
+			} $else {
+				new_cold := alloc_noscan_item[SharedPairShardCold]()
+				atomic_store_rel_u64(unsafe { &u64(&sh.cold) }, u64(voidptr(new_cold)))
+			}
 		}
 		mut cold := sh.cold
 		if cold.retired_count < shared_max_gens {
@@ -2079,11 +2091,13 @@ pub fn (mut m SharedPairMap) free() {
 					free_noscan(earr)
 				}
 			}
-			unsafe {
-				cold.retired_extra.free()
-				cold.retired_extra_epochs.free()
+			$if !gcboehm ? {
+				unsafe {
+					cold.retired_extra.free()
+					cold.retired_extra_epochs.free()
+				}
+				free_noscan(cold)
 			}
-			free_noscan(cold)
 			sh.cold = unsafe { nil }
 		}
 		max_g := int(atomic_load_acq_u64(&sh.gen))
