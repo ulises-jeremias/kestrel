@@ -300,7 +300,7 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	mut res_gid := nil_global_symbol_id
 	if k == .identifier {
 		if is_global_only_id
-			&& (no_local_syms || !c.bf_has_mod_decls_cached(unsafe { c.worker_ring() })) {
+			&& (no_local_syms || !c.bf_has_mod_decls_fast(unsafe { c.worker_ring() })) {
 			res_gid = c.resolve_global_name_atom(id_atom, leaf_meaning)
 		} else {
 			res_gid = c.resolve_name_atom(node, id_atom, leaf_meaning)
@@ -618,10 +618,26 @@ fn (mut c Checker) sync_cur_nr_fast() {
 	c.sync_cur_nr_fallback()
 }
 
+@[inline]
+fn (mut c Checker) bf_has_mod_decls_fast(ring &UnionCallRing) bool {
+	if isnil(c.bf) || c.bf.symbols.items.len <= 1 {
+		return false
+	}
+	hm_cached := c.bf.has_mod_decls_cached()
+	if hm_cached != 0 {
+		return hm_cached == 2
+	}
+	return c.bf_has_mod_decls_cached(ring)
+}
+
 @[noinline]
 fn (mut c Checker) bf_has_mod_decls_cached(ring &UnionCallRing) bool {
 	if isnil(c.bf) || c.bf.symbols.items.len <= 1 {
 		return false
+	}
+	hm_cached := c.bf.has_mod_decls_cached()
+	if hm_cached != 0 {
+		return hm_cached == 2
 	}
 	fid_u := if !isnil(c.sf) { u32(c.sf.file_id) } else { u32(0) }
 	if !isnil(ring) && fid_u > 0 && fid_u < 16384 {
@@ -754,7 +770,7 @@ pub fn (mut c Checker) resolve_name_atom(location mem.NodeId, atom mem.AtomId, m
 		if isnil(ring) {
 			ring = unsafe { c.worker_ring() }
 		}
-		if c.bf_has_mod_decls_cached(ring) {
+		if c.bf_has_mod_decls_fast(ring) {
 			mod_res := c.resolve_in_enclosing_modules(location, atom, meaning)
 			if mod_res != nil_global_symbol_id {
 				return mod_res
