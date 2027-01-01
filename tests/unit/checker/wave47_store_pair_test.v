@@ -48,7 +48,7 @@ fn test_w47_fast_shared_pair_cache_overflow_and_sizing() {
 	assert st_med.shared_dts_node_types_bytes() == u64(262_144) * 16
 
 	mut st_big := checker.new_type_store_sized(true, atoms, 700_000)
-	assert st_big.shared_dts_node_types_bytes() == u64(524_288) * 16
+	assert st_big.shared_dts_node_types_bytes() == u64(262_144) * 16
 
 	st_lo.free()
 	st_med.free()

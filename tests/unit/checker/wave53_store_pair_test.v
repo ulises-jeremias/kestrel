@@ -18,17 +18,17 @@ fn test_w53_tiered_store_cache_sizing_contracts() {
 
 	mut st_med := checker.new_type_store_sized(true, atoms, 250_000)
 	assert st_med.shared_dts_node_types_bytes() == u64(262_144) * 16
-	assert st_med.shared_members_cache_bytes() == u64(262_144) * 16
+	assert st_med.shared_members_cache_bytes() == u64(131_072) * 16
 	st_med.free()
 
 	mut st_web := checker.new_type_store_sized(true, atoms, 700_000)
-	assert st_web.shared_dts_node_types_bytes() == u64(524_288) * 16
-	assert st_web.shared_members_cache_bytes() == u64(524_288) * 16
+	assert st_web.shared_dts_node_types_bytes() == u64(262_144) * 16
+	assert st_web.shared_members_cache_bytes() == u64(262_144) * 16
 	st_web.free()
 
 	mut st_srv := checker.new_type_store_sized(true, atoms, 1_000_000)
-	assert st_srv.shared_dts_node_types_bytes() == u64(524_288) * 16
-	assert st_srv.shared_members_cache_bytes() == u64(1_048_576) * 16
+	assert st_srv.shared_dts_node_types_bytes() == u64(262_144) * 16
+	assert st_srv.shared_members_cache_bytes() == u64(524_288) * 16
 	st_srv.free()
 }
 

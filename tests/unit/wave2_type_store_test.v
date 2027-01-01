@@ -91,7 +91,7 @@ fn test_w2c_sig_members_by_sig_canonical_dedup() {
 		for tid in tids {
 			assert st.get_members_id(tid) == first_mid
 		}
-		// Non-of_single_signature_type reuses canonical entry and still populates fast_members_cache.
+		// Non-of_single_signature_type reuses canonical entry via sig_members_by_sig without polluting fast_members_cache.
 		raw_obj := st.alloc_raw_type(checker.TypeData{
 			flags: checker.tf_object
 			kind:  .object
@@ -100,7 +100,7 @@ fn test_w2c_sig_members_by_sig_canonical_dedup() {
 		assert st.get_members_id(raw_obj) == first_mid
 		assert rm_raw.call_sigs_len == 1
 		if is_shared {
-			assert st.fast_members_cache.count() == 1
+			assert st.fast_members_cache.count() == 0
 		}
 
 		unsafe {
