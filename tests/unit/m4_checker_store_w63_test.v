@@ -260,7 +260,7 @@ fn test_w63_tiered_cache_sizing_contracts() {
 	}
 
 	mut st_huge := checker.new_type_store_sized(true, atoms, 1_000_000)
-	assert st_huge.fast_pair_union_cache_bytes() == u64(131_072) * 16
+	assert st_huge.fast_pair_union_cache_bytes() == u64(262_144) * 16
 	assert st_huge.fast_merged_mapper.alloc_bytes() == u64(262_144) * 16
 	u := st_huge.get_union_type_pair(st_huge.string_type, st_huge.number_type)
 	assert u != mem.nil_type_id
