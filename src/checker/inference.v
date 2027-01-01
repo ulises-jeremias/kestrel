@@ -575,19 +575,76 @@ fn inf_arena_push_delta(mut arr []InferMemoDelta, mut a mem.ScratchArena, d Infe
 	}
 }
 
+@[direct_array_access; inline]
+fn inf_arr_contains_type_id(arr []mem.TypeId, target mem.TypeId) bool {
+	n := arr.len
+	p := unsafe { &u32(arr.data) }
+	t := u32(target)
+	mut i := 0
+	for i + 8 <= n {
+		mut hit := u32(0)
+		unsafe {
+			hit |= (if p[i] == t { u32(1) } else { u32(0) }) | (if p[i + 1] == t {
+				u32(1)
+			} else {
+				u32(0)
+			}) | (if p[i + 2] == t { u32(1) } else { u32(0) }) | (if p[i + 3] == t {
+				u32(1)
+			} else {
+				u32(0)
+			})
+			hit |= (if p[i + 4] == t { u32(1) } else { u32(0) }) | (if p[i + 5] == t {
+				u32(1)
+			} else {
+				u32(0)
+			}) | (if p[i + 6] == t { u32(1) } else { u32(0) }) | (if p[i + 7] == t {
+				u32(1)
+			} else {
+				u32(0)
+			})
+		}
+		if hit != 0 {
+			return true
+		}
+		i += 8
+	}
+	for i < n {
+		if unsafe { p[i] } == t {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
 @[direct_array_access; noinline]
 fn (mut ctx InferenceContext) add_candidate_slow(idx int, cand mem.TypeId, contra bool) {
-	mut a := ctx.ensure_arena_ptr()
 	if contra {
-		if ctx.inferences[idx].contra_candidates.len == 0
-			|| !arr_contains_type_id(ctx.inferences[idx].contra_candidates, cand) {
+		mut arr := unsafe { &ctx.inferences[idx].contra_candidates }
+		if arr.len == 0 || !inf_arr_contains_type_id(unsafe { *arr }, cand) {
+			if _likely_(arr.len < arr.cap) {
+				unsafe {
+					(&mem.TypeId(arr.data))[arr.len] = cand
+					arr.len++
+				}
+				return
+			}
+			mut a := ctx.ensure_arena_ptr()
 			inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates, mut a, cand)
 		} else if _unlikely_(ctx.memo_recording) {
 			ctx.memo_ext_hit = true
 		}
 	} else {
-		if ctx.inferences[idx].candidates.len == 0
-			|| !arr_contains_type_id(ctx.inferences[idx].candidates, cand) {
+		mut arr := unsafe { &ctx.inferences[idx].candidates }
+		if arr.len == 0 || !inf_arr_contains_type_id(unsafe { *arr }, cand) {
+			if _likely_(arr.len < arr.cap) {
+				unsafe {
+					(&mem.TypeId(arr.data))[arr.len] = cand
+					arr.len++
+				}
+				return
+			}
+			mut a := ctx.ensure_arena_ptr()
 			inf_arena_push_type_id(mut ctx.inferences[idx].candidates, mut a, cand)
 		} else if _unlikely_(ctx.memo_recording) {
 			ctx.memo_ext_hit = true
@@ -620,9 +677,16 @@ fn (mut ctx InferenceContext) add_candidate(idx int, cand mem.TypeId, contra boo
 
 @[direct_array_access; noinline]
 fn (mut ctx InferenceContext) add_fallback_candidate_slow(idx int, cand mem.TypeId) {
-	mut a := ctx.ensure_arena_ptr()
-	if ctx.inferences[idx].fallback_candidates.len == 0
-		|| !arr_contains_type_id(ctx.inferences[idx].fallback_candidates, cand) {
+	mut arr := unsafe { &ctx.inferences[idx].fallback_candidates }
+	if arr.len == 0 || !inf_arr_contains_type_id(unsafe { *arr }, cand) {
+		if _likely_(arr.len < arr.cap) {
+			unsafe {
+				(&mem.TypeId(arr.data))[arr.len] = cand
+				arr.len++
+			}
+			return
+		}
+		mut a := ctx.ensure_arena_ptr()
 		inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates, mut a, cand)
 	} else if _unlikely_(ctx.memo_recording) {
 		ctx.memo_ext_hit = true
@@ -660,7 +724,6 @@ fn (mut ctx InferenceContext) replay_memo_entry(entry InferMemoEntry) {
 	ctx.has_any_candidate = true
 	start := int(entry.delta_start)
 	end := start + int(entry.delta_len)
-	mut a := ctx.ensure_arena_ptr()
 	for i in start .. end {
 		d := ctx.memo_deltas[i]
 		idx := int(d.tp_idx)
@@ -668,20 +731,44 @@ fn (mut ctx InferenceContext) replay_memo_entry(entry InferMemoEntry) {
 			match d.bucket {
 				0 {
 					if !arr_contains_type_id(ctx.inferences[idx].candidates, d.ty) {
-						inf_arena_push_type_id(mut ctx.inferences[idx].candidates, mut a,
-							d.ty)
+						if _likely_(ctx.inferences[idx].candidates.len < ctx.inferences[idx].candidates.cap) {
+							unsafe {
+								(&mem.TypeId(ctx.inferences[idx].candidates.data))[ctx.inferences[idx].candidates.len] = d.ty
+								ctx.inferences[idx].candidates.len++
+							}
+						} else {
+							mut a := ctx.ensure_arena_ptr()
+							inf_arena_push_type_id(mut ctx.inferences[idx].candidates,
+								mut a, d.ty)
+						}
 					}
 				}
 				1 {
 					if !arr_contains_type_id(ctx.inferences[idx].contra_candidates, d.ty) {
-						inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates,
-							mut a, d.ty)
+						if _likely_(ctx.inferences[idx].contra_candidates.len < ctx.inferences[idx].contra_candidates.cap) {
+							unsafe {
+								(&mem.TypeId(ctx.inferences[idx].contra_candidates.data))[ctx.inferences[idx].contra_candidates.len] = d.ty
+								ctx.inferences[idx].contra_candidates.len++
+							}
+						} else {
+							mut a := ctx.ensure_arena_ptr()
+							inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates,
+								mut a, d.ty)
+						}
 					}
 				}
 				else {
 					if !arr_contains_type_id(ctx.inferences[idx].fallback_candidates, d.ty) {
-						inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates,
-							mut a, d.ty)
+						if _likely_(ctx.inferences[idx].fallback_candidates.len < ctx.inferences[idx].fallback_candidates.cap) {
+							unsafe {
+								(&mem.TypeId(ctx.inferences[idx].fallback_candidates.data))[ctx.inferences[idx].fallback_candidates.len] = d.ty
+								ctx.inferences[idx].fallback_candidates.len++
+							}
+						} else {
+							mut a := ctx.ensure_arena_ptr()
+							inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates,
+								mut a, d.ty)
+						}
 					}
 				}
 			}
@@ -3338,7 +3425,6 @@ fn (mut ctx InferenceContext) wim_replay_deltas(m &WorkerInferMemo, delta_start 
 	}
 	ctx.memo_param_hit = true
 	ctx.has_any_candidate = true
-	mut a := ctx.ensure_arena_ptr()
 	for i in start .. end {
 		d := unsafe { m.deltas[i] }
 		idx := int(d.tp_idx)
@@ -3346,24 +3432,48 @@ fn (mut ctx InferenceContext) wim_replay_deltas(m &WorkerInferMemo, delta_start 
 			match d.bucket {
 				0 {
 					if !arr_contains_type_id(ctx.inferences[idx].candidates, d.ty) {
-						inf_arena_push_type_id(mut ctx.inferences[idx].candidates, mut a,
-							d.ty)
+						if _likely_(ctx.inferences[idx].candidates.len < ctx.inferences[idx].candidates.cap) {
+							unsafe {
+								(&mem.TypeId(ctx.inferences[idx].candidates.data))[ctx.inferences[idx].candidates.len] = d.ty
+								ctx.inferences[idx].candidates.len++
+							}
+						} else {
+							mut a := ctx.ensure_arena_ptr()
+							inf_arena_push_type_id(mut ctx.inferences[idx].candidates,
+								mut a, d.ty)
+						}
 					} else if _unlikely_(ctx.memo_recording) {
 						ctx.memo_ext_hit = true
 					}
 				}
 				1 {
 					if !arr_contains_type_id(ctx.inferences[idx].contra_candidates, d.ty) {
-						inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates,
-							mut a, d.ty)
+						if _likely_(ctx.inferences[idx].contra_candidates.len < ctx.inferences[idx].contra_candidates.cap) {
+							unsafe {
+								(&mem.TypeId(ctx.inferences[idx].contra_candidates.data))[ctx.inferences[idx].contra_candidates.len] = d.ty
+								ctx.inferences[idx].contra_candidates.len++
+							}
+						} else {
+							mut a := ctx.ensure_arena_ptr()
+							inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates,
+								mut a, d.ty)
+						}
 					} else if _unlikely_(ctx.memo_recording) {
 						ctx.memo_ext_hit = true
 					}
 				}
 				else {
 					if !arr_contains_type_id(ctx.inferences[idx].fallback_candidates, d.ty) {
-						inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates,
-							mut a, d.ty)
+						if _likely_(ctx.inferences[idx].fallback_candidates.len < ctx.inferences[idx].fallback_candidates.cap) {
+							unsafe {
+								(&mem.TypeId(ctx.inferences[idx].fallback_candidates.data))[ctx.inferences[idx].fallback_candidates.len] = d.ty
+								ctx.inferences[idx].fallback_candidates.len++
+							}
+						} else {
+							mut a := ctx.ensure_arena_ptr()
+							inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates,
+								mut a, d.ty)
+						}
 					} else if _unlikely_(ctx.memo_recording) {
 						ctx.memo_ext_hit = true
 					}
@@ -6750,17 +6860,49 @@ fn (mut c Checker) infer_instantiate_lazy_sig_type_slow(raw mem.TypeId, mapper M
 }
 
 @[inline]
-fn (mut c Checker) infer_sig_param_type(sig &SignatureData, idx u32) mem.TypeId {
-	raw := c.store.sig_param_at(sig.params_start + idx).param_type
+fn (mut c Checker) infer_inst_non_tp_with_tv(raw mem.TypeId, rd &TypeData, tv_bits u8, mapper MapperId) mem.TypeId {
+	if mapper == nil_mapper_id || ((tv_bits & 1) != 0 && (tv_bits & 2) == 0) {
+		return raw
+	}
+	ikey := (u64(raw) << 32) | u64(mapper)
+	if !isnil(c.inst_l1) {
+		hit := inst_l1_get(c.inst_l1, c.inst_l1_mask, ikey)
+		if hit != 0 {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(c.worker_id) {
+					pw.inst_l1_hits++
+				}
+			}
+			return mem.TypeId(hit)
+		}
+	}
+	return c.instantiate_type_slow(raw, mapper, rd, tv_bits, ikey)
+}
+
+@[inline]
+fn (mut c Checker) infer_sig_param_type_raw(raw mem.TypeId, sig &SignatureData) mem.TypeId {
 	if !sig.is_lazy_shell() || raw == mem.nil_type_id {
 		return raw
 	}
 	rd := c.store.get(raw)
-	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
-		|| (c.store.known_tp_var_mask_from_data(raw, rd) & 4) != 0 {
+	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 		return raw
 	}
-	return c.infer_instantiate_lazy_sig_type_slow(raw, sig.mapper)
+	ib := rd.extra_u8 >> 4
+	tv_bits := if ib != 0 { ib } else { c.store.get_tp_var_bits_side(raw) }
+	if (tv_bits & 12) == 4 {
+		return raw
+	}
+	if rd.kind == .type_parameter {
+		return c.infer_lookup_tp_in_mapper(raw, sig.mapper)
+	}
+	return c.infer_inst_non_tp_with_tv(raw, rd, tv_bits, sig.mapper)
+}
+
+@[inline]
+fn (mut c Checker) infer_sig_param_type(sig &SignatureData, idx u32) mem.TypeId {
+	raw := c.store.sig_param_at(sig.params_start + idx).param_type
+	return c.infer_sig_param_type_raw(raw, sig)
 }
 
 @[inline]
@@ -6768,16 +6910,7 @@ fn (mut c Checker) infer_sig_ret_type(sig_id mem.SignatureId, sig &SignatureData
 	if sig_id == mem.nil_signature_id || sig.resolved_ret_type == mem.nil_type_id {
 		return mem.nil_type_id
 	}
-	raw := sig.resolved_ret_type
-	if !sig.is_lazy_shell() {
-		return raw
-	}
-	rd := c.store.get(raw)
-	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
-		|| (c.store.known_tp_var_mask_from_data(raw, rd) & 4) != 0 {
-		return raw
-	}
-	return c.infer_instantiate_lazy_sig_type_slow(raw, sig.mapper)
+	return c.infer_sig_param_type_raw(sig.resolved_ret_type, sig)
 }
 
 @[noinline]
@@ -6861,8 +6994,12 @@ fn (mut c Checker) infer_target_lazy_slot_type(ctx &InferenceContext, sig &Signa
 		return raw, true
 	}
 	rd := c.store.get(raw)
-	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
-		|| (c.store.known_tp_var_mask_from_data(raw, rd) & 4) != 0 {
+	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
+		return raw, true
+	}
+	ib := rd.extra_u8 >> 4
+	tv_bits := if ib != 0 { ib } else { c.store.get_tp_var_bits_side(raw) }
+	if (tv_bits & 12) == 4 {
 		return raw, true
 	}
 	if rd.kind == .type_parameter {
@@ -6877,7 +7014,7 @@ fn (mut c Checker) infer_target_lazy_slot_type(ctx &InferenceContext, sig &Signa
 	if !lm.mapper_has_ctx && !c.type_could_reference_tp_mask(raw, lm.ctx_mask, 0) {
 		return mem.nil_type_id, false
 	}
-	return c.infer_instantiate_lazy_sig_type_slow(raw, sig.mapper), true
+	return c.infer_inst_non_tp_with_tv(raw, rd, tv_bits, sig.mapper), true
 }
 
 @[inline]
@@ -6934,54 +7071,225 @@ fn (mut c Checker) infer_try_mark_sig_no_free_tv(sig_id mem.SignatureId, sig &Si
 	c.store.set_sig_tp_var_bits(sig_id, 1)
 }
 
-@[noinline]
-fn (mut c Checker) infer_from_signature_lazy_params_slow(mut ctx InferenceContext, eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, eff_tsig &SignatureData, s_has_rest bool, contravariant bool, depth int) bool {
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_from_sig_lazy_multi_params_slow(mut ctx InferenceContext, eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, eff_tsig &SignatureData, s_params &SignatureParam, t_params &SignatureParam, s_is_lazy bool, n u32, contravariant bool, depth int) bool {
 	mut t_lm := LazyInferMask{}
 	mut inferred_any := false
-	if s_has_rest {
-		s_rest_i := eff_ssig.params_len - 1
-		for i in 0 .. eff_tsig.params_len {
-			raw_tp := c.store.sig_param_at(eff_tsig.params_start + i).param_type
-			tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp, mut t_lm)
-			if !tp_ok {
-				continue
-			}
-			need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
-			if !need_inf {
-				continue
-			}
-			sp_ty := if i < s_rest_i {
-				c.infer_sig_param_type(eff_ssig, i)
-			} else {
-				c.get_sig_param_type_at(eff_ssig_id, i, true)
-			}
-			if sp_ty == mem.nil_type_id {
+	// Cache up to 8 distinct raw_tp resolutions within this signature (eff_tsig.mapper is invariant).
+	mut c_raw := [8]mem.TypeId{}
+	mut c_res := [8]mem.TypeId{}
+	mut c_idx := [8]i8{} // -2 = skip, -1 = structural, >= 0 = tp_idx
+	mut c_len := 0
+	for i in u32(0) .. n {
+		raw_tp := if !isnil(t_params) {
+			unsafe { t_params[i].param_type }
+		} else {
+			c.store.sig_param_at(eff_tsig.params_start + i).param_type
+		}
+		if raw_tp == mem.nil_type_id {
+			continue
+		}
+		mut tp_ty := mem.nil_type_id
+		mut tp_idx := -2
+		mut hit := false
+		for k in 0 .. c_len {
+			if c_raw[k] == raw_tp {
+				tp_ty = c_res[k]
+				tp_idx = int(c_idx[k])
+				hit = true
 				break
 			}
-			c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
+		}
+		if !hit {
+			resolved_tp, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp,
+				mut t_lm)
+			if tp_ok {
+				need_inf, idx0 := c.infer_target_slot_kind_fast(ctx, resolved_tp)
+				if need_inf {
+					tp_ty = resolved_tp
+					tp_idx = idx0
+				}
+			}
+			if c_len < 8 && tp_idx < 127 {
+				c_raw[c_len] = raw_tp
+				c_res[c_len] = tp_ty
+				c_idx[c_len] = i8(tp_idx)
+				c_len++
+			}
+		}
+		if tp_idx == -2 {
+			continue
+		}
+		inferred_any = true
+		raw_sp := if !isnil(s_params) {
+			unsafe { s_params[i].param_type }
+		} else {
+			c.store.sig_param_at(eff_ssig.params_start + i).param_type
+		}
+		sp_ty := if s_is_lazy {
+			c.infer_sig_param_type_raw(raw_sp, eff_ssig)
+		} else {
+			raw_sp
+		}
+		c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant, depth)
+	}
+	raw_ret := eff_tsig.resolved_ret_type
+	if raw_ret != mem.nil_type_id {
+		mut t_ret := mem.nil_type_id
+		mut ret_idx := -2
+		mut hit_ret := false
+		for k in 0 .. c_len {
+			if c_raw[k] == raw_ret {
+				t_ret = c_res[k]
+				ret_idx = int(c_idx[k])
+				hit_ret = true
+				break
+			}
+		}
+		if !hit_ret {
+			resolved_ret, t_ret_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_ret,
+				mut t_lm)
+			if t_ret_ok {
+				need_ret, idx0 := c.infer_target_slot_kind_fast(ctx, resolved_ret)
+				if need_ret {
+					t_ret = resolved_ret
+					ret_idx = idx0
+				}
+			}
+		}
+		if ret_idx != -2 {
+			inferred_any = true
+			eff_s_ret := if s_is_lazy {
+				c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+			} else {
+				eff_ssig.resolved_ret_type
+			}
+			c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx, contravariant,
 				depth)
 		}
-	} else {
+	}
+	return inferred_any
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_from_signature_lazy_params_slow(mut ctx InferenceContext, eff_ssig_id mem.SignatureId, eff_ssig &SignatureData, eff_tsig &SignatureData, s_has_rest bool, contravariant bool, depth int) bool {
+	t_params := c.store.sig_params.view_ptr(eff_tsig.params_start, eff_tsig.params_len)
+	s_params := c.store.sig_params.view_ptr(eff_ssig.params_start, eff_ssig.params_len)
+	s_is_lazy := eff_ssig.is_lazy_shell()
+	if !s_has_rest {
 		n := if eff_ssig.params_len < eff_tsig.params_len {
 			eff_ssig.params_len
 		} else {
 			eff_tsig.params_len
 		}
-		for i in 0 .. n {
-			raw_tp := c.store.sig_param_at(eff_tsig.params_start + i).param_type
-			tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp, mut t_lm)
-			if !tp_ok {
-				continue
-			}
-			need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
-			if !need_inf {
-				continue
-			}
-			inferred_any = true
-			sp_ty := c.infer_sig_param_type(eff_ssig, i)
-			c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant,
-				depth)
+		if n >= 2 {
+			return c.infer_from_sig_lazy_multi_params_slow(mut ctx, eff_ssig_id, eff_ssig,
+				eff_tsig, s_params, t_params, s_is_lazy, n, contravariant, depth)
 		}
+		// Fast zero-array 1-slot cache for n <= 1 (covers ~78% of calls: param 0 + ret).
+		mut t_lm := LazyInferMask{}
+		mut inferred_any := false
+		mut c0_raw := mem.nil_type_id
+		mut c0_res := mem.nil_type_id
+		mut c0_idx := -2
+		if n == 1 {
+			raw_tp := if !isnil(t_params) {
+				unsafe { t_params[0].param_type }
+			} else {
+				c.store.sig_param_at(eff_tsig.params_start).param_type
+			}
+			if raw_tp != mem.nil_type_id {
+				c0_raw = raw_tp
+				resolved_tp, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp,
+					mut t_lm)
+				if tp_ok {
+					need_inf, idx0 := c.infer_target_slot_kind_fast(ctx, resolved_tp)
+					if need_inf {
+						c0_res = resolved_tp
+						c0_idx = idx0
+						inferred_any = true
+						raw_sp := if !isnil(s_params) {
+							unsafe { s_params[0].param_type }
+						} else {
+							c.store.sig_param_at(eff_ssig.params_start).param_type
+						}
+						sp_ty := if s_is_lazy {
+							c.infer_sig_param_type_raw(raw_sp, eff_ssig)
+						} else {
+							raw_sp
+						}
+						c.infer_sig_slot_to_target(mut ctx, sp_ty, resolved_tp, idx0,
+							!contravariant, depth)
+					}
+				}
+			}
+		}
+		raw_ret := eff_tsig.resolved_ret_type
+		if raw_ret != mem.nil_type_id {
+			mut t_ret := mem.nil_type_id
+			mut ret_idx := -2
+			if raw_ret == c0_raw {
+				t_ret = c0_res
+				ret_idx = c0_idx
+			} else {
+				resolved_ret, t_ret_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig,
+					raw_ret, mut t_lm)
+				if t_ret_ok {
+					need_ret, idx0 := c.infer_target_slot_kind_fast(ctx, resolved_ret)
+					if need_ret {
+						t_ret = resolved_ret
+						ret_idx = idx0
+					}
+				}
+			}
+			if ret_idx != -2 {
+				inferred_any = true
+				eff_s_ret := if s_is_lazy {
+					c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+				} else {
+					eff_ssig.resolved_ret_type
+				}
+				c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx,
+					contravariant, depth)
+			}
+		}
+		return inferred_any
+	}
+	mut t_lm := LazyInferMask{}
+	mut inferred_any := false
+	s_rest_i := eff_ssig.params_len - 1
+	for i in u32(0) .. eff_tsig.params_len {
+		raw_tp := if !isnil(t_params) {
+			unsafe { t_params[i].param_type }
+		} else {
+			c.store.sig_param_at(eff_tsig.params_start + i).param_type
+		}
+		tp_ty, tp_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, raw_tp, mut t_lm)
+		if !tp_ok {
+			continue
+		}
+		need_inf, tp_idx := c.infer_target_slot_kind_fast(ctx, tp_ty)
+		if !need_inf {
+			continue
+		}
+		sp_ty := if i < s_rest_i {
+			raw_sp := if !isnil(s_params) {
+				unsafe { s_params[i].param_type }
+			} else {
+				c.store.sig_param_at(eff_ssig.params_start + i).param_type
+			}
+			if s_is_lazy {
+				c.infer_sig_param_type_raw(raw_sp, eff_ssig)
+			} else {
+				raw_sp
+			}
+		} else {
+			c.get_sig_param_type_at(eff_ssig_id, i, true)
+		}
+		if sp_ty == mem.nil_type_id {
+			break
+		}
+		c.infer_sig_slot_to_target(mut ctx, sp_ty, tp_ty, tp_idx, !contravariant, depth)
 	}
 	t_ret, t_ret_ok := c.infer_target_lazy_slot_type(ctx, eff_tsig, eff_tsig.resolved_ret_type,
 		mut t_lm)
@@ -6989,7 +7297,11 @@ fn (mut c Checker) infer_from_signature_lazy_params_slow(mut ctx InferenceContex
 		need_ret, ret_idx := c.infer_target_slot_kind_fast(ctx, t_ret)
 		if need_ret {
 			inferred_any = true
-			eff_s_ret := c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+			eff_s_ret := if s_is_lazy {
+				c.infer_sig_ret_type(eff_ssig_id, eff_ssig)
+			} else {
+				eff_ssig.resolved_ret_type
+			}
 			c.infer_sig_slot_to_target(mut ctx, eff_s_ret, t_ret, ret_idx, contravariant,
 				depth)
 		}
