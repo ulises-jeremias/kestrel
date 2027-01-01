@@ -7571,10 +7571,33 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 					&& inf_d.symbol == nil_global_symbol_id
 					&& con_d.symbol == nil_global_symbol_id
 			}
-			if can_promote && contra != mem.nil_type_id
-				&& c.is_type_assignable_to(inferred, contra)
-				&& !c.is_type_assignable_to(contra, inferred) {
-				inferred = contra
+			if contra != mem.nil_type_id {
+				eff_contra := if c.store.kind(contra) == .type_reference
+					&& c.store.get(contra).type0 != mem.nil_type_id
+					&& (c.store.get(c.store.get(contra).type0).object_flags & of_alias_target) != 0 {
+					exp_c := c.expand_deferred_alias_type_ref(contra)
+					if exp_c != mem.nil_type_id { exp_c } else { contra }
+				} else {
+					contra
+				}
+				is_arr_to_tuple := c.is_array_type(inferred) && c.store.kind(inferred) != .tuple
+					&& c.store.kind(eff_contra) == .tuple
+				if is_arr_to_tuple && !c.is_type_assignable_to(inferred, eff_contra) {
+					mut con_ok := true
+					if info.has_constraint && info.constraint != mem.nil_type_id {
+						inst_con := c.instantiate_type_with_inferences(info.constraint, ctx)
+						if inst_con != mem.nil_type_id && !c.ctx_has_type_param(mut ctx, inst_con)
+							&& !c.is_type_assignable_to(eff_contra, inst_con) {
+							con_ok = false
+						}
+					}
+					if con_ok && !c.ctx_has_type_param(mut ctx, eff_contra) {
+						inferred = eff_contra
+					}
+				} else if can_promote && c.is_type_assignable_to(inferred, contra)
+					&& !c.is_type_assignable_to(contra, inferred) {
+					inferred = contra
+				}
 			}
 		}
 		if c.infer_depth < 8 && info.has_constraint && info.constraint != mem.nil_type_id {
@@ -7591,15 +7614,15 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 	if info.fallback_candidates.len > 0 {
 		keep_lit_fb := info.is_const || info.keep_literals
 			|| c.constraint_preserves_literals(info.constraint)
+		mut fb_res := mem.nil_type_id
 		if info.fallback_candidates.len == 1 {
 			c0 := info.fallback_candidates[0]
-			return if keep_lit_fb {
+			fb_res = if keep_lit_fb {
 				c.store.get_regular_type_of_literal_type(c0)
 			} else {
 				c.widen_inferred_candidate(c0)
 			}
-		}
-		if info.fallback_candidates.len <= 8 {
+		} else if info.fallback_candidates.len <= 8 {
 			mut s_cands := [8]mem.TypeId{}
 			for ci, cand in info.fallback_candidates {
 				s_cands[ci] = if keep_lit_fb {
@@ -7608,29 +7631,37 @@ fn (mut c Checker) get_inferred_type_at(mut ctx InferenceContext, idx int) mem.T
 					c.widen_inferred_candidate(cand)
 				}
 			}
-			return if c.infer_depth >= 8 {
+			fb_res = if c.infer_depth >= 8 {
 				s_cands[0]
 			} else {
 				c.get_best_common_type(ptr_view(unsafe { &s_cands[0] }, info.fallback_candidates.len))
 			}
-		}
-		mut cands := []mem.TypeId{cap: info.fallback_candidates.len}
-		for cand in info.fallback_candidates {
-			if keep_lit_fb {
-				cands << c.store.get_regular_type_of_literal_type(cand)
+		} else {
+			mut cands := []mem.TypeId{cap: info.fallback_candidates.len}
+			for cand in info.fallback_candidates {
+				if keep_lit_fb {
+					cands << c.store.get_regular_type_of_literal_type(cand)
+				} else {
+					cands << c.widen_inferred_candidate(cand)
+				}
+			}
+			fb_res = if c.infer_depth >= 8 {
+				cands[0]
 			} else {
-				cands << c.widen_inferred_candidate(cand)
+				c.get_best_common_type(cands)
+			}
+			unsafe {
+				cands.free()
 			}
 		}
-		res_fb := if c.infer_depth >= 8 {
-			cands[0]
-		} else {
-			c.get_best_common_type(cands)
+		if c.infer_depth < 8 && info.has_constraint && info.constraint != mem.nil_type_id {
+			inst_con := c.instantiate_type_with_inferences(info.constraint, ctx)
+			if inst_con != mem.nil_type_id && !c.ctx_has_type_param(mut ctx, inst_con)
+				&& !c.is_type_assignable_to(fb_res, inst_con) {
+				return inst_con
+			}
 		}
-		unsafe {
-			cands.free()
-		}
-		return res_fb
+		return fb_res
 	}
 	if info.default_type != mem.nil_type_id {
 		return c.instantiate_type_with_inferences(info.default_type, ctx)
