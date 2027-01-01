@@ -875,39 +875,15 @@ fn (mut p Parser) parse_argument_list() mem.NodeListId {
 }
 
 @[noinline]
-fn (mut p Parser) parse_primary_expression() mem.NodeId {
+fn (mut p Parser) parse_primary_expression_cold() mem.NodeId {
 	match p.token {
-		.numeric_literal, .big_int_literal, .string_literal {
-			return p.parse_literal_node(p.token)
-		}
-		.no_substitution_template_literal {
-			if (p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0 {
-				p.re_scan_template_token(false)
-			}
-			return p.parse_literal_node(.no_substitution_template_literal)
-		}
-		.this_keyword, .super_keyword, .null_keyword, .true_keyword, .false_keyword {
-			return p.parse_token_node()
-		}
-		.open_paren_token {
-			return p.parse_parenthesized_expression()
-		}
-		.open_bracket_token {
-			return p.parse_array_literal_expression()
-		}
-		.open_brace_token {
-			return p.parse_object_literal_expression()
-		}
-		.function_keyword {
-			return p.parse_function_expression(mem.nil_node_list_id)
-		}
 		.async_keyword {
 			nt, lb := p.peek_token_lb()
 			if nt == .function_keyword && !lb {
 				mods := p.parse_modifiers(false, false)
 				return p.parse_function_expression(mods)
 			}
-			return p.parse_identifier()
+			return p.parse_identifier_known()
 		}
 		.class_keyword {
 			return p.parse_class_expression(mem.nil_node_list_id)
@@ -915,9 +891,6 @@ fn (mut p Parser) parse_primary_expression() mem.NodeId {
 		.at_token {
 			mods := p.parse_modifiers(true, false)
 			return p.parse_class_expression(mods)
-		}
-		.template_head {
-			return p.parse_template_expression(false)
 		}
 		.slash_token, .slash_equals_token {
 			p.re_scan_slash_token(true)
@@ -928,9 +901,55 @@ fn (mut p Parser) parse_primary_expression() mem.NodeId {
 		}
 		else {
 			if p.is_identifier() {
-				return p.parse_identifier()
+				return p.parse_identifier_known()
 			}
 			return p.create_missing_node(.omitted_expression, true, 1109) // Expression expected.
+		}
+	}
+}
+
+@[noinline]
+fn (mut p Parser) parse_no_sub_template_literal_rescan() mem.NodeId {
+	p.re_scan_template_token(false)
+	return p.parse_literal_node(.no_substitution_template_literal)
+}
+
+@[noinline]
+fn (mut p Parser) parse_primary_expression() mem.NodeId {
+	tok := p.token
+	if _likely_(tok == .identifier) {
+		return p.parse_identifier_known()
+	}
+	match tok {
+		.numeric_literal, .big_int_literal, .string_literal {
+			return p.parse_literal_node(tok)
+		}
+		.open_paren_token {
+			return p.parse_parenthesized_expression()
+		}
+		.open_brace_token {
+			return p.parse_object_literal_expression()
+		}
+		.open_bracket_token {
+			return p.parse_array_literal_expression()
+		}
+		.this_keyword, .super_keyword, .null_keyword, .true_keyword, .false_keyword {
+			return p.parse_token_node()
+		}
+		.function_keyword {
+			return p.parse_function_expression(mem.nil_node_list_id)
+		}
+		.template_head {
+			return p.parse_template_expression(false)
+		}
+		.no_substitution_template_literal {
+			if _unlikely_((p.sc.token_flags() & ast.tok_contains_invalid_escape) != 0) {
+				return p.parse_no_sub_template_literal_rescan()
+			}
+			return p.parse_literal_node(.no_substitution_template_literal)
+		}
+		else {
+			return p.parse_primary_expression_cold()
 		}
 	}
 }
