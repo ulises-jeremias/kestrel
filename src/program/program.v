@@ -10,7 +10,6 @@ import mem
 import module as tsmod
 import os
 import parser
-import runtime
 import scanner
 import sync
 import sync.stdatomic
@@ -1054,69 +1053,15 @@ mut:
 
 const g_phys_cpus = &PhysicalCpuCache{}
 
-fn parse_cpu_siblings_count(buf &u8, n int) int {
-	if n <= 0 {
-		return 0
-	}
-	mut total := 0
-	mut cur := -1
-	mut range_start := -1
-	for i := 0; i <= n; i++ {
-		c := if i < n { unsafe { buf[i] } } else { u8(`,`) }
-		if c >= `0` && c <= `9` {
-			if cur < 0 {
-				cur = int(c - `0`)
-			} else {
-				cur = cur * 10 + int(c - `0`)
-			}
-		} else if c == `-` {
-			range_start = cur
-			cur = -1
-		} else if c == `,` || c == `\n` || c == `\r` || i == n {
-			if cur >= 0 {
-				if range_start >= 0 && cur >= range_start {
-					total += (cur - range_start + 1)
-				} else {
-					total++
-				}
-			}
-			cur = -1
-			range_start = -1
-		}
-	}
-	return total
-}
-
-// detect_physical_cpu_count returns cached physical core count so worker pools
-// align to physical cores without oversubscribing SMT threads.
+// detect_physical_cpu_count returns cached cgroup-aware physical core count
+// (capped at 16 via checker.effective_fast_cpus) so worker pools never
+// oversubscribe SMT threads or Linux cgroup CPUQuota.
 fn detect_physical_cpu_count() int {
 	cached := stdatomic.load_i64(&unsafe { g_phys_cpus }.val)
 	if cached > 0 {
 		return int(cached)
 	}
-	logical := runtime.nr_cpus()
-	mut phys := if logical > 12 {
-		logical / 2
-	} else if logical > 1 {
-		logical
-	} else {
-		1
-	}
-	$if linux && !freestanding && !syscalls {
-		fd := openat_retry_eintr(c'/sys/devices/system/cpu/cpu0/topology/thread_siblings_list',
-			C.O_RDONLY | C.O_CLOEXEC)
-		if fd >= 0 {
-			mut buf := [64]u8{}
-			n := unsafe { C.read(fd, voidptr(&buf[0]), u32(63)) }
-			_ = close_fd(fd)
-			if n > 0 {
-				sibs := parse_cpu_siblings_count(&buf[0], n)
-				if sibs >= 1 && sibs <= logical && logical % sibs == 0 {
-					phys = logical / sibs
-				}
-			}
-		}
-	}
+	mut phys := checker.effective_fast_cpus()
 	if phys < 1 {
 		phys = 1
 	} else if phys > 16 {
@@ -1124,6 +1069,27 @@ fn detect_physical_cpu_count() int {
 	}
 	stdatomic.store_i64(&unsafe { g_phys_cpus }.val, i64(phys))
 	return phys
+}
+
+// parse_worker_count_for_program computes the BFS parse/bind worker count from
+// the effective quota-aware CPU count. Large --fast runs (>= 4096 roots) and
+// --noCheck/--listFilesOnly unlock above 8 workers up to `cpus`, while default
+// and smaller graphs stay capped at 8 to avoid cross-CCD CPU overhead.
+pub fn parse_worker_count_for_program(cpus int, queue_len int, single_threaded bool, trace_res bool, low_mem_fast bool, fast_mode bool) int {
+	if single_threaded || trace_res {
+		return 1
+	}
+	eff := if cpus < 1 { 1 } else { cpus }
+	if low_mem_fast {
+		if queue_len > 0 && queue_len < 32 && eff > 4 {
+			return 4
+		}
+		return eff
+	}
+	if fast_mode && queue_len >= 4096 {
+		return eff
+	}
+	return if eff > 8 { 8 } else { eff }
 }
 
 @[noinline]
@@ -1975,22 +1941,9 @@ pub fn create_program(opts ProgramOptions) &Program {
 	drop_no_check_slabs := (opts.drop_slabs_on_no_check || !isnil(opts.sharded_fs_cache))
 		&& prog.options.no_check.is_true()
 		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
-	mut workers := if prog.options.single_threaded.is_true() || trace_res {
-		1
-	} else {
-		phys := detect_physical_cpu_count()
-		if drop_no_check_slabs || prog.options.list_files_only.is_true() {
-			if initial_queue.len > 0 && initial_queue.len < 32 && phys > 4 {
-				4
-			} else {
-				phys
-			}
-		} else if phys > 8 {
-			8
-		} else {
-			phys
-		}
-	}
+	mut workers := parse_worker_count_for_program(detect_physical_cpu_count(), initial_queue.len,
+		prog.options.single_threaded.is_true(), trace_res, drop_no_check_slabs
+		|| prog.options.list_files_only.is_true(), prog.options.fast.is_true())
 	if w_env := os.getenv_opt('KESTREL_PARSE_WORKERS') {
 		w_val := w_env.int()
 		if w_val >= 1 {

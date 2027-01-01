@@ -214,6 +214,33 @@ pub mut:
 	next_merge_sym              u64
 }
 
+// should_populate_sym_arena avoids single-threaded MADV_POPULATE_WRITE stalls
+// on very large symbol arenas (>= 80 MiB, e.g. vscode ~114 MiB) where parallel
+// page faulting inside merge_symbols_worker avoids a ~33ms serial spike.
+pub fn should_populate_sym_arena(sym_bytes u64) bool {
+	return sym_bytes >= 2_097_152 && sym_bytes < 80 * 1024 * 1024
+}
+
+// merge_worker_count_for_env chooses parallel symbol-merge worker count capped
+// by effective quota-aware CPUs and bounded at 6 to avoid cross-CCD bouncing
+// on env_syms/child_edges/decl_arena_mu during the short 10-35ms merge pass.
+pub fn merge_worker_count_for_env(cpus int, n_files int, sym_cap int) int {
+	if !(n_files >= 128 && sym_cap >= 24_000) {
+		return 1
+	}
+	mut target_w := if sym_cap >= 250_000 && n_files >= 128 {
+		6
+	} else if sym_cap >= 40_000 && n_files >= 256 {
+		4
+	} else {
+		2
+	}
+	if target_w > cpus {
+		target_w = cpus
+	}
+	return if target_w < 1 { 1 } else { target_w }
+}
+
 pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.BoundFile, options tsmod.CompilerOptions, resolved_imports map[u64]mem.FileId) &ProgramEnv {
 	owns_atoms := files.len == 0 || isnil(files[0].tree.atoms)
 	mut eff_atoms := if owns_atoms {
@@ -242,7 +269,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 	sym_bytes := uint(sym_cap) * uint(sizeof(CompactGlobalSymbol))
 	sym_ptr := unsafe { &CompactGlobalSymbol(mem.alloc_noscan_raw(sym_bytes)) }
 	$if linux {
-		if sym_bytes >= 2_097_152 {
+		if should_populate_sym_arena(u64(sym_bytes)) {
 			s_addr := (u64(sym_ptr) + 4095) & ~u64(4095)
 			e_addr := (u64(sym_ptr) + u64(sym_bytes)) & ~u64(4095)
 			if e_addr > s_addr {
@@ -1198,23 +1225,7 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 		use_parallel := n_files >= 128 && env.local_to_global_cap >= 24_000
 		cpus := effective_fast_cpus()
-		n_workers := if use_parallel {
-			mut target_w := if env.local_to_global_cap >= 800_000 && n_files >= 512 {
-				8
-			} else if env.local_to_global_cap >= 250_000 && n_files >= 128 {
-				6
-			} else if env.local_to_global_cap >= 40_000 && n_files >= 256 {
-				4
-			} else {
-				2
-			}
-			if target_w > cpus {
-				target_w = cpus
-			}
-			if target_w < 1 { 1 } else { target_w }
-		} else {
-			1
-		}
+		n_workers := merge_worker_count_for_env(cpus, n_files, env.local_to_global_cap)
 		w_outs := mem.alloc_noscan_array[MergeWorkerOutput](n_workers)
 		unsafe {
 			if env.local_to_global_cap > env.symbols.len && env.local_to_global_cap <= env.symbols.cap {
@@ -4286,6 +4297,60 @@ pub fn (env &ProgramEnv) resolve_import_node(from_file mem.FileId, node mem.Node
 	}
 	clean := strip_quotes(spec)
 	if clean != '' && !isnil(env.atoms) {
+		sf := env.source_file(from_file)
+		specs_ready := stdatomic.load_u64(&env.resolved_import_specs_ready) != 0
+		if !specs_ready && !isnil(sf) && !sf.tree_freed && !isnil(sf.tree.pool.words.data)
+			&& sf.imports.len <= 128 {
+			for imp_node in sf.imports {
+				ik := sf.kind(imp_node)
+				raw_spec := if ik == .string_literal || ik == .no_substitution_template_literal {
+					sf.tree.literal_text(imp_node)
+				} else {
+					ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+					if ms != mem.nil_node_id {
+						sf.tree.literal_text(ms)
+					} else if ik == .import_equals_declaration {
+						mref := sf.tree.get_node_field_row(imp_node, &ast.slot_module_reference)
+						if sf.kind(mref) == .external_module_reference {
+							expr := sf.tree.expression_of(mref)
+							if expr != mem.nil_node_id {
+								sf.tree.literal_text(expr)
+							} else {
+								''
+							}
+						} else {
+							''
+						}
+					} else {
+						''
+					}
+				}
+				if strip_quotes(raw_spec) != clean {
+					continue
+				}
+				if fid := env.resolved_import_nodes.get((u64(from_file) << 32) | u64(imp_node)) {
+					return fid
+				}
+				if ik != .string_literal {
+					ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+					if ms != mem.nil_node_id {
+						if fid := env.resolved_import_nodes.get((u64(from_file) << 32) | u64(ms)) {
+							return fid
+						}
+					}
+				} else {
+					par := sf.tree.parent(imp_node)
+					if par != mem.nil_node_id {
+						if fid := env.resolved_import_nodes.get((u64(from_file) << 32) | u64(par)) {
+							return fid
+						}
+					}
+				}
+			}
+			// Every resolved import entry for a live file originates from sf.imports;
+			// avoid materializing the full-program resolved_import_specs map (~24ms on vscode).
+			return env.resolve_module_specifier(from_file, spec)
+		}
 		env.ensure_resolved_import_specs()
 		mut a := unsafe { env.atoms }
 		if atom := a.get(clean) {
