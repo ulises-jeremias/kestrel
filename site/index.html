@@ -6,7 +6,7 @@
   <title>Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry</title>
   <meta name="description" content="Kestrel is a native TypeScript 7.x compiler, incremental build system, and language server written in pure V. Inspect verified benchmark telemetry across 11 real-world codebases.">
   <meta property="og:title" content="Kestrel | TypeScript 7.x Compiler &amp; LSP Telemetry">
-  <meta property="og:description" content="Kestrel v0.7.13-preview.1 (573a1f4): 500-case TypeScript compiler corpus hits 490/500 (98.0%) vs TypeScript 7.2-dev and 488/500 (97.6%) vs tsc 7.1.2; trpc-server 0 errors (3/3 modes); sentry 6,393 ST errors (-64); vscode 8,183 ST errors (-9); --singleThreaded 7/11 wall (1.036x, beats ts-rattle on vscode at 0.995x) &amp; 6/11 RSS (0.975x); default 6/11 wall (0.940x) &amp; 9/11 RSS (0.801x) vs ts-rattle, 7/11 (0.866x) vs Bun 1.5.0, 8/8 (0.307x) vs tsc 7.1.2; --fast 2/11 (sentry 0.888x, vscode 0.989x; 1.176x); --noCheck 11/11 (0.519x wall, 0.434x RSS); PGO 11/11 (0.938x); 9/9 ASan+UBSan clean on default 8 MiB stack.">
+  <meta property="og:description" content="Kestrel v0.7.14-preview.1 (c271099): 490/500 synthetic conformance cases matching ts-rust (98.0%) and 488/500 matching tsc 7.1.2 (97.6%); trpc-server 0 errors (3/3 modes); t3-web parallel TS2859 resolved (0/38); --singleThreaded 7/11 wall (1.018x) &amp; 6/11 RSS (0.972x); default 6/11 wall (0.907x) &amp; 9/11 RSS (0.798x) vs ts-rattle, 8/11 (0.827x) vs Bun 1.5.0, 8/8 (0.315x) vs tsc 7.1.2; --fast 2/11 (sentry 0.836x, trpc-server 0.991x; 1.179x); --noCheck --fast 11/11 (0.493x wall, 0.430x RSS); PGO 11/11 (0.920x); 9/9 ASan+UBSan clean on default 8 MiB stack.">
   <meta property="og:type" content="website">
   <link rel="icon" type="image/svg+xml" href="assets/kestrel-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -43,8 +43,8 @@
     <section class="hero container">
       <div class="status-banner" id="snapshot-banner" role="status">
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span id="snapshot-label">v0.7.13-preview.1 · Verified 11-Repo Snapshot (PGO + ThinLTO, -gc none + jemalloc)</span>
-        <code class="commit-pill" id="snapshot-commit">main @ 573a1f4 · 2027-01-01</code>
+        <span id="snapshot-label">v0.7.14-preview.1 · Verified 11-Repo Snapshot (PGO + ThinLTO, -gc none + jemalloc)</span>
+        <code class="commit-pill" id="snapshot-commit">main @ c271099 · 2027-01-01</code>
         <code class="commit-pill" id="snapshot-v">V 0.5.3 f6e6698</code>
       </div>
 
@@ -55,15 +55,15 @@
             Zero Node.js, zero V8 runtime, and zero external compiler delegation. Kestrel pairs SWAR/SIMD lexing, 32-bit handle arenas, <code>jemalloc</code> unmanaged slabs, lazy deferred conditional branches, and work-stealing parallel checking across 11 real-world codebases up to 3.75M lines.
           </p>
           <div class="hero-cta">
-            <a class="btn btn-primary" href="https://github.com/ulises-jeremias/kestrel/releases/tag/v0.7.13-preview.1" target="_blank" rel="noopener noreferrer">Download v0.7.13-preview.1</a>
+            <a class="btn btn-primary" href="https://github.com/ulises-jeremias/kestrel/releases/tag/v0.7.14-preview.1" target="_blank" rel="noopener noreferrer">Download v0.7.14-preview.1</a>
             <a class="btn btn-ghost" href="#telemetry">Explore telemetry</a>
             <a class="btn btn-ghost" href="#matrix">Inspect 11-repo matrix</a>
           </div>
           <div class="proof-strip" aria-label="Verified Correctness Highlights">
-            <span class="proof-chip"><strong>7 / 11</strong> ST wall wins (incl. vscode)</span>
-            <span class="proof-chip"><strong>6 / 11</strong> default · <strong>7 / 11</strong> vs Bun</span>
-            <span class="proof-chip"><strong>6,393</strong> sentry ST errs (-64)</span>
-            <span class="proof-chip"><strong>11 / 11</strong> PGO wins (0.938x)</span>
+            <span class="proof-chip"><strong>7 / 11</strong> ST wall wins (1.018x)</span>
+            <span class="proof-chip"><strong>6 / 11</strong> default · <strong>8 / 11</strong> vs Bun</span>
+            <span class="proof-chip"><strong>0 / 38</strong> t3-web parallel TS2859</span>
+            <span class="proof-chip"><strong>11 / 11</strong> PGO wins (0.920x)</span>
           </div>
         </div>
         <div class="hero-emblem" aria-hidden="true">
@@ -76,22 +76,22 @@
         <article class="kpi-card">
           <div class="kpi-eyebrow">Default Mode vs ts-rattle, Bun &amp; tsc 7.1</div>
           <div class="kpi-value" id="kpi-default">6/11 Wall · 9/11 RSS</div>
-          <div class="kpi-detail">0.940x geomean wall &amp; 0.801x Peak RSS vs ts-rattle (sentry 1.63s vs 2.34s, 0.697x). Beats Bun 1.5.0 on 7/11 (0.866x wall, 1.238x RSS). Beats tsc 7.1.2 on 8/8 smaller repos inside 2.5 GiB cap (0.307x wall, 0.479x RSS).</div>
+          <div class="kpi-detail">0.907x geomean wall (from 0.940x) &amp; 0.798x Peak RSS vs ts-rattle (sentry 1.56s vs 2.39s, 0.653x). Beats Bun 1.5.0 on 8/11 (up from 7/11, 0.827x wall, 1.240x RSS). Beats tsc 7.1.2 on 8/8 smaller repos inside 2.5 GiB cap (0.315x wall, 0.470x RSS).</div>
         </article>
         <article class="kpi-card">
           <div class="kpi-eyebrow">--fast &amp; --singleThreaded vs ts-rattle</div>
           <div class="kpi-value" id="kpi-fast">2/11 Fast · 7/11 ST</div>
-          <div class="kpi-detail">ST climbed 6/11 -&gt; 7/11 (1.036x wall, 6/11 RSS 0.975x; now beats ts-rattle on vscode at 0.995x; 8/8 vs tsc 7.1.2 ST 0.382x). --fast (1.176x, 6/11 RSS 0.984x): sentry 0.888x &amp; vscode 0.989x (-673.5 MiB RSS). PGO 11/11 (0.938x).</div>
+          <div class="kpi-detail">ST holds 7/11 wall (1.018x, from 1.036x; 6/11 RSS 0.972x; vscode 0.963x; 8/8 vs tsc 7.1.2 ST 0.386x). --fast (1.179x, 6/11 RSS 0.987x): sentry 0.836x &amp; trpc-server 0.991x; vscode matrix showed a load spike (1.248x) vs -4.75% head-to-head. PGO 11/11 (0.920x).</div>
         </article>
         <article class="kpi-card">
           <div class="kpi-eyebrow">--fast --noCheck (11 / 11)</div>
-          <div class="kpi-value" id="kpi-nocheck">0.519x / 0.434x</div>
-          <div class="kpi-detail">11/11 wall wins (1.93x faster, 0.464x-0.592x) and 11/11 Peak RSS wins (2.31x less RAM, 0.191x-0.630x) vs ts-rattle across all 11 repositories.</div>
+          <div class="kpi-value" id="kpi-nocheck">0.493x / 0.430x</div>
+          <div class="kpi-detail">11/11 wall wins (under half, 2.03x faster, 0.444x-0.538x) and 11/11 Peak RSS wins (2.32x less RAM, 0.192x-0.624x) vs ts-rattle across all 11 repositories.</div>
         </article>
         <article class="kpi-card">
-          <div class="kpi-eyebrow">Conformance, Safety &amp; False Errors</div>
+          <div class="kpi-eyebrow">Conformance, Safety &amp; Parity</div>
           <div class="kpi-value" id="kpi-oracle">490 / 500 (98.0%)</div>
-          <div class="kpi-detail">490/500 vs TypeScript 7.2-dev (488/500, 97.6% vs tsc 7.1.2, 0 crashes, 0 timeouts). trpc-server 0 errors (3/3), sentry 6,393 ST (-64), vscode 8,183 ST (-9), vscode mapper load 88.7% -&gt; 44.3%. 9/9 ASan+UBSan clean (8 MiB stack).</div>
+          <div class="kpi-detail">490/500 synthetic conformance cases matching ts-rust (488/500, 97.6% matching tsc 7.1.2; 0 crashes, 0 timeouts). trpc-server 0 errors (3/3), t3-web parallel TS2859 resolved (0/38), sentry TS2859=41 parity, 9/9 ASan+UBSan clean (8 MiB stack).</div>
         </article>
       </section>
     </section>
@@ -102,7 +102,7 @@
           <span class="section-kicker">Interactive Telemetry Workbench</span>
           <h2>11-codebase benchmark comparator</h2>
           <p class="section-sub">
-            Compare Kestrel <code>v0.7.13-preview.1</code> (<code>main @ 573a1f4</code>, <code>V 0.5.3 f6e6698</code>, PGO + Clang ThinLTO, <code>-gc none + jemalloc</code>) against live same-host <code>ts-rattle</code> (<code>7.2.0-dev.20261208.1</code>), <code>Bun 1.5.0</code> (<code>default</code> mode), and <code>tsc 7.1.2</code> (8 smaller repos inside the 2.5 GiB cap), plus historical reference baselines for the 3 largest repos (<code>tsc 7.1.2</code>, <code>tsgo</code>, <code>tsrs 7.1.0</code>).
+            Compare Kestrel <code>v0.7.14-preview.1</code> (<code>main @ c271099</code>, <code>V 0.5.3 f6e6698</code>, PGO + Clang ThinLTO, <code>-gc none + jemalloc</code>) against live same-host <code>ts-rattle</code> (<code>7.2.0-dev.20261208.1</code>), <code>Bun 1.5.0</code> (<code>default</code> mode), and <code>tsc 7.1.2</code> (8 smaller repos inside the 2.5 GiB cap), plus historical reference baselines for the 3 largest repos (<code>tsc 7.1.2</code>, <code>tsgo</code>, <code>tsrs 7.1.0</code>).
           </p>
         </div>
         <div class="metric-tabs" role="tablist" aria-label="Benchmark Metric Selector">
@@ -156,7 +156,7 @@
           <span class="section-kicker">Mode Breakdown &amp; Syntax Path</span>
           <h2>Check vs front-end split, default mode, and --noCheck</h2>
           <p class="section-sub">
-            Full 11-repo breakdown across <code>--fast</code> (<strong>2/11 wall wins, 6/11 RSS wins</strong>; <code>sentry 0.888x</code>, <code>vscode 0.989x</code>), <code>default</code> (<strong>6/11 wall wins, 9/11 RSS wins</strong> vs <code>ts-rattle</code>; <strong>7/11 wall wins, 0.866x</strong> vs <code>Bun 1.5.0</code>; <strong>8/8, 0.307x</strong> vs <code>tsc 7.1.2</code> on 8 smaller repos), <code>--singleThreaded</code> (<strong>7/11 wall wins, 6/11 RSS wins, 1.036x</strong>, incl. <code>vscode 0.995x</code>; <strong>8/8, 0.382x</strong> vs <code>tsc 7.1.2</code>), and Parse &amp; Bind (<code>--fast --noCheck</code>, <strong>11/11 wins</strong>: <code>0.519x</code> wall, <code>0.434x</code> RSS).
+            Full 11-repo breakdown across <code>--fast</code> (<strong>2/11 wall wins, 6/11 RSS wins</strong>; <code>sentry 0.836x</code>, <code>trpc-server 0.991x</code>), <code>default</code> (<strong>6/11 wall wins, 9/11 RSS wins, 0.907x</strong> vs <code>ts-rattle</code>; <strong>8/11 wall wins, 0.827x</strong> vs <code>Bun 1.5.0</code>; <strong>8/8, 0.315x</strong> vs <code>tsc 7.1.2</code> on 8 smaller repos), <code>--singleThreaded</code> (<strong>7/11 wall wins, 6/11 RSS wins, 1.018x</strong>, incl. <code>vscode 0.963x</code>; <strong>8/8, 0.386x</strong> vs <code>tsc 7.1.2</code>), and Parse &amp; Bind (<code>--fast --noCheck</code>, <strong>11/11 wins</strong>: <code>0.493x</code> wall, <code>0.430x</code> RSS).
           </p>
         </div>
         <div class="legend-inline" aria-label="Phase Colors">
@@ -181,12 +181,12 @@
                 <button class="chip-btn" data-spotmode="single" aria-pressed="false">--singleThreaded</button>
               </div>
             </div>
-            <p class="pane-note" id="spot-mode-note">0.940x geomean wall &amp; 0.801x geomean Peak RSS vs ts-rattle. Wall wins: t3-client-runtime (0.678x), sentry (0.697x), t3-mobile (0.759x), t3-shared (0.765x), playwright (0.912x), trpc-server (0.988x). vs Bun 1.5.0: 7/11 (0.866x). vs tsc 7.1.2 (8 smaller repos): 8/8 (0.307x wall, 0.479x RSS).</p>
+            <p class="pane-note" id="spot-mode-note">0.907x geomean wall &amp; 0.798x geomean Peak RSS vs ts-rattle. Wall wins: t3-client-runtime (0.647x), sentry (0.653x), t3-shared (0.753x), t3-mobile (0.763x), playwright (0.874x), vscode (0.983x). vs Bun 1.5.0: 8/11 (0.827x). vs tsc 7.1.2 (8 smaller repos): 8/8 (0.315x wall, 0.470x RSS).</p>
             <div id="default-spot-list" class="nocheck-list"></div>
           </aside>
           <aside class="panel nocheck-panel">
             <h3>Parse &amp; Bind (--fast --noCheck, 11/11 Wins)</h3>
-            <p class="pane-note">0.519x geomean wall (0.464x-0.592x) and 0.434x geomean Peak RSS (0.191x-0.630x) across all 11 repos.</p>
+            <p class="pane-note">0.493x geomean wall (0.444x-0.538x) and 0.430x geomean Peak RSS (0.192x-0.624x) across all 11 repos.</p>
             <div id="nocheck-list" class="nocheck-list"></div>
           </aside>
         </div>
@@ -199,7 +199,7 @@
           <span class="section-kicker">Verified Numbers</span>
           <h2>Complete 11-repository comparison matrix</h2>
           <p class="section-sub" id="matrix-subtitle">
-            All 11 repos measured on a Linux x86_64 AMD Ryzen 9 5900X host at <code>573a1f4</code> (1 warmup + 3 counterbalanced rounds via <code>os.wait4</code>; bench33 load <code>0.97 -&gt; 1.85</code>, extra load <code>1.85 -&gt; 5.48</code>, head-to-head load <code>5.48 -&gt; 2.03</code>). Transparency: <code>vscode_fast</code> and <code>vscode_default</code> were rerun once after initial load spikes (<code>vscode_fast</code> rerun <code>2.4646s vs 2.4910s</code>, <code>0.989x</code>; <code>vscode_default</code> rerun <code>3.2234s vs 3.0896s</code>, <code>1.043x</code>); <code>t3-web default</code> hit <code>TS2859=[1,0,0]</code> and head-to-head <code>t3-web --fast</code> hit intermittent parallel <code>TS2859=[1,1,0]</code> (<code>0.9708s</code> med vs <code>0.7353s</code>; rounds <code>[0.9864, 0.9708, 0.7425]s</code>).
+            All 11 repos measured on a Linux x86_64 AMD Ryzen 9 5900X host at <code>c271099</code> (1 warmup + 3 counterbalanced rounds via <code>os.wait4</code>; shared-host load <code>1.04 -&gt; 2.00</code>, extra checks <code>2.00 -&gt; 5.29</code>, head-to-head <code>5.29 -&gt; 1.59</code>). Transparency: <code>vscode_fast</code> was rerun once after an initial load spike (rerun <code>2.5835s vs 2.0693s</code>, <code>1.248x</code>, <code>load1 5.67/6.10</code>); direct head-to-head vs <code>v0.7.13-preview.1</code> improved <code>-4.75%</code> wall / <code>-5.86%</code> CPU (<code>1.9338s vs 2.0303s</code>). <code>t3-web</code> parallel <code>TS2859</code> is resolved (<code>0/38</code> recorded parallel runs); <code>sentry</code> keeps <code>TS2859=41</code> parity across all 3 modes.
           </p>
         </div>
         <div class="matrix-controls">
@@ -242,7 +242,7 @@
             <tbody id="matrix-tbody"></tbody>
           </table>
         </div>
-        <p class="pane-note" style="padding: 10px 16px 14px; margin: 0;">* <code>Bun 1.5.0</code> was measured live in <code>default</code> mode (<code>rc=1</code> on <code>t3-server</code> and <code>sentry</code>). &dagger; <code>tsc 7.1.2</code> was measured live in <code>default</code> and <code>--singleThreaded</code> on the 8 smaller repos inside the <code>2.5 GiB</code> memory cap (<code>8/8</code> wins: <code>0.307x</code>/<code>0.382x</code> wall, <code>0.479x</code>/<code>0.573x</code> RSS); the 3 largest repos (<code>t3-server</code>, <code>sentry</code>, <code>vscode</code>) exceeded <code>2500M</code> and fall back with <code>tsgo</code> to historical reference baselines.</p>
+        <p class="pane-note" style="padding: 10px 16px 14px; margin: 0;">* <code>Bun 1.5.0</code> was measured live in <code>default</code> mode (<code>rc=1</code> on <code>t3-server</code> and <code>sentry</code>). &dagger; <code>tsc 7.1.2</code> was measured live in <code>default</code> and <code>--singleThreaded</code> on the 8 smaller repos inside the <code>2.5 GiB</code> memory cap (<code>8/8</code> wins: <code>0.315x</code>/<code>0.386x</code> wall, <code>0.470x</code>/<code>0.575x</code> RSS); the 3 largest repos (<code>t3-server</code>, <code>sentry</code>, <code>vscode</code>) exceeded <code>2500M</code> and fall back with <code>tsgo</code> to historical reference baselines.</p>
       </div>
     </section>
 
@@ -252,7 +252,7 @@
           <span class="section-kicker">Verification, LSP &amp; Known Gaps</span>
           <h2>Verification, profile gains &amp; active bottlenecks</h2>
           <p class="section-sub">
-            The 500-case TypeScript compiler corpus reaches <strong>490/500 (98.0%)</strong> against TypeScript 7.2-dev and <strong>488/500 (97.6%)</strong> against <code>tsc 7.1.2</code>, <code>trpc-server</code> emits <strong>0 errors</strong> across all 3 modes, <code>sentry</code> ST drops to <strong>6,393 errors (-64)</strong>, <code>vscode</code> ST drops to <strong>8,183 errors (-9)</strong>, <code>vscode</code> <code>fast_simple_mapper</code> load drops <strong>88.7% -&gt; 44.3%</strong>, and ASan+UBSan reports <strong>0 hits across 9 checks on the default 8 MiB stack</strong> (no <code>jemalloc</code>).
+            490/500 synthetic conformance cases match <code>ts-rust</code> (<strong>98.0%</strong>) and 488/500 match <code>tsc 7.1.2</code> (<strong>97.6%</strong>). <code>trpc-server</code> emits <strong>0 errors</strong> across all 3 modes, <code>t3-web</code> parallel <code>TS2859</code> is resolved (<strong>0/38 recorded parallel runs</strong>), <code>sentry</code> keeps <strong><code>TS2859=41</code></strong> parity (<code>6,393</code> ST errors), <code>vscode</code> stays at <strong><code>8,183</code> ST errors</strong>, and ASan+UBSan reports <strong>0 hits across 9 checks on the default 8 MiB stack</strong> (no <code>jemalloc</code>).
           </p>
         </div>
       </div>
@@ -269,7 +269,7 @@
         <article class="panel fact-card">
           <h3>LSP smoke check &amp; profile-guided gains</h3>
           <p>
-            Profile-guided optimization (trained on a separate 7-repo corpus, <code>14/14</code> clean runs) beats plain ThinLTO on <strong>11/11</strong> repos (<strong>0.938x</strong> geomean, 1.008x RSS; <code>+2.0%</code> to <code>+9.6%</code>). On the prior baseline (<code>fa825af</code>), the 60-edit <code>vscode</code> incremental LSP smoke test measured <strong>0.59 ms</strong> median edit latency and <strong>+19.02 MiB</strong> RSS added (not re-run at <code>573a1f4</code>).
+            Profile-guided optimization (trained on a disjoint corpus of 7 separate repositories, all 14 profile runs clean) beats standard ThinLTO on <strong>11/11</strong> repos (<strong>0.920x</strong> geomean, 1.008x RSS; <code>+0.9%</code> to <code>+11.3%</code>). On the prior baseline (<code>fa825af</code>), the 60-edit <code>vscode</code> incremental LSP smoke test measured <strong>0.59 ms</strong> median edit latency and <strong>+19.02 MiB</strong> RSS added (not re-run at <code>c271099</code>).
           </p>
           <div class="stat-pair">
             <div>
@@ -292,7 +292,7 @@
         <article class="panel fact-card fact-wide">
           <h3>Known gaps &amp; active optimization targets</h3>
           <p>
-            Honest summary of remaining correctness diffs, parallel wall-time gaps, and sampled CPU hotspots at <code>573a1f4</code>:
+            Honest summary of remaining correctness diffs, parallel wall-time gaps, host-load caveats, and sampled CPU hotspots at <code>c271099</code>:
           </p>
           <ul class="roadmap-list" id="roadmap-list"></ul>
         </article>
@@ -326,10 +326,10 @@
         <span>Kestrel TypeScript Compiler</span>
       </div>
       <p class="footer-copy">
-        Pure <code>V 0.5.3 f6e6698</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> (<code>v0.7.13-preview.1 · main @ 573a1f4 · 2027-01-01</code>).
+        Pure <code>V 0.5.3 f6e6698</code>. Telemetry generated by <code>site/scripts/generate_data.py</code> (<code>v0.7.14-preview.1 · main @ c271099 · 2027-01-01</code>).
       </p>
       <div class="footer-links">
-        <a href="https://github.com/ulises-jeremias/kestrel/releases/tag/v0.7.13-preview.1" target="_blank" rel="noopener noreferrer">v0.7.13-preview.1</a>
+        <a href="https://github.com/ulises-jeremias/kestrel/releases/tag/v0.7.14-preview.1" target="_blank" rel="noopener noreferrer">v0.7.14-preview.1</a>
         <a href="https://github.com/ulises-jeremias/kestrel" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/ulises-jeremias/kestrel/blob/main/NOTICE.md" target="_blank" rel="noopener noreferrer">License &amp; Notice</a>
       </div>
