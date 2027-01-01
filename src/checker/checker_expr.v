@@ -57,19 +57,24 @@ fn (mut c Checker) check_expression_tracked(node mem.NodeId, contextual mem.Type
 		has_fn_key = true
 		if contextual != mem.nil_type_id {
 			nn_ctx := c.get_non_nullable_type(contextual)
-			mut csigs := c.get_call_signatures_of_type(nn_ctx)
-			mut free_csigs0 := false
-			if csigs.len == 0 && (c.store.flags(nn_ctx) & tf_union) != 0 {
+			csigs := c.get_call_signatures_of_type(nn_ctx)
+			mut csig0 := if csigs.len > 0 { csigs[0] } else { mem.nil_signature_id }
+			unsafe {
+				csigs.free()
+			}
+			if csig0 == mem.nil_signature_id && (c.store.flags(nn_ctx) & tf_union) != 0 {
 				for m in c.get_union_members(nn_ctx) {
 					ms := c.get_call_signatures_of_type(m)
 					if ms.len > 0 {
-						csigs = ms.clone()
-						free_csigs0 = true
+						csig0 = ms[0]
+						unsafe {
+							ms.free()
+						}
 						break
 					}
 				}
 			}
-			if csigs.len > 0 {
+			if csig0 != mem.nil_signature_id {
 				p_nodes := c.sf.tree.list_slice(c.sf.tree.parameters_of(fn_node))
 				if p_nodes.len > 8 {
 					h_fp_tys = []mem.TypeId{cap: p_nodes.len}
@@ -79,9 +84,9 @@ fn (mut c Checker) check_expression_tracked(node mem.NodeId, contextual mem.Type
 					if pv.type_node == mem.nil_node_id {
 						is_rest_p := pv.dot_dot_dot_token != mem.nil_node_id
 						cp_ty := if is_rest_p {
-							c.get_contextual_rest_param_type_at_sig(csigs[0], pi)
+							c.get_contextual_rest_param_type_at_sig(csig0, pi)
 						} else {
-							c.get_contextual_param_type_at_sig(csigs[0], pi)
+							c.get_contextual_param_type_at_sig(csig0, pi)
 						}
 						if cp_ty != mem.nil_type_id {
 							if p_nodes.len <= 8 {
@@ -93,16 +98,11 @@ fn (mut c Checker) check_expression_tracked(node mem.NodeId, contextual mem.Type
 						}
 					}
 				}
-				eff_ctx_ret := c.unwrap_noinfer_type(c.get_sig_ret_type(csigs[0]))
+				eff_ctx_ret := c.unwrap_noinfer_type(c.get_sig_ret_type(csig0))
 				if eff_ctx_ret != mem.nil_type_id
 					&& (c.store.flags(eff_ctx_ret) & (tf_unknown | tf_any)) == 0
 					&& !c.type_contains_type_parameter(eff_ctx_ret) {
 					fn_ctx_ret = eff_ctx_ret
-				}
-			}
-			if free_csigs0 {
-				unsafe {
-					csigs.free()
 				}
 			}
 		}
@@ -206,6 +206,9 @@ fn (mut c Checker) check_expression_tracked(node mem.NodeId, contextual mem.Type
 		rsigs := c.get_call_signatures_of_type(eff_res)
 		if rsigs.len > 0 {
 			fn_ret_ty = c.get_sig_ret_type(rsigs[0])
+		}
+		unsafe {
+			rsigs.free()
 		}
 	}
 	c.active_call_cache = cc
@@ -3262,20 +3265,25 @@ fn (mut c Checker) check_obj_lit_method_slow(mut st ObjLitComplexState, p mem.No
 	mut ctx_ret := mem.nil_type_id
 	if ctx_prop != mem.nil_type_id {
 		nn_ctx := c.get_non_nullable_type(ctx_prop)
-		mut csigs := c.get_call_signatures_of_type(nn_ctx)
-		mut free_csigs := false
-		if csigs.len == 0 && (c.store.flags(nn_ctx) & tf_union) != 0 {
+		csigs := c.get_call_signatures_of_type(nn_ctx)
+		mut csig0 := if csigs.len > 0 { csigs[0] } else { mem.nil_signature_id }
+		unsafe {
+			csigs.free()
+		}
+		if csig0 == mem.nil_signature_id && (c.store.flags(nn_ctx) & tf_union) != 0 {
 			for m in c.get_union_members(nn_ctx) {
 				ms := c.get_call_signatures_of_type(m)
 				if ms.len > 0 {
-					csigs = ms.clone()
-					free_csigs = true
+					csig0 = ms[0]
+					unsafe {
+						ms.free()
+					}
 					break
 				}
 			}
 		}
-		if csigs.len > 0 {
-			mut eff_csig_id := csigs[0]
+		if csig0 != mem.nil_signature_id {
+			mut eff_csig_id := csig0
 			raw_csig := c.store.get_sig(eff_csig_id)
 			if raw_csig.type_params_len > 0 {
 				impl_tps := c.get_type_parameters_of_declaration(p)
@@ -3293,11 +3301,6 @@ fn (mut c Checker) check_obj_lit_method_slow(mut st ObjLitComplexState, p mem.No
 				has_ctx_params = true
 			}
 			ctx_ret = c.unwrap_noinfer_type(csig.resolved_ret_type)
-		}
-		if free_csigs {
-			unsafe {
-				csigs.free()
-			}
 		}
 		c.contextual_type_stack.set(u64(p), ctx_prop)
 	}
@@ -7218,6 +7221,9 @@ fn (mut c Checker) check_function_expression(node mem.NodeId, contextual mem.Typ
 				ms := c.get_call_signatures_of_type(m)
 				if ms.len > 0 {
 					csigs = ms.clone()
+					unsafe {
+						ms.free()
+					}
 					free_csigs = true
 					break
 				}
@@ -15194,77 +15200,92 @@ pub fn (mut c Checker) has_string_index_signature(ty mem.TypeId) bool {
 	return c.get_index_type_of_type_by_kind(ty, .string) != none
 }
 
-pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.SignatureId {
-	ty := c.unwrap_noinfer_type(ty_in)
-	if ty == mem.nil_type_id {
-		return []mem.SignatureId{}
+@[noinline]
+fn (mut c Checker) get_global_function_call_sig_view() []mem.SignatureId {
+	if c.global_function_call_sig == mem.nil_signature_id {
+		mut s_params := [1]SignatureParam{}
+		s_params[0] = new_signature_param(c.intern_atom('args'),
+			c.create_array_type(c.store.any_type, false), false, true)
+		ps, pl := c.store.sig_params.alloc_slice(ptr_view(unsafe { &s_params[0] }, 1))
+		c.global_function_call_sig = c.store.alloc_signature(SignatureData{
+			kind:              .call
+			flags:             sig_has_rest_parameter
+			min_arg_count:     0
+			params_start:      ps
+			params_len:        pl
+			resolved_ret_type: c.store.any_type
+		})
 	}
-	d := c.store.get(ty)
-	if (d.flags & tf_union) != 0 {
-		if d.scalar1 == 0 {
-			return []mem.SignatureId{}
-		}
-		mut sigs := []mem.SignatureId{}
-		for i in 0 .. d.scalar1 {
-			m := c.store.type_list_at(d.scalar0 + i)
-			ms := c.get_call_signatures_of_type(m)
-			if ms.len == 0 {
+	return ptr_view(unsafe { &c.global_function_call_sig }, 1)
+}
+
+@[noinline]
+fn (mut c Checker) get_call_signatures_union_slow(list_start u32, list_len u32) []mem.SignatureId {
+	if list_len == 0 {
+		return empty_view[mem.SignatureId]()
+	}
+	if list_len == 1 {
+		return c.get_call_signatures_of_type(c.store.type_list_at(list_start))
+	}
+	mut s_sigs := [16]mem.SignatureId{}
+	mut s_n := 0
+	mut spilled := false
+	mut sigs := empty_view[mem.SignatureId]()
+	for i in 0 .. list_len {
+		m := c.store.type_list_at(list_start + i)
+		ms := c.get_call_signatures_of_type(m)
+		if ms.len == 0 {
+			if spilled {
 				unsafe {
 					sigs.free()
 				}
-				return empty_view[mem.SignatureId]()
+			}
+			return empty_view[mem.SignatureId]()
+		}
+		if !spilled && s_n + ms.len <= 16 {
+			if ms.len == 1 {
+				s_sigs[s_n] = ms[0]
+				s_n++
+			} else {
+				for s in ms {
+					s_sigs[s_n] = s
+					s_n++
+				}
+			}
+		} else {
+			if !spilled {
+				spilled = true
+				need := s_n + ms.len
+				new_cap := if need > 32 { need } else { 32 }
+				sigs = []mem.SignatureId{cap: new_cap}
+				for j in 0 .. s_n {
+					sigs << s_sigs[j]
+				}
 			}
 			for s in ms {
 				sigs << s
 			}
-			unsafe {
-				ms.free()
-			}
 		}
+		unsafe {
+			ms.free()
+		}
+	}
+	if spilled {
 		return sigs
 	}
-	if (d.flags & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
-		con := c.get_base_constraint_of_type(ty)
-		if con != mem.nil_type_id && con != ty {
-			return c.get_call_signatures_of_type(con)
-		}
-		return []mem.SignatureId{}
-	}
-	if (d.flags & (tf_object | tf_intersection)) == 0 {
+	if s_n == 0 {
 		return empty_view[mem.SignatureId]()
 	}
-	existing_rm_id := c.store.get_members_id(ty)
-	if existing_rm_id != 0 {
-		rm := c.store.members.get_unchecked(existing_rm_id)
-		if rm.call_sigs_len == 0 {
-			if c.function_sym_gid != nil_global_symbol_id
-				&& (ty == c.global_function_ty || d.symbol == c.function_sym_gid) {
-				if c.global_function_call_sig == mem.nil_signature_id {
-					mut s_params := [1]SignatureParam{}
-					s_params[0] = new_signature_param(c.intern_atom('args'),
-						c.create_array_type(c.store.any_type, false), false, true)
-					ps, pl := c.store.sig_params.alloc_slice(ptr_view(unsafe { &s_params[0] },
-						1))
-					c.global_function_call_sig = c.store.alloc_signature(SignatureData{
-						kind:              .call
-						flags:             sig_has_rest_parameter
-						min_arg_count:     0
-						params_start:      ps
-						params_len:        pl
-						resolved_ret_type: c.store.any_type
-					})
-				}
-				return ptr_view(unsafe { &c.global_function_call_sig }, 1)
-			}
-			return empty_view[mem.SignatureId]()
-		}
-		sigs := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
-		if (d.kind == .type_reference && d.scalar1 > 0)
-			|| (d.kind == .object && (d.object_flags & of_class_or_interface) == 0) {
-			return sigs
-		}
-		return c.instantiate_this_in_sigs(ty, sigs)
+	mut out := []mem.SignatureId{cap: s_n}
+	for j in 0 .. s_n {
+		out << s_sigs[j]
 	}
+	return out
+}
+
+@[noinline]
+fn (mut c Checker) get_call_signatures_unresolved_slow(ty mem.TypeId) []mem.SignatureId {
+	d := c.store.get(ty)
 	if d.kind == .type_reference && d.type0 != mem.nil_type_id {
 		base_rm_id := c.store.get_members_id(d.type0)
 		if base_rm_id != 0 {
@@ -15283,64 +15304,62 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 			return empty_view[mem.SignatureId]()
 		}
 	}
-	if existing_rm_id == 0 {
-		if (d.flags & tf_intersection) != 0 {
-			mut any_callable := false
-			for mi in 0 .. d.scalar1 {
-				m := c.store.type_list_at(d.scalar0 + mi)
-				if c.is_callable_param_type(m) {
-					any_callable = true
-					break
-				}
+	if (d.flags & tf_intersection) != 0 {
+		mut any_callable := false
+		for mi in 0 .. d.scalar1 {
+			m := c.store.type_list_at(d.scalar0 + mi)
+			if c.is_callable_param_type(m) {
+				any_callable = true
+				break
 			}
-			if !any_callable {
+		}
+		if !any_callable {
+			return empty_view[mem.SignatureId]()
+		}
+	} else if ((d.kind == .type_reference && d.type0 != mem.nil_type_id
+		&& (c.store.get(d.type0).object_flags & of_alias_target) == 0)
+		|| (d.kind == .object && (d.object_flags & of_instantiated) != 0
+			&& d.type0 != mem.nil_type_id && d.scalar0 != 0))
+		&& (c.resolving_members.count() == 0
+			|| (!c.resolving_members.contains(u64(ty))
+				&& !c.resolving_members.contains(u64(d.type0)))) {
+		base_rm := c.resolve_structured_type_members(d.type0)
+		if base_rm.call_sigs_len == 0 {
+			if c.function_sym_gid != nil_global_symbol_id
+				&& (ty == c.global_function_ty || d.symbol == c.function_sym_gid
+					|| c.store.get(d.type0).symbol == c.function_sym_gid) {
+				// Fall through to Function fallback below.
+			} else {
 				return empty_view[mem.SignatureId]()
 			}
-		} else if ((d.kind == .type_reference && d.type0 != mem.nil_type_id
-			&& (c.store.get(d.type0).object_flags & of_alias_target) == 0)
-			|| (d.kind == .object && (d.object_flags & of_instantiated) != 0
-				&& d.type0 != mem.nil_type_id && d.scalar0 != 0))
-			&& (c.resolving_members.count() == 0
-				|| (!c.resolving_members.contains(u64(ty))
-					&& !c.resolving_members.contains(u64(d.type0)))) {
-			base_rm := c.resolve_structured_type_members(d.type0)
-			if base_rm.call_sigs_len == 0 {
-				if c.function_sym_gid != nil_global_symbol_id
-					&& (ty == c.global_function_ty || d.symbol == c.function_sym_gid
-						|| c.store.get(d.type0).symbol == c.function_sym_gid) {
-					// Fall through to Function fallback below.
-				} else {
-					return empty_view[mem.SignatureId]()
+		} else if base_rm.props_len > 0 {
+			if d.kind == .type_reference && d.scalar1 > 0 {
+				m := c.build_type_ref_mapper_for_ty(ty, d)
+				mut out := []mem.SignatureId{cap: int(base_rm.call_sigs_len)}
+				for ci in 0 .. base_rm.call_sigs_len {
+					sid := c.store.sig_list_at(base_rm.call_sigs_start + ci)
+					out << c.instantiate_signature(sid, m)
 				}
-			} else if base_rm.props_len > 0 {
-				if d.kind == .type_reference && d.scalar1 > 0 {
-					m := c.build_type_ref_mapper_for_ty(ty, d)
-					mut out := []mem.SignatureId{cap: int(base_rm.call_sigs_len)}
-					for ci in 0 .. base_rm.call_sigs_len {
-						sid := c.store.sig_list_at(base_rm.call_sigs_start + ci)
-						out << c.instantiate_signature(sid, m)
-					}
-					return out
-				} else {
-					m1 := MapperId(d.scalar0)
-					m2 := MapperId(d.scalar1)
-					mut raw_out := []mem.SignatureId{cap: int(base_rm.call_sigs_len)}
-					for ci in 0 .. base_rm.call_sigs_len {
-						sid := c.store.sig_list_at(base_rm.call_sigs_start + ci)
-						raw_out << c.materialize_if_rest_shell(c.instantiate_sig_with_mappers(sid,
-							m1, m2))
-					}
-					if (d.object_flags & of_class_or_interface) == 0 {
-						return raw_out
-					}
-					res := c.instantiate_this_in_sigs(ty, raw_out)
-					if res.data != raw_out.data {
-						unsafe {
-							raw_out.free()
-						}
-					}
-					return res
+				return out
+			} else {
+				m1 := MapperId(d.scalar0)
+				m2 := MapperId(d.scalar1)
+				mut raw_out := []mem.SignatureId{cap: int(base_rm.call_sigs_len)}
+				for ci in 0 .. base_rm.call_sigs_len {
+					sid := c.store.sig_list_at(base_rm.call_sigs_start + ci)
+					raw_out << c.materialize_if_rest_shell(c.instantiate_sig_with_mappers(sid,
+						m1, m2))
 				}
+				if (d.object_flags & of_class_or_interface) == 0 {
+					return raw_out
+				}
+				res := c.instantiate_this_in_sigs(ty, raw_out)
+				if res.data != raw_out.data {
+					unsafe {
+						raw_out.free()
+					}
+				}
+				return res
 			}
 		}
 	}
@@ -15348,21 +15367,7 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 	if rm.call_sigs_len == 0 {
 		if c.function_sym_gid != nil_global_symbol_id
 			&& (ty == c.global_function_ty || d.symbol == c.function_sym_gid) {
-			if c.global_function_call_sig == mem.nil_signature_id {
-				mut s_params := [1]SignatureParam{}
-				s_params[0] = new_signature_param(c.intern_atom('args'),
-					c.create_array_type(c.store.any_type, false), false, true)
-				ps, pl := c.store.sig_params.alloc_slice(ptr_view(unsafe { &s_params[0] }, 1))
-				c.global_function_call_sig = c.store.alloc_signature(SignatureData{
-					kind:              .call
-					flags:             sig_has_rest_parameter
-					min_arg_count:     0
-					params_start:      ps
-					params_len:        pl
-					resolved_ret_type: c.store.any_type
-				})
-			}
-			return ptr_view(unsafe { &c.global_function_call_sig }, 1)
+			return c.get_global_function_call_sig_view()
 		}
 		return empty_view[mem.SignatureId]()
 	}
@@ -15371,7 +15376,59 @@ pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.Signa
 		|| (d.kind == .object && (d.object_flags & of_class_or_interface) == 0) {
 		return sigs
 	}
+	if (d.flags & tf_intersection) == 0 && !c.store.shared {
+		recv_decl := if d.kind == .type_reference { d.type0 } else { ty }
+		if !c.store.has_this_type(recv_decl) {
+			return sigs
+		}
+	}
 	return c.instantiate_this_in_sigs(ty, sigs)
+}
+
+pub fn (mut c Checker) get_call_signatures_of_type(ty_in mem.TypeId) []mem.SignatureId {
+	ty := c.unwrap_noinfer_type(ty_in)
+	if _unlikely_(ty == mem.nil_type_id) {
+		return empty_view[mem.SignatureId]()
+	}
+	d := c.store.get(ty)
+	f := d.flags
+	if _likely_((f & (tf_object | tf_intersection)) != 0
+		&& (f & (tf_union | tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) == 0) {
+		existing_rm_id := c.store.get_members_id(ty)
+		if _likely_(existing_rm_id != 0) {
+			rm := c.store.members.get_unchecked(existing_rm_id)
+			if rm.call_sigs_len == 0 {
+				if _unlikely_(c.function_sym_gid != nil_global_symbol_id
+					&& (ty == c.global_function_ty || d.symbol == c.function_sym_gid)) {
+					return c.get_global_function_call_sig_view()
+				}
+				return empty_view[mem.SignatureId]()
+			}
+			sigs := c.store.sig_list_slice(rm.call_sigs_start, rm.call_sigs_len)
+			if (d.kind == .type_reference && d.scalar1 > 0)
+				|| (d.kind == .object && (d.object_flags & of_class_or_interface) == 0) {
+				return sigs
+			}
+			if (f & tf_intersection) == 0 && !c.store.shared {
+				recv_decl := if d.kind == .type_reference { d.type0 } else { ty }
+				if !c.store.has_this_type(recv_decl) {
+					return sigs
+				}
+			}
+			return c.instantiate_this_in_sigs(ty, sigs)
+		}
+		return c.get_call_signatures_unresolved_slow(ty)
+	}
+	if (f & tf_union) != 0 {
+		return c.get_call_signatures_union_slow(d.scalar0, d.scalar1)
+	}
+	if (f & (tf_type_parameter | tf_indexed_access | tf_conditional | tf_substitution)) != 0 {
+		con := c.get_base_constraint_of_type(ty)
+		if con != mem.nil_type_id && con != ty {
+			return c.get_call_signatures_of_type(con)
+		}
+	}
+	return empty_view[mem.SignatureId]()
 }
 
 pub fn (mut c Checker) get_construct_signatures_of_type(ty_in mem.TypeId) []mem.SignatureId {
