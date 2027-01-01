@@ -270,26 +270,33 @@ fn (mut c Checker) is_literal_of_contextual_type_depth(cand mem.TypeId, ctx_ty m
 	if ctx_ty == mem.nil_type_id || depth > 4 {
 		return false
 	}
-	f := c.store.flags(ctx_ty)
-	cand_f := c.store.flags(cand)
-	if (cand_f & tf_template_literal) != 0 {
-		d0 := c.store.get(ctx_ty)
-		if d0.kind == .type_reference && d0.type0 != mem.nil_type_id
-			&& (c.store.get(d0.type0).object_flags & of_alias_target) != 0 {
-			exp := if d0.scalar1 > 0 {
-				c.expand_deferred_alias_type_ref(ctx_ty)
-			} else {
-				c.get_declared_type_of_symbol(c.store.get(d0.type0).symbol)
+	d0 := c.store.get(ctx_ty)
+	f := d0.flags
+	if (f & tf_object) != 0 {
+		if d0.kind == .type_reference && d0.type0 != mem.nil_type_id {
+			t0_d := c.store.get(d0.type0)
+			if (t0_d.object_flags & of_alias_target) != 0 {
+				exp := if d0.scalar1 > 0 {
+					c.expand_deferred_alias_type_ref(ctx_ty)
+				} else {
+					c.get_declared_type_of_symbol(t0_d.symbol)
+				}
+				if exp != mem.nil_type_id && exp != ctx_ty {
+					return c.is_literal_of_contextual_type_depth(cand, exp, depth + 1)
+				}
 			}
+		} else if d0.kind == .interface && (d0.object_flags & of_alias_target) != 0 {
+			exp := c.get_declared_type_of_symbol(d0.symbol)
 			if exp != mem.nil_type_id && exp != ctx_ty {
 				return c.is_literal_of_contextual_type_depth(cand, exp, depth + 1)
 			}
 		}
+		return false
 	}
+	cand_f := c.store.flags(cand)
 	if (f & (tf_union | tf_intersection)) != 0 {
-		d := c.store.get(ctx_ty)
-		for i in 0 .. d.scalar1 {
-			if c.is_literal_of_contextual_type_depth(cand, c.store.type_list_at(d.scalar0 + i),
+		for i in 0 .. d0.scalar1 {
+			if c.is_literal_of_contextual_type_depth(cand, c.store.type_list_at(d0.scalar0 + i),
 				depth + 1) {
 				return true
 			}
@@ -13695,59 +13702,13 @@ fn (mut c Checker) get_property_post_rm_miss_slow(ty mem.TypeId, d_head &TypeDat
 	return none
 }
 
-fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId, this_target mem.TypeId, depth int) ?PropertyInfo {
-	if ty == mem.nil_type_id || atom == mem.empty_atom_id || depth >= max_prop_lookup_depth {
-		return none
-	}
-	d_head := c.store.get(ty)
+@[noinline]
+fn (mut c Checker) get_property_of_type_ex_slow(ty mem.TypeId, d_head &TypeData, atom mem.AtomId, this_target mem.TypeId, depth int) ?PropertyInfo {
 	f := d_head.flags
 	existing_rm_id := if (f & (tf_object | tf_intersection)) != 0 {
 		c.store.get_members_id(ty)
 	} else {
 		u32(0)
-	}
-	if _likely_((c.resolving_tr_props_len | c.in_progress_props.len) == 0 && existing_rm_id != 0) {
-		is_plain_obj := (d_head.kind == .object || d_head.kind == .interface)
-			&& ty != c.global_this_type
-			&& (d_head.kind != .object || d_head.symbol == nil_global_symbol_id
-				|| (d_head.object_flags & of_anonymous) == 0)
-		is_plain_tr := d_head.kind == .type_reference && atom != c.store.atom_length
-			&& ty != c.global_this_type
-			&& (d_head.type0 == mem.nil_type_id
-				|| (c.store.types.get_unchecked(u32(d_head.type0)).object_flags & of_alias_target) == 0)
-		if is_plain_obj || is_plain_tr {
-			rm := c.store.members.get_unchecked(existing_rm_id)
-			mut fp_res := ?PropertyInfo(none)
-			if rm.props_len <= 5 {
-				p_end := rm.props_start + rm.props_len
-				for pi := rm.props_start; pi < p_end; pi++ {
-					p := c.store.props.get_unchecked(pi)
-					if p.name_atom == atom {
-						fp_res = *p
-						break
-					}
-				}
-			} else {
-				fp_res = c.store.find_property_in_members(rm, atom)
-			}
-			if prop := fp_res {
-				if (is_plain_tr && d_head.scalar1 > 0)
-					|| (d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0) {
-					return prop
-				}
-				if (f & tf_intersection) == 0
-					&& !c.store.has_this_type(if is_plain_tr {
-						d_head.type0
-					} else {
-						ty
-					}) {
-					return prop
-				}
-				eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
-				return c.instantiate_this_in_prop_to(ty, eff_this, prop)
-			}
-			return c.get_property_post_rm_miss_slow(ty, d_head, f, rm, atom, depth)
-		}
 	}
 	if c.resolving_tr_props_len > 0 {
 		if p := c.find_resolving_tr_prop(ty, atom) {
@@ -13821,8 +13782,9 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 						}
 					}
 					con_rm := c.resolve_structured_type_members(con)
-					if prop := c.store.find_property_in_members(con_rm, atom) {
-						return prop
+					idx := c.store.find_property_index_in_members(con_rm, atom)
+					if idx >= 0 {
+						return unsafe { *c.store.props.get_unchecked(con_rm.props_start + u32(idx)) }
 					}
 					if obj_prop := c.get_global_object_property(atom) {
 						return obj_prop
@@ -13873,23 +13835,26 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 	} else {
 		c.resolve_structured_type_members(ty)
 	}
-	mut fp_res := ?PropertyInfo(none)
+	mut p_hit := unsafe { &PropertyInfo(nil) }
 	if rm.props_len <= 5 {
 		p_end := rm.props_start + rm.props_len
 		for pi := rm.props_start; pi < p_end; pi++ {
 			p := c.store.props.get_unchecked(pi)
 			if p.name_atom == atom {
-				fp_res = *p
+				p_hit = p
 				break
 			}
 		}
 	} else {
-		fp_res = c.store.find_property_in_members(rm, atom)
+		idx := c.store.find_property_index_in_members(rm, atom)
+		if idx >= 0 {
+			p_hit = c.store.props.get_unchecked(rm.props_start + u32(idx))
+		}
 	}
-	if prop := fp_res {
+	if !isnil(p_hit) {
 		if (d_head.kind == .type_reference && d_head.scalar1 > 0)
 			|| (d_head.kind == .object && (d_head.object_flags & of_class_or_interface) == 0) {
-			return prop
+			return unsafe { *p_hit }
 		}
 		if (f & tf_intersection) == 0
 			&& !c.store.has_this_type(if d_head.kind == .type_reference {
@@ -13897,12 +13862,85 @@ fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId,
 			} else {
 				ty
 			}) {
-			return prop
+			return unsafe { *p_hit }
 		}
 		eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
-		return c.instantiate_this_in_prop_to(ty, eff_this, prop)
+		return c.instantiate_this_in_prop_to(ty, eff_this, unsafe { *p_hit })
 	}
 	return c.get_property_post_rm_miss_slow(ty, d_head, f, rm, atom, depth)
+}
+
+fn (mut c Checker) get_property_of_type_ex_depth(ty mem.TypeId, atom mem.AtomId, this_target mem.TypeId, depth int) ?PropertyInfo {
+	if _unlikely_(ty == mem.nil_type_id || atom == mem.empty_atom_id
+		|| depth >= max_prop_lookup_depth) {
+		return none
+	}
+	d_head := c.store.get(ty)
+	k := d_head.kind
+	if _likely_((c.resolving_tr_props_len | c.in_progress_props.len) == 0
+		&& ty != c.global_this_type && u8(k) >= u8(TypeKind.object)
+		&& u8(k) <= u8(TypeKind.interface)) {
+		is_plain_obj := k == .interface || (k == .object
+			&& (d_head.symbol == nil_global_symbol_id
+				|| (d_head.object_flags & of_anonymous) == 0))
+		is_plain_tr := k == .type_reference && atom != c.store.atom_length
+			&& (d_head.type0 == mem.nil_type_id
+				|| (c.store.types.get_unchecked(u32(d_head.type0)).object_flags & of_alias_target) == 0)
+		if _likely_(is_plain_obj || is_plain_tr) {
+			existing_rm_id := c.store.get_members_id(ty)
+			if _likely_(existing_rm_id != 0) {
+				rm := c.store.members.get_unchecked(existing_rm_id)
+				p_len := rm.props_len
+				if p_len == 0 {
+					return c.get_property_post_rm_miss_slow(ty, d_head, d_head.flags, rm,
+						atom, depth)
+				}
+				mut p_hit := unsafe { &PropertyInfo(nil) }
+				if p_len == 1 {
+					p := c.store.props.get_unchecked(rm.props_start)
+					if p.name_atom == atom {
+						p_hit = p
+					}
+				} else if p_len <= 5 {
+					p_start := rm.props_start
+					p_end := p_start + p_len
+					for pi := p_start; pi < p_end; pi++ {
+						p := c.store.props.get_unchecked(pi)
+						if p.name_atom == atom {
+							p_hit = p
+							break
+						}
+					}
+				} else {
+					bm := prop_bloom_mask(atom)
+					if p_len >= 24 || rm.prop_bloom == 0 || (rm.prop_bloom & bm) == bm {
+						idx := c.store.find_property_index_in_members(rm, atom)
+						if idx >= 0 {
+							p_hit = c.store.props.get_unchecked(rm.props_start + u32(idx))
+						}
+					}
+				}
+				if !isnil(p_hit) {
+					if (is_plain_tr && d_head.scalar1 > 0)
+						|| (k == .object && (d_head.object_flags & of_class_or_interface) == 0) {
+						return unsafe { *p_hit }
+					}
+					if !c.store.has_this_type(if is_plain_tr {
+						d_head.type0
+					} else {
+						ty
+					}) {
+						return unsafe { *p_hit }
+					}
+					eff_this := if this_target != mem.nil_type_id { this_target } else { ty }
+					return c.instantiate_this_in_prop_to(ty, eff_this, unsafe { *p_hit })
+				}
+				return c.get_property_post_rm_miss_slow(ty, d_head, d_head.flags, rm, atom,
+					depth)
+			}
+		}
+	}
+	return c.get_property_of_type_ex_slow(ty, d_head, atom, this_target, depth)
 }
 
 @[noinline]
