@@ -3289,14 +3289,10 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 	}
 	n_sig_inst := if is_small {
 		8192
-	} else if is_med_lo {
+	} else if is_med_lo || is_med || size_hint <= 850_000 {
 		32768
-	} else if is_med {
-		65536
-	} else if size_hint <= 850_000 {
-		262144
 	} else {
-		524288
+		65536
 	}
 	n_fpu := if is_small {
 		8192
@@ -3314,10 +3310,8 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 		65536
 	} else if is_med {
 		131072
-	} else if size_hint <= 1_200_000 {
-		524288
 	} else {
-		262144
+		524288
 	}
 	n_fmrg := if is_small {
 		16384

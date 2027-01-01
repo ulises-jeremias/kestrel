@@ -95,7 +95,7 @@ fn test_w66_type_store_overflow_and_union_prefetch() {
 	// Huge store preserves alloc_bytes contracts matching current right-sized tiers (395ae30 + wave3)
 	mut st_big := checker.new_type_store_sized(true, atoms, 1_000_000)
 	assert st_big.shared_inst_cache.alloc_bytes() == u64(65_536) * 16
-	assert st_big.shared_sig_inst_cache.alloc_bytes() == u64(524_288) * 16
+	assert st_big.shared_sig_inst_cache.alloc_bytes() == u64(65_536) * 16
 	assert st_big.fast_pair_union_cache_bytes() == u64(131_072) * 16
 	assert st_big.shared_members_cache_bytes() == u64(524_288) * 16
 	assert st_big.shared_dts_node_types_bytes() == u64(262_144) * 16
