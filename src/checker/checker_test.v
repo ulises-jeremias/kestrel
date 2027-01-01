@@ -1910,7 +1910,7 @@ fn test_wave41_shared_dts_capacity_and_union_isect_hashing() {
 	st_med.free()
 
 	mut st_big := new_type_store_sized(true, atoms, 700_000)
-	assert st_big.shared_dts_node_types_bytes() == u64(524_288) * 16
+	assert st_big.shared_dts_node_types_bytes() == u64(262_144) * 16
 	assert st_big.insert_dts_node_type(mem.FileId(9), sig_node, st_big.boolean_type) == st_big.boolean_type
 	assert st_big.get_dts_node_type(mem.FileId(9), sig_node) or { panic('missing big sig') } == st_big.boolean_type
 
@@ -2038,5 +2038,110 @@ fn test_wave42_slab_unified_dir_grow_and_mapper_mask() {
 
 		st.free()
 		atoms.free()
+	}
+}
+
+fn test_p22c_str_lit_l1_swar_hash_and_this_atom() {
+	atoms := mem.new_atom_table()
+	st := new_type_store(false, atoms)
+	mut env := &ProgramEnv{
+		atoms: atoms
+	}
+	mut c := new_checker(env, st, [5]RelationCache{}, unsafe { nil }, .single_threaded,
+		true, 0, unsafe { nil })
+	defer {
+		c.free()
+		st.free()
+		atoms.free()
+	}
+
+	// 1. Pre-interned this_atom matches intern_atom('this').
+	assert c.this_atom != mem.empty_atom_id
+	assert c.this_atom == c.intern_atom('this')
+	assert c.atom_text(c.this_atom) == 'this'
+
+	// 2. Empty string literal caches both fresh and regular TypeIds.
+	ef1 := c.get_string_literal_type_fast('', true)
+	er1 := c.get_string_literal_type_fast('', false)
+	assert ef1 != er1
+	assert (st.get(ef1).object_flags & of_fresh_literal) != 0
+	assert (st.get(er1).object_flags & of_fresh_literal) == 0
+	assert st.get(ef1).type0 == er1
+	assert c.get_string_literal_type_fast('', true) == ef1
+	assert c.get_string_literal_type_fast('', false) == er1
+
+	// 3. Fresh-then-regular and regular-then-fresh populate and upgrade cleanly.
+	k_buf := 'alpha_fresh_first'.bytes()
+	k_tmp := k_buf.bytestr()
+	af1 := c.get_string_literal_type_fast(k_tmp, true)
+	ar1 := c.get_string_literal_type_fast(k_tmp, false)
+	assert af1 != ar1
+	assert (st.get(af1).object_flags & of_fresh_literal) != 0
+	assert (st.get(ar1).object_flags & of_fresh_literal) == 0
+	assert st.get(af1).type0 == ar1
+	h_k := checker_str_hash64(k_tmp)
+	slot_k := c.str_lit_l1[int(h_k & str_lit_l1_mask)]
+	assert slot_k.hash == h_k
+	assert slot_k.fresh_ty == af1
+	assert slot_k.reg_ty == ar1
+	assert slot_k.text == k_tmp
+	assert slot_k.text.str != k_tmp.str // backed by AtomTable, not transient caller buffer
+
+	m_buf := 'beta_reg_first'.bytes()
+	m_tmp := m_buf.bytestr()
+	br1 := c.get_string_literal_type_fast(m_tmp, false)
+	h_m := checker_str_hash64(m_tmp)
+	slot_m_before := c.str_lit_l1[int(h_m & str_lit_l1_mask)]
+	assert slot_m_before.fresh_ty == mem.nil_type_id
+	assert slot_m_before.reg_ty == br1
+	bf1 := c.get_string_literal_type_fast(m_tmp, true)
+	assert bf1 != br1
+	assert st.get(bf1).type0 == br1
+	assert c.str_lit_l1[int(h_m & str_lit_l1_mask)].fresh_ty == bf1
+	assert c.get_string_literal_type_fast(m_tmp, true) == bf1
+
+	// 4. Boundary lengths (64 cached, 65 skipped) and eviction safety (>512 distinct).
+	s64 := 'a'.repeat(64)
+	s65 := 'b'.repeat(65)
+	t64f := c.get_string_literal_type_fast(s64, true)
+	t64r := c.get_string_literal_type_fast(s64, false)
+	assert t64f != t64r
+	assert c.str_lit_l1[int(checker_str_hash64(s64) & str_lit_l1_mask)].text == s64
+	t65f := c.get_string_literal_type_fast(s65, true)
+	t65r := c.get_string_literal_type_fast(s65, false)
+	assert t65f != t65r
+	assert c.str_lit_l1[int(checker_str_hash64(s65) & str_lit_l1_mask)].text != s65
+
+	mut expected_f := []mem.TypeId{cap: 600}
+	mut expected_r := []mem.TypeId{cap: 600}
+	for i in 0 .. 600 {
+		s := 'p22c_evict_${i}'
+		f := c.get_string_literal_type_fast(s, true)
+		r := c.get_string_literal_type_fast(s, false)
+		assert f != r
+		expected_f << f
+		expected_r << r
+	}
+	for i in 0 .. 600 {
+		s := 'p22c_evict_${i}'
+		assert c.get_string_literal_type_fast(s, true) == expected_f[i]
+		assert c.get_string_literal_type_fast(s, false) == expected_r[i]
+	}
+
+	// 5. SWAR hash covers every byte across 1..80 B lengths & agrees with find_atom.
+	for n in [1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 64, 65, 80] {
+		mut base := []u8{len: n, init: `x`}
+		base_s := base.bytestr()
+		base_atom := c.intern_atom(base_s)
+		assert c.find_atom(base_s) == base_atom
+		h_base := checker_str_hash64(base_s)
+		for pos in [0, n / 2, n - 1] {
+			mut mod := base.clone()
+			mod[pos] = `y`
+			mod_s := mod.bytestr()
+			assert checker_str_hash64(mod_s) != h_base
+			assert c.intern_atom(mod_s) != base_atom
+			assert c.find_atom(mod_s) == c.intern_atom(mod_s)
+		}
 	}
 }

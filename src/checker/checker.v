@@ -181,10 +181,24 @@ pub mut:
 	can_rollback bool
 }
 
+const atom_intern_cache_size = 4096
+const atom_intern_cache_mask = u64(atom_intern_cache_size - 1)
+const str_lit_l1_size = 512
+const str_lit_l1_mask = u64(str_lit_l1_size - 1)
+const str_lit_l1_max_len = 64
+
 struct AtomInternCacheEntry {
 	hash u64
 	atom mem.AtomId
 	text string
+}
+
+struct StrLitL1Entry {
+	hash u64
+	text string
+mut:
+	fresh_ty mem.TypeId
+	reg_ty   mem.TypeId
 }
 
 pub struct InstL1Slot {
@@ -434,6 +448,7 @@ pub mut:
 	jsx_atom                   mem.AtomId
 	export_eq_atom             mem.AtomId
 	global_this_atom           mem.AtomId
+	this_atom                  mem.AtomId
 	array_atom                 mem.AtomId
 	readonly_array_atom        mem.AtomId
 	no_infer_atom              mem.AtomId
@@ -469,7 +484,10 @@ pub mut:
 	shared_sym_types      &SharedSymbolCache   = unsafe { nil }
 	shared_sig_decl_cache &FastSharedPairCache = unsafe { nil }
 	stats                 CheckerStats
-	atom_intern_cache     [1024]AtomInternCacheEntry
+	str_lit_l1             [str_lit_l1_size]StrLitL1Entry
+	empty_fresh_str_lit_ty mem.TypeId
+	empty_reg_str_lit_ty   mem.TypeId
+	atom_intern_cache      [atom_intern_cache_size]AtomInternCacheEntry
 	inst_l1               &InstL1Slot = unsafe { nil }
 	inst_l1_mask          u64
 	sig_inst_l1           &InstL1Slot = unsafe { nil }
@@ -696,6 +714,7 @@ fn (mut c Checker) init_builtin_atoms(env &ProgramEnv) {
 		c.jsx_atom = atoms.intern('JSX')
 		c.export_eq_atom = atoms.intern('export=')
 		c.global_this_atom = atoms.intern('globalThis')
+		c.this_atom = atoms.intern('this')
 		c.array_atom = atoms.intern('Array')
 		c.readonly_array_atom = atoms.intern('ReadonlyArray')
 		c.no_infer_atom = atoms.intern('NoInfer')
@@ -1167,20 +1186,107 @@ fn (c &Checker) is_cancelled() bool {
 	return !isnil(c.cancel) && c.cancel.is_cancelled()
 }
 
+@[direct_array_access; ignore_overflow; noinline]
+fn checker_str_hash64_long(ptr &u8, n int) u64 {
+	k1 := u64(0x9e37_79b9_7f4a_7c15)
+	k2 := u64(0xbf58_476d_1ce4_e5b9)
+	mut h := u64(14695981039346656037) ^ (u64(n) * k1)
+	if n <= 32 {
+		mut a := u64(0)
+		mut b := u64(0)
+		mut w0 := u64(0)
+		mut w1 := u64(0)
+		unsafe {
+			C.memcpy(&a, ptr, 8)
+			C.memcpy(&w0, ptr + 8, 8)
+			C.memcpy(&w1, ptr + n - 16, 8)
+			C.memcpy(&b, ptr + n - 8, 8)
+		}
+		h ^= w0 * k1
+		h = ((h << 27) | (h >> 37)) * k2
+		h ^= w1 * k2
+		h ^= a * k2
+		h = ((h << 31) | (h >> 33)) * k1
+		h ^= b * k2
+		h ^= h >> 32
+		h *= k2
+		return h ^ (h >> 29)
+	}
+	mut i := 0
+	for i + 8 <= n {
+		mut w := u64(0)
+		unsafe {
+			C.memcpy(&w, ptr + i, 8)
+		}
+		h ^= w * k1
+		h = ((h << 27) | (h >> 37)) * k2
+		i += 8
+	}
+	if i < n {
+		mut tail := u64(0)
+		unsafe {
+			C.memcpy(&tail, ptr + n - 8, 8)
+		}
+		h ^= tail * k1
+		h = ((h << 27) | (h >> 37)) * k2
+	}
+	h ^= h >> 32
+	h *= k2
+	return h ^ (h >> 29)
+}
+
+@[direct_array_access; ignore_overflow; inline]
+fn checker_str_hash64(s string) u64 {
+	n := s.len
+	if n <= 0 {
+		return 0
+	}
+	ptr := unsafe { &u8(s.str) }
+	if _unlikely_(n > 16) {
+		return checker_str_hash64_long(ptr, n)
+	}
+	k1 := u64(0x9e37_79b9_7f4a_7c15)
+	k2 := u64(0xbf58_476d_1ce4_e5b9)
+	mut h := u64(14695981039346656037) ^ (u64(n) * k1)
+	mut a := u64(0)
+	mut b := u64(0)
+	if n >= 8 {
+		unsafe {
+			C.memcpy(&a, ptr, 8)
+			C.memcpy(&b, ptr + n - 8, 8)
+		}
+	} else if n >= 4 {
+		mut lo4 := u32(0)
+		mut hi4 := u32(0)
+		unsafe {
+			C.memcpy(&lo4, ptr, 4)
+			C.memcpy(&hi4, ptr + n - 4, 4)
+		}
+		a = u64(lo4)
+		b = u64(hi4)
+	} else {
+		unsafe {
+			a = (u64(ptr[0]) << 16) | (u64(ptr[n >> 1]) << 8) | u64(ptr[n - 1])
+		}
+	}
+	h ^= a * k2
+	h = ((h << 31) | (h >> 33)) * k1
+	h ^= b * k2
+	h ^= h >> 32
+	h *= k2
+	return h ^ (h >> 29)
+}
+
 @[inline]
-fn (mut c Checker) intern_atom(s string) mem.AtomId {
+fn (mut c Checker) intern_atom_with_hash(s string, h u64) mem.AtomId {
 	if s == '' {
 		return mem.empty_atom_id
 	}
-	mut h := u64(14695981039346656037)
-	for i in 0 .. s.len {
-		h ^= u64(unsafe { s.str[i] })
-		h *= u64(1099511628211)
-	}
-	idx := int(h & 1023)
+	idx := int(h & atom_intern_cache_mask)
 	if c.atom_intern_cache[idx].atom != mem.empty_atom_id
 		&& c.atom_intern_cache[idx].hash == h
-		&& c.atom_intern_cache[idx].text == s {
+		&& c.atom_intern_cache[idx].text.len == s.len
+		&& unsafe { C.memcmp(c.atom_intern_cache[idx].text.str, s.str, uint(s.len)) } == 0 {
 		return c.atom_intern_cache[idx].atom
 	}
 	mut a := unsafe { c.store.atoms }
@@ -1191,6 +1297,14 @@ fn (mut c Checker) intern_atom(s string) mem.AtomId {
 		text: a.text_view(id)
 	}
 	return id
+}
+
+@[inline]
+fn (mut c Checker) intern_atom(s string) mem.AtomId {
+	if s == '' {
+		return mem.empty_atom_id
+	}
+	return c.intern_atom_with_hash(s, checker_str_hash64(s))
 }
 
 @[inline]
@@ -9140,6 +9254,7 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 				.enum_declaration, .export_declaration]) {
 		return
 	}
+	mut skip_name := mem.nil_node_id
 	match k {
 		.identifier {
 			if st.cand_map.active_atoms > 0 {
@@ -9310,81 +9425,7 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 		.function_expression, .arrow_function, .method_declaration, .get_accessor, .set_accessor,
 		.constructor, .class_declaration, .class_expression, .interface_declaration,
 		.type_alias_declaration, .js_type_alias_declaration, .enum_declaration, .module_declaration, .labeled_statement {
-			nm := c.sf.tree.name_of(node)
-			cls := c.sf.tree.class(node)
-			mut walk := ast.class_walk[cls]
-			mut slot_idx := 0
-			for walk != 0 {
-				if st.cand_map.active_atoms == 0 && !st.has_priv_names {
-					return
-				}
-				code := u8(walk & 0xf)
-				if code != ast.walk_token {
-					val := c.sf.tree.slot(node, slot_idx)
-					if val != 0 {
-						if code == ast.walk_node_list || code == ast.walk_modifier_list
-							|| code == ast.walk_parameters
-							|| code == ast.walk_top_level_statements {
-							list_id := mem.NodeListId(val)
-							if list_id > mem.empty_node_list_id {
-								meta := c.sf.tree.list_meta(list_id)
-								start := int(meta.start)
-								end := start + int(meta.len)
-								for li in start .. end {
-									ch := c.sf.tree.list_nodes[li]
-									if ch == mem.nil_node_id {
-										continue
-									}
-									if ch == nm {
-										if c.sf.kind(ch) == .computed_property_name {
-											c.collect_unused_refs_in_node(c.sf.tree.expression_of(ch), mut
-												st)
-										} else if binder.is_binding_pattern(c.sf, ch) {
-											c.collect_unused_refs_in_node(ch, mut st)
-										}
-										continue
-									}
-									if ast.class_walk[c.sf.tree.class(ch)] == 0 {
-										if st.cand_map.active_atoms > 0
-											&& c.sf.kind(ch) == .identifier {
-											atom := c.sf.tree.identifier_atom(ch)
-											if atom != mem.empty_atom_id {
-												c.resolve_unused_ident_ref(ch, atom, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias,
-													0, mut st)
-											}
-										}
-										continue
-									}
-									c.collect_unused_refs_in_node(ch, mut st)
-								}
-							}
-						} else if code != ast.walk_stop {
-							ch := mem.NodeId(val)
-							if ch == nm {
-								if c.sf.kind(ch) == .computed_property_name {
-									c.collect_unused_refs_in_node(c.sf.tree.expression_of(ch), mut
-										st)
-								} else if binder.is_binding_pattern(c.sf, ch) {
-									c.collect_unused_refs_in_node(ch, mut st)
-								}
-							} else if ast.class_walk[c.sf.tree.class(ch)] == 0 {
-								if st.cand_map.active_atoms > 0 && c.sf.kind(ch) == .identifier {
-									atom := c.sf.tree.identifier_atom(ch)
-									if atom != mem.empty_atom_id {
-										c.resolve_unused_ident_ref(ch, atom, binder.sym_value | binder.sym_type | binder.sym_namespace | binder.sym_alias,
-											0, mut st)
-									}
-								}
-							} else {
-								c.collect_unused_refs_in_node(ch, mut st)
-							}
-						}
-					}
-				}
-				walk >>= 4
-				slot_idx++
-			}
-			return
+			skip_name = c.sf.tree.name_of(node)
 		}
 		else {}
 	}
@@ -9414,6 +9455,15 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 							if ch == mem.nil_node_id {
 								continue
 							}
+							if skip_name != mem.nil_node_id && ch == skip_name {
+								if c.sf.kind(ch) == .computed_property_name {
+									c.collect_unused_refs_in_node(c.sf.tree.expression_of(ch), mut
+										st)
+								} else if binder.is_binding_pattern(c.sf, ch) {
+									c.collect_unused_refs_in_node(ch, mut st)
+								}
+								continue
+							}
 							if ast.class_walk[c.sf.tree.class(ch)] == 0 {
 								if st.cand_map.active_atoms > 0 && c.sf.kind(ch) == .identifier {
 									atom := c.sf.tree.identifier_atom(ch)
@@ -9429,7 +9479,13 @@ fn (mut c Checker) collect_unused_refs_in_node(node mem.NodeId, mut st UnusedChe
 					}
 				} else if code != ast.walk_stop {
 					ch := mem.NodeId(val)
-					if ast.class_walk[c.sf.tree.class(ch)] == 0 {
+					if skip_name != mem.nil_node_id && ch == skip_name {
+						if c.sf.kind(ch) == .computed_property_name {
+							c.collect_unused_refs_in_node(c.sf.tree.expression_of(ch), mut st)
+						} else if binder.is_binding_pattern(c.sf, ch) {
+							c.collect_unused_refs_in_node(ch, mut st)
+						}
+					} else if ast.class_walk[c.sf.tree.class(ch)] == 0 {
 						if st.cand_map.active_atoms > 0 && c.sf.kind(ch) == .identifier {
 							atom := c.sf.tree.identifier_atom(ch)
 							if atom != mem.empty_atom_id {

@@ -476,12 +476,73 @@ fn parse_js_number_fast(raw string) f64 {
 	return scanner.js_number_from_string(raw)
 }
 
+@[noinline]
+fn (mut c Checker) get_string_literal_type_empty(fresh bool) mem.TypeId {
+	if fresh {
+		ty := c.store.get_string_literal_type_atom(mem.empty_atom_id, true)
+		c.empty_fresh_str_lit_ty = ty
+		c.empty_reg_str_lit_ty = c.store.get(ty).type0
+		return ty
+	}
+	ty := c.store.get_string_literal_type_atom(mem.empty_atom_id, false)
+	c.empty_reg_str_lit_ty = ty
+	return ty
+}
+
+@[noinline]
+fn (mut c Checker) get_string_literal_type_slow(s string, h u64, idx int, fresh bool) mem.TypeId {
+	if c.str_lit_l1[idx].hash == h && c.str_lit_l1[idx].text.len == s.len
+		&& unsafe { C.memcmp(c.str_lit_l1[idx].text.str, s.str, uint(s.len)) } == 0 {
+		atom := mem.AtomId(c.store.get(c.str_lit_l1[idx].reg_ty).scalar0)
+		ty := c.store.get_string_literal_type_atom(atom, true)
+		c.str_lit_l1[idx].fresh_ty = ty
+		return ty
+	}
+	atom := c.intern_atom_with_hash(s, h)
+	ty := c.store.get_string_literal_type_atom(atom, fresh)
+	atom_txt := c.store.atoms.text_view(atom)
+	if fresh {
+		reg := c.store.get(ty).type0
+		c.str_lit_l1[idx] = StrLitL1Entry{
+			hash:     h
+			fresh_ty: ty
+			reg_ty:   reg
+			text:     atom_txt
+		}
+	} else {
+		c.str_lit_l1[idx] = StrLitL1Entry{
+			hash:   h
+			reg_ty: ty
+			text:   atom_txt
+		}
+	}
+	return ty
+}
+
 @[inline]
 fn (mut c Checker) get_string_literal_type_fast(s string, fresh bool) mem.TypeId {
-	if s.len == 0 {
-		return c.store.get_string_literal_type_atom(mem.empty_atom_id, fresh)
+	if _unlikely_(s.len == 0) {
+		cached := if fresh { c.empty_fresh_str_lit_ty } else { c.empty_reg_str_lit_ty }
+		return if cached != mem.nil_type_id {
+			cached
+		} else {
+			c.get_string_literal_type_empty(fresh)
+		}
 	}
-	return c.store.get_string_literal_type_atom(c.intern_atom(s), fresh)
+	if _unlikely_(s.len > str_lit_l1_max_len) {
+		return c.store.get_string_literal_type_atom(c.intern_atom(s), fresh)
+	}
+	h := checker_str_hash64(s)
+	idx := int(h & str_lit_l1_mask)
+	slot := unsafe { &c.str_lit_l1[idx] }
+	if _likely_(slot.hash == h && slot.text.len == s.len
+		&& unsafe { C.memcmp(slot.text.str, s.str, uint(s.len)) } == 0) {
+		ty := if fresh { slot.fresh_ty } else { slot.reg_ty }
+		if _likely_(ty != mem.nil_type_id) {
+			return ty
+		}
+	}
+	return c.get_string_literal_type_slow(s, h, idx, fresh)
 }
 
 @[noinline]
@@ -5115,15 +5176,12 @@ fn (mut c Checker) find_atom(s string) mem.AtomId {
 	if s == '' {
 		return mem.empty_atom_id
 	}
-	mut h := u64(14695981039346656037)
-	for i in 0 .. s.len {
-		h ^= u64(unsafe { s.str[i] })
-		h *= u64(1099511628211)
-	}
-	idx := int(h & 1023)
+	h := checker_str_hash64(s)
+	idx := int(h & atom_intern_cache_mask)
 	if c.atom_intern_cache[idx].atom != mem.empty_atom_id
 		&& c.atom_intern_cache[idx].hash == h
-		&& c.atom_intern_cache[idx].text == s {
+		&& c.atom_intern_cache[idx].text.len == s.len
+		&& unsafe { C.memcmp(c.atom_intern_cache[idx].text.str, s.str, uint(s.len)) } == 0 {
 		return c.atom_intern_cache[idx].atom
 	}
 	mut a := unsafe { c.store.atoms }
@@ -11572,7 +11630,7 @@ fn (mut c Checker) build_signature_from_declaration_worker(decl mem.NodeId, ctx_
 			mut pname_txt := ''
 			if i == 0 && (name_kind == .this_keyword || (name_kind == .identifier
 				&& c.sf.tree.identifier_text(pv.name) == 'this')) {
-				this_param_name = c.intern_atom('this')
+				this_param_name = c.this_atom
 				this_param_ty = if pv.type_node != mem.nil_node_id {
 					c.get_type_from_type_node(pv.type_node)
 				} else {
