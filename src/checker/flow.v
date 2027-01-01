@@ -413,12 +413,11 @@ fn (mut c Checker) get_flow_target_symbol(reference mem.NodeId, ref_k ast.Syntax
 	if ref_k == .identifier && u32(c.sf.file_id) > 0 && u32(c.sf.file_id) < 65536
 		&& u32(reference) > 0 && u32(reference) < 0x1000_0000 {
 		rkey0 := (u64(u32(c.sf.file_id)) << 32) | (u64(u32(reference)) << 4)
-		if c.store.shared {
-			if cached := c.res_sym_l1_get(rkey0) {
-				if cached > 1 {
-					return GlobalSymbolId(cached - 1)
-				}
+		if cached := c.res_sym_l1_get(rkey0) {
+			if cached > 1 {
+				return GlobalSymbolId(cached - 1)
 			}
+		} else if c.store.shared {
 			if cached2 := c.res_sym_l2_get(rkey0) {
 				if cached2 > 1 {
 					c.res_sym_l1_put(rkey0, cached2)
@@ -427,6 +426,7 @@ fn (mut c Checker) get_flow_target_symbol(reference mem.NodeId, ref_k ast.Syntax
 			}
 		} else if cached := c.store.resolved_sym_cache.get(rkey0) {
 			if cached > 1 {
+				c.res_sym_l1_put(rkey0, cached)
 				return GlobalSymbolId(cached - 1)
 			}
 		}

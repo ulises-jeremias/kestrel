@@ -1006,7 +1006,7 @@ fn (mut c Checker) check_identifier(node mem.NodeId) mem.TypeId {
 			u64(0)
 		}
 		mut sym_id := nil_global_symbol_id
-		if rkey != 0 && c.store.shared {
+		if rkey != 0 && !isnil(c.res_sym_l1) {
 			if cached := c.res_sym_l1_get(rkey) {
 				sym_id = GlobalSymbolId(cached - 1)
 			} else {
@@ -1118,8 +1118,8 @@ fn (mut c Checker) resolve_value_name_atom_miss_slow(node mem.NodeId, atom mem.A
 	}
 	if rkey != 0 {
 		val := u32(sym_id) + 1
+		c.res_sym_l1_put(rkey, val)
 		if c.store.shared {
-			c.res_sym_l1_put(rkey, val)
 			c.res_sym_l2_put(rkey, val)
 		} else {
 			c.store_resolved_sym_nonshared(rkey, val)
@@ -1187,6 +1187,7 @@ fn (mut c Checker) check_identifier_resolve_miss(node mem.NodeId, atom mem.AtomI
 				return GlobalSymbolId(cached - 1)
 			}
 		} else if cached := c.store.resolved_sym_cache.get(rkey) {
+			c.res_sym_l1_put(rkey, cached)
 			return GlobalSymbolId(cached - 1)
 		}
 	}

@@ -749,7 +749,8 @@ fn (mut c Checker) init_builtin_atoms(env &ProgramEnv) {
 
 pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]RelationCache, shared_syms &SharedSymbolCache, mode CheckExecutionMode, alone bool, worker_id int, cancel &mem.CancelToken) &Checker {
 	eff_store := if isnil(store) {
-		new_type_store(false, env.atoms)
+		size_hint := if alone { 0 } else { env.symbols.len }
+		new_type_store_sized(false, env.atoms, size_hint)
 	} else {
 		unsafe { store }
 	}
@@ -810,9 +811,10 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 	} else {
 		16384
 	}
-	// Keep res_sym_l1 gated on eff_store.shared until checker_types.v, checker_expr.v,
-	// and flow.v remove their c.store.shared guards (and ST tests are updated together).
-	use_res_sym_l1 := use_l1 && eff_store.shared
+	// Keep alone=true isolated checkers unallocated to preserve existing ST unit contracts;
+	// non-alone ST runs (pool.v, program.v, lsp/snapshot.v) enable res_sym_l1 (up to 16384 slots)
+	// for checker_expr.v, flow.v, and resolve_unused_ident_ref while checker_types.v keeps st_cur_sym.
+	use_res_sym_l1 := use_l1 && (eff_store.shared || !alone)
 	res_sym_l1_ptr := if use_res_sym_l1 {
 		mem.alloc_noscan_array[ResSymL1Slot](res_sym_l1_cap)
 	} else {
@@ -9111,6 +9113,11 @@ fn (mut c Checker) resolve_unused_ident_ref(node mem.NodeId, atom mem.AtomId, me
 					c.mark_unused_sym_used(GlobalSymbolId(cached - 1), mut st)
 					return
 				}
+			}
+		} else if cached := c.res_sym_l1_get(rkey) {
+			if cached > 1 {
+				c.mark_unused_sym_used(GlobalSymbolId(cached - 1), mut st)
+				return
 			}
 		} else if cached := c.store.resolved_sym_cache.get(rkey) {
 			if cached > 1 {
