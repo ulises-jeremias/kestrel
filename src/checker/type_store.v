@@ -2877,6 +2877,8 @@ pub mut:
 pub const worker_shadow_l1_slots = 4096
 pub const worker_shadow_meta_l1_slots = 1024
 pub const worker_long_cmp_slots = 16384
+pub const worker_long_cmp_shift = 50
+pub const long_cmp_key_mask = u64(0x3fff_ffff_ffff_ffff)
 pub const worker_alias_inst_l1_slots = 4096
 pub const worker_resolved_idx_l1_slots = 4096
 pub const worker_dist_memo_slots = 4096
@@ -2897,12 +2899,16 @@ pub mut:
 	inst_delta u32
 }
 
+// 8-byte packed 2-way union comparison cache entry:
+//   bits [63:62] = u64(res + 2) in {1, 2, 3} (0 marks empty slot)
+//   bits [61:31] = lo_id (< 2^31), bits [30:0] = hi_id (< 2^31)
+// Pairs (lidx, lidx+1) occupy 16 B inside a single 64 B cache line (offset 20480),
+// keeping 16384 slots in 128.0 KiB (-16.0 KiB/worker vs SoA) with 1 load per way.
 pub struct WorkerShadowCache {
 pub mut:
 	shadow_l1         [4096]u32
 	meta_l1           [1024]u32
-	long_cmp_keys     [16384]u64
-	long_cmp_vals     [16384]i8
+	long_cmp          [16384]u64
 	alias_inst_l1_k   [4096]u64
 	alias_inst_l1_ids [4096]u32
 	resolved_idx_l1   [4096]ResolvedIdxL1Slot
@@ -8969,9 +8975,6 @@ pub fn (mut st TypeStore) ensure_worker_shadow_cache(worker_id int) ?&WorkerShad
 	}
 	if isnil(p) {
 		p = mem.alloc_noscan_array[WorkerShadowCache](1)
-		unsafe {
-			C.memset(p, 0, sizeof(WorkerShadowCache))
-		}
 		if st.shared {
 			if !mem.atomic_cas_acq_rel_u64(unsafe { &u64(&ss.worker_caches[worker_id]) },
 				0, u64(voidptr(p))) {
