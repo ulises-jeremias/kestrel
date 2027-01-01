@@ -331,19 +331,25 @@ fn free_sw_last_walk(mut w SwLastWalk) {
 	}
 }
 
+@[noinline]
+fn (mut c Checker) ensure_worker_infer_memo_slow(mut wa RelWorkerArenas) &WorkerInferMemo {
+	mut m := mem.alloc_noscan_item[WorkerInferMemo]()
+	m.slots = mem.alloc_noscan_array[WorkerInferMemoSlot](wim_slots)
+	m.deltas = mem.alloc_noscan_array[InferMemoDelta](wim_max_deltas)
+	m.key_pool = mem.alloc_noscan_array[u32](wim_max_keys_u32)
+	m.unrelated_slots = mem.alloc_noscan_array[WorkerUnrelatedSlot](wim_unrelated_slots)
+	m.unrelated_gen_seq = 1
+	wa.infer_memo = m
+	return m
+}
+
 @[inline]
 fn (mut c Checker) ensure_worker_infer_memo() &WorkerInferMemo {
 	mut wa := c.relations[0].ensure_worker_rel_arenas_ptr()
-	if isnil(wa.infer_memo) {
-		mut m := mem.alloc_noscan_item[WorkerInferMemo]()
-		m.slots = mem.alloc_noscan_array[WorkerInferMemoSlot](wim_slots)
-		m.deltas = mem.alloc_noscan_array[InferMemoDelta](wim_max_deltas)
-		m.key_pool = mem.alloc_noscan_array[u32](wim_max_keys_u32)
-		m.unrelated_slots = mem.alloc_noscan_array[WorkerUnrelatedSlot](wim_unrelated_slots)
-		m.unrelated_gen_seq = 1
-		wa.infer_memo = m
+	if _likely_(!isnil(wa.infer_memo)) {
+		return wa.infer_memo
 	}
-	return wa.infer_memo
+	return c.ensure_worker_infer_memo_slow(mut wa)
 }
 
 @[inline]
@@ -3561,7 +3567,7 @@ fn (mut c Checker) wim_commit(mut m WorkerInferMemo, mut ctx InferenceContext, s
 		delta_start: d_start
 		delta_len:   u16(total_added)
 	}
-	b := int(fast_mix64(commit_hash) & wim_bucket_mask) << 1
+	b := int(commit_hash & wim_bucket_mask) << 1
 	unsafe {
 		mut s0 := &m.slots[b]
 		if (s0.meta >> 31) == 0 || (s0.source == source && s0.target == target && s0.key_hash == commit_hash) {
@@ -4155,31 +4161,64 @@ fn sw_seen_has_and_set(mut m WorkerInferMemo, ctx &InferenceContext, source mem.
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) bool {
-	if c.resolving_members.count() > 0 || c.infer_depth >= 16 || ctx.inferences.len == 0
-		|| ctx.inferences.len > 15 {
+fn (mut c Checker) infer_types_memo_miss_no_prior(mut m WorkerInferMemo, mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int, key_hash u64, base_meta u32, use_key_pool bool) bool {
+	// 3. Check SecondWalk at depth == 0.
+	if depth == 0 && !ctx.memo_recording && !ctx.sw_recording && !ctx.sw_active {
+		sw_idx := sw_find_walk(m, ctx, source, target, contravariant)
+		if sw_idx >= 0 {
+			c.sw_run_second_walk(mut m, mut ctx, sw_idx, source, target, sd, td, contravariant)
+			return true
+		}
+	}
+
+	if ctx.memo_recording || ctx.sw_recording || ctx.memo_walk_seq >= 254 {
 		return false
 	}
-	mut m := c.ensure_worker_infer_memo()
-	if !wim_long_target_has(m, target) {
-		if ctx.memo_recording || ctx.sw_recording || depth > 4 {
-			return false
+
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(c.worker_id) {
+			pw.infer_memo_misses++
 		}
-		steps0 := ctx.memo_steps
-		c.infer_types_after_memo(mut ctx, source, target, sd, td, contravariant, depth)
-		if ctx.memo_steps - steps0 >= wim_min_steps {
-			wim_long_target_set(mut m, target)
-		}
-		return true
 	}
-	vkey := (u64(source) << 32) | u64(target)
-	if ctx.has_visited_pair(vkey, contravariant) {
-		if _unlikely_(ctx.memo_cur_tag != 0) {
-			// Let normal infer_types_check_and_mark_visited set memo_ext_hit if needed
-			return false
-		}
-		return true
+	prev_param_hit := ctx.memo_param_hit
+	ctx.memo_param_hit = false
+	ctx.memo_ext_hit = false
+	ctx.memo_depth_capped = false
+	ctx.memo_start_depth = u8(depth)
+	ctx.memo_max_depth = 0
+	ctx.memo_cur_tag = ctx.memo_walk_seq
+	ctx.memo_walk_seq++
+	ctx.memo_recording = true
+	sw_rec_started := depth == 0 && !m.sw_busy && sw_seen_has_and_set(mut m, ctx, source, target)
+	if sw_rec_started {
+		c.sw_rec_begin(mut m, mut ctx, source, target, contravariant)
 	}
+	steps0 := ctx.memo_steps
+	cseq0 := c.rules.cycle_seq
+	dseq0 := c.def_cycle_seq
+	lim0 := c.rules.limit_seq
+	diag0 := c.file_diagnostics.len
+	sup0 := c.suppressed_diag_hit
+
+	c.infer_types_after_memo(mut ctx, source, target, sd, td, contravariant, depth)
+	st_taken := ctx.memo_steps - steps0
+	if sw_rec_started {
+		c.sw_rec_end(mut m, mut ctx, st_taken)
+	}
+	ctx.memo_recording = false
+	ctx.memo_cur_tag = 0
+	param_hit := ctx.memo_param_hit
+	ctx.memo_param_hit = prev_param_hit || param_hit
+	if st_taken >= wim_min_steps {
+		c.wim_commit(mut m, mut ctx, source, target, depth, param_hit, use_key_pool,
+			key_hash, base_meta, false, 0, true, unsafe { nil }, cseq0, dseq0, lim0,
+			diag0, sup0)
+	}
+	return true
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_types_memo_try_general(mut m WorkerInferMemo, mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) bool {
 	n_inf := ctx.inferences.len
 	fixed_mask := wim_fixed_mask(ctx)
 	has_prior := ctx.has_any_candidate
@@ -4208,7 +4247,7 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 			false)
 	}
 	if ok_bk {
-		bb := int(fast_mix64(blind_hash) & wim_bucket_mask) << 1
+		bb := int(blind_hash & wim_bucket_mask) << 1
 		unsafe {
 			bs0 := &m.slots[bb]
 			bs1 := &m.slots[bb + 1]
@@ -4224,7 +4263,9 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 					if _unlikely_(ctx.sw_recording && (bs0.meta & (u32(1) << 7)) != 0) {
 						ctx.memo_depth_capped = true
 					}
-					ctx.wim_replay_deltas(m, bs0.delta_start, bs0.delta_len)
+					if bs0.delta_len != 0 {
+						ctx.wim_replay_deltas(m, bs0.delta_start, bs0.delta_len)
+					}
 					return true
 				}
 				if (!has_prior || bs1.delta_len == 0)
@@ -4238,7 +4279,9 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 					if _unlikely_(ctx.sw_recording && (bs1.meta & (u32(1) << 7)) != 0) {
 						ctx.memo_depth_capped = true
 					}
-					ctx.wim_replay_deltas(m, bs1.delta_start, bs1.delta_len)
+					if bs1.delta_len != 0 {
+						ctx.wim_replay_deltas(m, bs1.delta_start, bs1.delta_len)
+					}
 					return true
 				}
 			} else {
@@ -4253,7 +4296,9 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 					if _unlikely_(ctx.sw_recording && (bs0.meta & (u32(1) << 7)) != 0) {
 						ctx.memo_depth_capped = true
 					}
-					ctx.wim_replay_deltas(m, bs0.delta_start, bs0.delta_len)
+					if bs0.delta_len != 0 {
+						ctx.wim_replay_deltas(m, bs0.delta_start, bs0.delta_len)
+					}
 					return true
 				}
 				if (!has_prior || bs1.delta_len == 0)
@@ -4267,7 +4312,9 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 					if _unlikely_(ctx.sw_recording && (bs1.meta & (u32(1) << 7)) != 0) {
 						ctx.memo_depth_capped = true
 					}
-					ctx.wim_replay_deltas(m, bs1.delta_start, bs1.delta_len)
+					if bs1.delta_len != 0 {
+						ctx.wim_replay_deltas(m, bs1.delta_start, bs1.delta_len)
+					}
 					return true
 				}
 			}
@@ -4278,6 +4325,10 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 	mut key_hash := blind_hash
 	mut ok_k := ok_bk
 	use_key_pool := has_prior || blind_use_pool
+	if !has_prior && (!use_key_pool || blind_direct_le8) {
+		return c.infer_types_memo_miss_no_prior(mut m, mut ctx, source, target, sd, td,
+			contravariant, depth, key_hash, base_meta, use_key_pool)
+	}
 	if has_prior {
 		if blind_prefix_built {
 			if ok_bk {
@@ -4289,7 +4340,7 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 				true)
 		}
 		if ok_k {
-			b := int(fast_mix64(key_hash) & wim_bucket_mask) << 1
+			b := int(key_hash & wim_bucket_mask) << 1
 			unsafe {
 				s0 := &m.slots[b]
 				if wim_slot_matches(m, s0, source, target, key_hash, base_meta, true,
@@ -4302,7 +4353,9 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 					if _unlikely_(ctx.sw_recording && (s0.meta & (u32(1) << 7)) != 0) {
 						ctx.memo_depth_capped = true
 					}
-					ctx.wim_replay_deltas(m, s0.delta_start, s0.delta_len)
+					if s0.delta_len != 0 {
+						ctx.wim_replay_deltas(m, s0.delta_start, s0.delta_len)
+					}
 					return true
 				}
 				s1 := &m.slots[b + 1]
@@ -4316,7 +4369,9 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 					if _unlikely_(ctx.sw_recording && (s1.meta & (u32(1) << 7)) != 0) {
 						ctx.memo_depth_capped = true
 					}
-					ctx.wim_replay_deltas(m, s1.delta_start, s1.delta_len)
+					if s1.delta_len != 0 {
+						ctx.wim_replay_deltas(m, s1.delta_start, s1.delta_len)
+					}
 					return true
 				}
 			}
@@ -4388,6 +4443,92 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 			cseq0, dseq0, lim0, diag0, sup0)
 	}
 	return true
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) bool {
+	if c.resolving_members.count() > 0 || c.infer_depth >= 16 || ctx.inferences.len == 0
+		|| ctx.inferences.len > 15 {
+		return false
+	}
+	mut m := c.ensure_worker_infer_memo()
+	if !wim_long_target_has(m, target) {
+		if ctx.memo_recording || ctx.sw_recording || depth > 4 {
+			return false
+		}
+		steps0 := ctx.memo_steps
+		c.infer_types_after_memo(mut ctx, source, target, sd, td, contravariant, depth)
+		if ctx.memo_steps - steps0 >= wim_min_steps {
+			wim_long_target_set(mut m, target)
+		}
+		return true
+	}
+	vkey := (u64(source) << 32) | u64(target)
+	if ctx.has_visited_pair(vkey, contravariant) {
+		if _unlikely_(ctx.memo_cur_tag != 0) {
+			// Let normal infer_types_check_and_mark_visited set memo_ext_hit if needed
+			return false
+		}
+		return true
+	}
+	// Specialized n_inf == 1 no-prior / no-fixed fast path: avoids wim_fixed_mask, tp1 setup,
+	// wim_hash_no_prior_no_fixed_le8, wim_slot_matches call overhead, and base_packed[15] frame.
+	if ctx.inferences.len == 1 && !ctx.has_any_candidate && !ctx.inferences[0].is_fixed {
+		meta1 := (u32(1) << 31) | u32(1) | (if contravariant { u32(1) << 4 } else { u32(0) }) | (if ctx.skip_identical {
+			u32(1) << 5
+		} else {
+			u32(0)
+		})
+		tp0 := ctx.inferences[0].type_parameter
+		h1 := fast_mix64(vkey ^ (u64(meta1) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(tp0)) * u64(0xbf58_476d_1ce4_e5b9)))
+		bb1 := int(h1 & wim_bucket_mask) << 1
+		unsafe {
+			s0 := &m.slots[bb1]
+			if s0.key_hash == h1 && s0.source == source && s0.target == target && s0.tp0 == tp0
+				&& (s0.meta & u32(0x8000_ff7f)) == meta1 {
+				start_d := int((s0.meta >> 24) & 0x0f)
+				if start_d == depth
+					|| ((s0.meta & (u32(1) << 7)) == 0 && depth + int((s0.meta >> 16) & 0xff) < 6) {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.infer_memo_hits++
+						}
+					}
+					if _unlikely_(ctx.sw_recording && (s0.meta & (u32(1) << 7)) != 0) {
+						ctx.memo_depth_capped = true
+					}
+					if s0.delta_len != 0 {
+						ctx.wim_replay_deltas(m, s0.delta_start, s0.delta_len)
+					}
+					return true
+				}
+			}
+			s1 := &m.slots[bb1 + 1]
+			if s1.key_hash == h1 && s1.source == source && s1.target == target && s1.tp0 == tp0
+				&& (s1.meta & u32(0x8000_ff7f)) == meta1 {
+				start_d := int((s1.meta >> 24) & 0x0f)
+				if start_d == depth
+					|| ((s1.meta & (u32(1) << 7)) == 0 && depth + int((s1.meta >> 16) & 0xff) < 6) {
+					$if kestrel_prof ? {
+						if mut pw := prof_worker(c.worker_id) {
+							pw.infer_memo_hits++
+						}
+					}
+					if _unlikely_(ctx.sw_recording && (s1.meta & (u32(1) << 7)) != 0) {
+						ctx.memo_depth_capped = true
+					}
+					if s1.delta_len != 0 {
+						ctx.wim_replay_deltas(m, s1.delta_start, s1.delta_len)
+					}
+					return true
+				}
+			}
+		}
+		return c.infer_types_memo_miss_no_prior(mut m, mut ctx, source, target, sd, td,
+			contravariant, depth, h1, meta1, false)
+	}
+	return c.infer_types_memo_try_general(mut m, mut ctx, source, target, sd, td, contravariant,
+		depth)
 }
 
 @[direct_array_access; noinline]
@@ -6132,7 +6273,7 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 			if sp.name_atom == mem.empty_atom_id {
 				continue
 			}
-			k_lit := c.store.get_string_literal_type(c.atom_text(sp.name_atom), false)
+			k_lit := c.store.get_string_literal_type_atom(sp.name_atom, false)
 			ctx.add_candidate(con_idx, k_lit, contravariant)
 		}
 	}
@@ -6204,8 +6345,7 @@ fn (mut c Checker) infer_from_mapped_type(mut ctx InferenceContext, source mem.T
 					continue
 				}
 				inst_tpl := if tpl_refs_map_tp {
-					k_lit := c.store.get_string_literal_type(c.atom_text(sp.name_atom),
-						false)
+					k_lit := c.store.get_string_literal_type_atom(sp.name_atom, false)
 					c.instantiate_type(tpl_ty, c.store.create_simple_type_mapper(map_tp,
 						k_lit))
 				} else {
