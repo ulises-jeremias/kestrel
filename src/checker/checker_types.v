@@ -149,7 +149,10 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 	} else {
 		u64(0)
 	}
-	if rkey != 0 && c.store.shared {
+	if _unlikely_(!c.store.shared) {
+		return c.resolve_symbol_with_meaning_nonshared(node, leaf_meaning, ns_meaning, rkey)
+	}
+	if rkey != 0 {
 		if cached := c.res_sym_l1_get(rkey) {
 			return GlobalSymbolId(cached - 1)
 		}
@@ -184,9 +187,6 @@ fn (mut c Checker) resolve_symbol_with_meaning_nonshared(node mem.NodeId, leaf_m
 
 @[direct_array_access; noinline]
 fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags, rkey u64) GlobalSymbolId {
-	if _unlikely_(!c.store.shared) {
-		return c.resolve_symbol_with_meaning_nonshared(node, leaf_meaning, ns_meaning, rkey)
-	}
 	mut l2_base := unsafe { &ResSymL2Slot(nil) }
 	mut l2_idx := u64(0)
 	if rkey != 0 && !isnil(c.shared_sym_types) && c.shared_sym_types.tags[3] != 0
@@ -4422,40 +4422,54 @@ fn (mut c Checker) type_safe_for_shared_dts_budget(ty mem.TypeId, depth int, mut
 }
 
 fn (mut c Checker) sig_matches_worker_for_shared_dts_depth(sig_id mem.SignatureId, depth int) bool {
-	if sig_id == mem.nil_signature_id || depth > 16 {
+	mut budget := 256
+	return c.sig_matches_worker_for_shared_dts_budget(sig_id, depth, mut &budget)
+}
+
+fn (mut c Checker) sig_matches_worker_for_shared_dts_budget(sig_id mem.SignatureId, depth int, mut budget &int) bool {
+	if sig_id == mem.nil_signature_id || depth > 32 {
 		return false
 	}
 	if (c.store.get_sig_tp_var_bits(sig_id) & 3) == 1 {
 		return true
+	}
+	unsafe {
+		if *budget <= 0 {
+			return false
+		}
+		(*budget)--
 	}
 	sig := c.store.get_sig(sig_id)
 	if (sig.sig_bits & sig_bit_lazy_shell) != 0 {
 		return false
 	}
 	for i in 0 .. sig.type_params_len {
-		if !c.type_matches_worker_for_shared_dts_depth(c.store.type_list_at(sig.type_params_start + i),
-			depth + 1) {
+		if !c.type_matches_worker_for_shared_dts_budget(c.store.type_list_at(sig.type_params_start + i),
+			depth + 1, mut budget) {
 			return false
 		}
 	}
 	if sig.this_param_type != mem.nil_type_id
-		&& !c.type_matches_worker_for_shared_dts_depth(sig.this_param_type, depth + 1) {
+		&& !c.type_matches_worker_for_shared_dts_budget(sig.this_param_type, depth + 1,
+			mut budget) {
 		return false
 	}
 	for i in 0 .. sig.params_len {
-		if !c.type_matches_worker_for_shared_dts_depth(c.store.sig_param_at(sig.params_start + i).param_type,
-			depth + 1) {
+		if !c.type_matches_worker_for_shared_dts_budget(c.store.sig_param_at(sig.params_start + i).param_type,
+			depth + 1, mut budget) {
 			return false
 		}
 	}
 	if sig.resolved_ret_type != mem.nil_type_id
-		&& !c.type_matches_worker_for_shared_dts_depth(sig.resolved_ret_type, depth + 1) {
+		&& !c.type_matches_worker_for_shared_dts_budget(sig.resolved_ret_type, depth + 1,
+			mut budget) {
 		return false
 	}
 	if sig.has_type_predicate() {
 		spred := c.store.sig_predicate(sig_id)
 		if spred.target_type != mem.nil_type_id
-			&& !c.type_matches_worker_for_shared_dts_depth(spred.target_type, depth + 1) {
+			&& !c.type_matches_worker_for_shared_dts_budget(spred.target_type, depth + 1,
+				mut budget) {
 			return false
 		}
 	}
@@ -4463,7 +4477,12 @@ fn (mut c Checker) sig_matches_worker_for_shared_dts_depth(sig_id mem.SignatureI
 }
 
 fn (mut c Checker) type_matches_worker_for_shared_dts_depth(ty mem.TypeId, depth int) bool {
-	if ty == mem.nil_type_id || depth > 16 {
+	mut budget := 256
+	return c.type_matches_worker_for_shared_dts_budget(ty, depth, mut &budget)
+}
+
+fn (mut c Checker) type_matches_worker_for_shared_dts_budget(ty mem.TypeId, depth int, mut budget &int) bool {
+	if ty == mem.nil_type_id || depth > 32 {
 		return false
 	}
 	if (c.store.get_tp_var_bits(ty) & 3) == 1 {
@@ -4472,6 +4491,12 @@ fn (mut c Checker) type_matches_worker_for_shared_dts_depth(ty mem.TypeId, depth
 	d := c.store.get(ty)
 	if (d.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
 		return true
+	}
+	unsafe {
+		if *budget <= 0 {
+			return false
+		}
+		(*budget)--
 	}
 	if d.kind == .type_parameter {
 		if (d.extra_u8 & 4) != 0 {
@@ -4495,12 +4520,12 @@ fn (mut c Checker) type_matches_worker_for_shared_dts_depth(ty mem.TypeId, depth
 	if (d.flags & (tf_union | tf_intersection)) != 0 || d.kind == .type_reference
 		|| d.kind == .template_literal {
 		if d.kind == .type_reference && d.type0 != mem.nil_type_id
-			&& !c.type_matches_worker_for_shared_dts_depth(d.type0, depth + 1) {
+			&& !c.type_matches_worker_for_shared_dts_budget(d.type0, depth + 1, mut budget) {
 			return false
 		}
 		for i in 0 .. d.scalar1 {
-			if !c.type_matches_worker_for_shared_dts_depth(c.store.type_list_at(d.scalar0 + i),
-				depth + 1) {
+			if !c.type_matches_worker_for_shared_dts_budget(c.store.type_list_at(d.scalar0 + i),
+				depth + 1, mut budget) {
 				return false
 			}
 		}
@@ -4508,67 +4533,68 @@ fn (mut c Checker) type_matches_worker_for_shared_dts_depth(ty mem.TypeId, depth
 	}
 	if d.kind == .tuple {
 		for i in 0 .. d.scalar1 {
-			if !c.type_matches_worker_for_shared_dts_depth(c.store.tuple_elem_at(d.scalar0 + i).element_type,
-				depth + 1) {
+			if !c.type_matches_worker_for_shared_dts_budget(c.store.tuple_elem_at(d.scalar0 + i).element_type,
+				depth + 1, mut budget) {
 				return false
 			}
 		}
 		return true
 	}
 	if d.kind == .conditional {
-		return c.cond_branch_matches_worker_for_shared_dts_depth(d, true, depth + 1)
-			&& c.cond_branch_matches_worker_for_shared_dts_depth(d, false, depth + 1)
-			&& c.type_matches_worker_for_shared_dts_depth(d.type0, depth + 1)
-			&& c.type_matches_worker_for_shared_dts_depth(d.type1, depth + 1)
+		return c.cond_branch_matches_worker_for_shared_dts_budget(d, true, depth + 1, mut budget)
+			&& c.cond_branch_matches_worker_for_shared_dts_budget(d, false, depth + 1, mut budget)
+			&& c.type_matches_worker_for_shared_dts_budget(d.type0, depth + 1, mut budget)
+			&& c.type_matches_worker_for_shared_dts_budget(d.type1, depth + 1, mut budget)
 	}
 	if d.kind == .indexed_access || d.kind == .substitution {
-		return c.type_matches_worker_for_shared_dts_depth(d.type0, depth + 1)
-			&& c.type_matches_worker_for_shared_dts_depth(d.type1, depth + 1)
+		return c.type_matches_worker_for_shared_dts_budget(d.type0, depth + 1, mut budget)
+			&& c.type_matches_worker_for_shared_dts_budget(d.type1, depth + 1, mut budget)
 	}
 	if d.kind == .index || d.kind == .string_mapping {
-		return c.type_matches_worker_for_shared_dts_depth(d.type0, depth + 1)
+		return c.type_matches_worker_for_shared_dts_budget(d.type0, depth + 1, mut budget)
 	}
 	if d.kind == .mapped {
 		ex := c.store.type_extra_of(d)
-		return c.type_matches_worker_for_shared_dts_depth(d.type0, depth + 1)
-			&& c.type_matches_worker_for_shared_dts_depth(d.type1, depth + 1)
-			&& c.type_matches_worker_for_shared_dts_depth(ex.type2, depth + 1)
+		return c.type_matches_worker_for_shared_dts_budget(d.type0, depth + 1, mut budget)
+			&& c.type_matches_worker_for_shared_dts_budget(d.type1, depth + 1, mut budget)
+			&& c.type_matches_worker_for_shared_dts_budget(ex.type2, depth + 1, mut budget)
 			&& (ex.type3 == mem.nil_type_id
-				|| c.type_matches_worker_for_shared_dts_depth(ex.type3, depth + 1))
+				|| c.type_matches_worker_for_shared_dts_budget(ex.type3, depth + 1, mut budget))
 	}
 	if d.kind == .object {
 		if (d.object_flags & of_single_signature_type) != 0 {
-			return c.sig_matches_worker_for_shared_dts_depth(mem.SignatureId(d.scalar0),
-				depth + 1)
+			return c.sig_matches_worker_for_shared_dts_budget(mem.SignatureId(d.scalar0),
+				depth + 1, mut budget)
 		}
 		if rm := c.store.get_members(ty) {
-			if rm.props_len > 64 || rm.call_sigs_len > 16 || rm.ctor_sigs_len > 16
-				|| rm.indices_len > 8 {
+			if rm.props_len > 256 || rm.call_sigs_len > 32 || rm.ctor_sigs_len > 32
+				|| rm.indices_len > 16 {
 				return false
 			}
 			for pi in 0 .. rm.props_len {
-				if !c.type_matches_worker_for_shared_dts_depth(c.store.prop_at(rm.props_start + pi).prop_type,
-					depth + 1) {
+				if !c.type_matches_worker_for_shared_dts_budget(c.store.prop_at(rm.props_start + pi).prop_type,
+					depth + 1, mut budget) {
 					return false
 				}
 			}
 			for ci in 0 .. rm.call_sigs_len {
-				if !c.sig_matches_worker_for_shared_dts_depth(c.store.sig_list_at(rm.call_sigs_start + ci),
-					depth + 1) {
+				if !c.sig_matches_worker_for_shared_dts_budget(c.store.sig_list_at(rm.call_sigs_start + ci),
+					depth + 1, mut budget) {
 					return false
 				}
 			}
 			for ci in 0 .. rm.ctor_sigs_len {
-				if !c.sig_matches_worker_for_shared_dts_depth(c.store.sig_list_at(rm.ctor_sigs_start + ci),
-					depth + 1) {
+				if !c.sig_matches_worker_for_shared_dts_budget(c.store.sig_list_at(rm.ctor_sigs_start + ci),
+					depth + 1, mut budget) {
 					return false
 				}
 			}
 			for ii in 0 .. rm.indices_len {
 				idx_info := c.store.index_at(rm.indices_start + ii)
-				if !c.type_matches_worker_for_shared_dts_depth(idx_info.key_type, depth + 1)
-					|| !c.type_matches_worker_for_shared_dts_depth(idx_info.value_type,
-						depth + 1) {
+				if !c.type_matches_worker_for_shared_dts_budget(idx_info.key_type, depth + 1,
+					mut budget)
+					|| !c.type_matches_worker_for_shared_dts_budget(idx_info.value_type,
+						depth + 1, mut budget) {
 					return false
 				}
 			}
@@ -4629,8 +4655,14 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	can_share_dts := c.store.shared && c.sf.is_declaration_file
 		&& !isnil(c.store.shared_dts_node_types)
 		&& k !in [.literal_type, .infer_type, .this_type, .type_predicate]
+	dts_key := if can_share_dts { (u64(c.sf.file_id) << 32) | u64(node) } else { u64(0) }
+	dts_h := if can_share_dts { fast_pair_hash(dts_key) } else { u64(0) }
+	mut dts_slot := 0
+	mut had_dts_hit := false
 	if can_share_dts {
-		if dts_cached := c.store.get_dts_node_type(c.sf.file_id, node) {
+		if dts_cached := c.store.shared_dts_node_types.get_with_hash_or_slot(dts_key,
+			dts_h, mut &dts_slot) {
+			had_dts_hit = true
 			if (c.store.get_tp_var_bits(dts_cached) & 3) == 1
 				|| c.type_matches_worker_for_shared_dts_depth(dts_cached, 0) {
 				c.fast_node_types.set(kkey, dts_cached)
@@ -4656,10 +4688,14 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	mut final_ty := ty
 	if c.rules.limit_seq == n_lim0 && !n_cycle_tainted && ty != c.store.resolving_type
 		&& ty != mem.nil_type_id {
-		if can_share_dts && c.def_cycle_seq == n_dseq0 && c.rules.cycle_seq == n_cseq0
-			&& c.store.kind(ty) !in [.intrinsic, .literal, .unique_es_symbol, .type_parameter]
-			&& c.type_safe_for_shared_dts_depth(ty, 0) {
-			final_ty = c.store.insert_dts_node_type(c.sf.file_id, node, ty)
+		if can_share_dts && !had_dts_hit && c.def_cycle_seq == n_dseq0
+			&& c.rules.cycle_seq == n_cseq0
+			&& c.store.kind(ty) !in [.intrinsic, .literal, .unique_es_symbol, .type_parameter] {
+			c.store.shared_dts_node_types.prefetch_write_hashed(dts_h)
+			if c.type_safe_for_shared_dts_depth(ty, 0) {
+				final_ty = mem.TypeId(c.store.shared_dts_node_types.insert_or_get_from_slot(dts_key,
+					dts_h, u32(ty), dts_slot))
+			}
 		}
 		c.fast_node_types.set(kkey, final_ty)
 	}
@@ -11517,9 +11553,9 @@ fn (c &Checker) cond_branch_safe_for_shared_dts_budget(d &TypeData, is_true bool
 	return true
 }
 
-fn (c &Checker) cond_branch_matches_worker_for_shared_dts_depth(d &TypeData, is_true bool, depth int) bool {
+fn (mut c Checker) cond_branch_matches_worker_for_shared_dts_budget(d &TypeData, is_true bool, depth int, mut budget &int) bool {
 	tmpl, tm := c.store.cond_branch_uninst_template(d, is_true)
-	if tmpl == mem.nil_type_id || !c.type_matches_worker_for_shared_dts_depth(tmpl, depth) {
+	if tmpl == mem.nil_type_id || !c.type_matches_worker_for_shared_dts_budget(tmpl, depth, mut budget) {
 		return false
 	}
 	if tm == nil_mapper_id {
@@ -11531,7 +11567,7 @@ fn (c &Checker) cond_branch_matches_worker_for_shared_dts_depth(d &TypeData, is_
 		return false
 	}
 	for i in 0 .. n {
-		if !c.type_matches_worker_for_shared_dts_depth(tbuf[i], depth) {
+		if !c.type_matches_worker_for_shared_dts_budget(tbuf[i], depth, mut budget) {
 			return false
 		}
 	}
