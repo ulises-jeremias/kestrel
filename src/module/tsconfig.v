@@ -3001,6 +3001,13 @@ fn new_wildcard_stem_table(expected int) WildcardStemTable {
 	for cap < target {
 		cap <<= 1
 	}
+	$if gcboehm ? {
+		return WildcardStemTable{
+			slots: []WildcardStemSlot{len: cap}
+			mask:  u32(cap - 1)
+			grow:  (cap * 3) >> 2
+		}
+	}
 	return WildcardStemTable{
 		slots: mem.make_unmanaged_array[WildcardStemSlot](cap, cap)
 		mask:  u32(cap - 1)
@@ -3011,7 +3018,11 @@ fn new_wildcard_stem_table(expected int) WildcardStemTable {
 @[direct_array_access]
 fn (mut t WildcardStemTable) rehash(new_cap int) {
 	mut old := unsafe { t.slots }
-	t.slots = mem.make_unmanaged_array[WildcardStemSlot](new_cap, new_cap)
+	$if gcboehm ? {
+		t.slots = []WildcardStemSlot{len: new_cap}
+	} $else {
+		t.slots = mem.make_unmanaged_array[WildcardStemSlot](new_cap, new_cap)
+	}
 	t.mask = u32(new_cap - 1)
 	t.grow = (new_cap * 3) >> 2
 	t.len = 0
@@ -3026,7 +3037,9 @@ fn (mut t WildcardStemTable) rehash(new_cap int) {
 			t.len++
 		}
 	}
-	mem.free_unmanaged_array(mut old)
+	$if !gcboehm ? {
+		mem.free_unmanaged_array(mut old)
+	}
 }
 
 @[direct_array_access; inline]
@@ -3110,7 +3123,9 @@ fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &C
 	} else {
 		mut stem_tbl := new_wildcard_stem_table(matched.len)
 		defer {
-			mem.free_unmanaged_array(mut stem_tbl.slots)
+			$if !gcboehm ? {
+				mem.free_unmanaged_array(mut stem_tbl.slots)
+			}
 		}
 		for file in matched {
 			ext_group, ext_len := classify_ts_js_ext(file)
