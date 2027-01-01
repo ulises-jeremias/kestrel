@@ -4069,7 +4069,7 @@ fn (mut c Checker) relate_mapped_types_slow(source mem.TypeId, target mem.TypeId
 							if sm_m := c.store.get_members(source) {
 								for si in 0 .. sm_m.props_len {
 									sp := c.store.prop_at(sm_m.props_start + si)
-									lit_k := c.store.get_string_literal_type(c.atom_text(sp.name_atom),
+									lit_k := c.store.get_string_literal_type_atom(sp.name_atom,
 										false)
 									if !c.is_type_assignable_to(lit_k, t_keys) {
 										state.error_code = 2353
@@ -7774,8 +7774,7 @@ fn (mut c Checker) relate_structured_indices_and_sigs_slow(source mem.TypeId, sd
 						continue
 					}
 				} else if is_pattern_key {
-					pname := c.atom_text(sp.name_atom)
-					lit_ty := c.store.get_string_literal_type(pname, false)
+					lit_ty := c.store.get_string_literal_type_atom(sp.name_atom, false)
 					if !c.is_type_assignable_to(lit_ty, t_ix.key_type) {
 						continue
 					}
