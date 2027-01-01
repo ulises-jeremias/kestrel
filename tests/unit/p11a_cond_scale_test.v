@@ -210,7 +210,7 @@ fn p11a_cond_dedup_worker(mut st checker.TypeStore, ck mem.TypeId, ext mem.TypeI
 	}
 	mut first := mem.TypeId(0)
 	for _ in 0 .. 16 {
-		tid := st.get_or_alloc_conditional_type(ck, ext, tt, ft, 11, 22)
+		tid := st.get_or_alloc_conditional_type(ck, ext, tt, ft, 11, 0)
 		if first == 0 {
 			first = tid
 		} else {
@@ -227,20 +227,20 @@ fn test_p11a_cond_dedup_and_isolation() {
 		mut atoms := mem.new_atom_table()
 		mut st := checker.new_type_store_sized(is_shared, atoms, 100_000)
 		c1 := st.get_or_alloc_conditional_type(st.string_type, st.number_type, st.boolean_type,
-			st.null_type, 11, 22)
+			st.null_type, 11, 0)
 		c2 := st.get_or_alloc_conditional_type(st.string_type, st.number_type, st.boolean_type,
-			st.null_type, 11, 22)
+			st.null_type, 11, 0)
 		assert c1 == c2
 
-		// Distinct root, mapper, or branch types must never collide.
+		// Distinct root, mapper, or branch types (unrooted: store_mapper=0) must never collide.
 		assert st.get_or_alloc_conditional_type(st.string_type, st.number_type, st.boolean_type,
-			st.null_type, 12, 22) != c1
+			st.null_type, 12, 0) != c1
 		assert st.get_or_alloc_conditional_type(st.string_type, st.number_type, st.boolean_type,
 			st.null_type, 11, 23) != c1
 		assert st.get_or_alloc_conditional_type(st.string_type, st.number_type, st.boolean_type,
-			st.undefined_type, 11, 22) != c1
+			st.undefined_type, 11, 0) != c1
 		assert st.get_or_alloc_conditional_type(st.boolean_type, st.number_type, st.boolean_type,
-			st.null_type, 11, 22) != c1
+			st.null_type, 11, 0) != c1
 
 		// Manually constructed conditional with alias_sym != 0 or extra flag bits must not merge.
 		alt_ex := st.type_extras.alloc_one(checker.TypeExtra{

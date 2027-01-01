@@ -73,10 +73,15 @@ fn test_wave52_relation_cache_l1_and_shared_promote() {
 	assert rc.get_l1_only(t1, t2) == .true_
 	assert rc.get(t1, t2) == .true_
 	assert rc.get_shared_only(t1, t2) == .unknown
-	// set(.false_) only writes L1 (not shared_map)
+	// set(.false_) shares clean .false_ to shared_map (since 7d618ab)
 	rc.set(t1, t3, .false_)
 	assert rc.get_l1_only(t1, t3) == .false_
-	assert rc.get_shared_only(t1, t3) == .unknown
+	assert rc.get_shared_only(t1, t3) == .false_
+	// set_l1_only(.false_) keeps .false_ local to L1 (not shared_map)
+	t4 := mem.TypeId(404)
+	rc.set_l1_only(t1, t4, .false_)
+	assert rc.get_l1_only(t1, t4) == .false_
+	assert rc.get_shared_only(t1, t4) == .unknown
 	// set(.true_) writes shared_map and promotes back on miss
 	rc.set(t2, t3, .true_)
 	assert rc.get_shared_only(t2, t3) == .true_

@@ -185,7 +185,7 @@ const v1: (string | number)[] = vals({ a: 1, b: "hi" });
 void v1;
 '
 	res := b6_check_ts(src, true, .es2015)
-	assert b6_diag_summary(src, res) == ['8:6:TS2345'], 'got ${b6_diag_summary(src, res)}'
+	assert b6_diag_summary(src, res) == ['8:6:TS2741'], 'got ${b6_diag_summary(src, res)}'
 }
 
 fn test_signature_combining_rest_parameters() {
