@@ -143,7 +143,8 @@ export const emptyRes = takeBig({});
 	res_fast := w62_check_files(files, .fast, 2, .none_)
 	assert res_st.diagnostics.len == 1
 	assert res_fast.diagnostics.len == 1
-	assert res_fast.diagnostics[0].code == 2345
+	assert res_st.diagnostics[0].code == 2740
+	assert res_fast.diagnostics[0].code == 2740
 }
 
 fn test_w62_jsx_opening_explicit_targs_and_generic_props() {

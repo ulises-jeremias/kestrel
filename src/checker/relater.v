@@ -2218,14 +2218,20 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 			}
 			return false
 		}
+		if err_code == 2741 && err_args.len == 0
+			&& (!check_err_code_2322 || code == 2322 || code == 2345) {
+			err_code = c.refine_missing_props_error_slow(err_src_ty, err_tgt_ty, err_prop_atom,
+				mut err_args)
+		}
 		has_specific_code := if check_err_code_2322 {
 			err_code != 0 && (code == 2322 || err_code in [u32(2353), 2329, 2618, 2619, 2620, 2375]
-				|| (err_code == 2741 && code == 2345))
+				|| (err_code in [u32(2739), 2740, 2741] && code == 2345))
 		} else {
 			err_code != 0
 		}
-		wrap_nested_2741 := err_code == 2741 && err_src_ty != source && err_tgt_ty != target
-		if has_specific_code && (err_code in [u32(2329), 2618, 2619, 2620] || wrap_nested_2741) {
+		wrap_nested_missing := err_code in [u32(2739), 2740, 2741] && err_src_ty != source
+			&& err_tgt_ty != target
+		if has_specific_code && (err_code in [u32(2329), 2618, 2619, 2620] || wrap_nested_missing) {
 			src_err := c.get_widened_type_for_error_reporting(source, target)
 			src_str := c.type_to_string(src_err)
 			tgt_str := c.type_to_string(target)
@@ -7630,6 +7636,140 @@ fn (c &Checker) report_prop_missing_err_slow(source mem.TypeId, target mem.TypeI
 			state.error_tgt_ty = target
 		}
 	}
+}
+
+@[noinline]
+fn (mut c Checker) refine_missing_props_error_slow(source mem.TypeId, target mem.TypeId, first_atom mem.AtomId, mut out_args []string) u32 {
+	if source == mem.nil_type_id || target == mem.nil_type_id || first_atom == mem.empty_atom_id {
+		return 2741
+	}
+	sd0 := c.store.types.get_unchecked(u32(source))
+	td0 := c.store.types.get_unchecked(u32(target))
+	sd_kind := sd0.kind
+	sd_flags := sd0.flags
+	sd_obj_flags := sd0.object_flags
+	td_kind := td0.kind
+	td_flags := td0.flags
+	td_obj_flags := td0.object_flags
+	if (sd_flags & tf_union) != 0 || sd_kind == .union || (td_flags & tf_union) != 0
+		|| td_kind == .union {
+		return 2741
+	}
+	mut tm := unsafe { &ResolvedMembers(nil) }
+	if existing_tm := c.store.get_members(target) {
+		tm = existing_tm
+	} else if td_kind in [.interface, .type_reference]
+		|| (td_kind == .object && (td_obj_flags & of_instantiated) != 0) {
+		tm = c.resolve_structured_type_members(target)
+	}
+	if isnil(tm) || tm.props_len <= 1 {
+		return 2741
+	}
+	tm_props_start := tm.props_start
+	tm_props_len := tm.props_len
+	mut sm := unsafe { &ResolvedMembers(nil) }
+	mut use_lazy_src := false
+	if existing_sm := c.store.get_members(source) {
+		sm = existing_sm
+	} else if sd_kind in [.interface, .type_reference]
+		|| (sd_kind == .object && (sd_obj_flags & of_instantiated) != 0) {
+		use_lazy_src = true
+	} else {
+		return 2741
+	}
+	sm_has_fn_apparent := !isnil(sm) && (sm.call_sigs_len > 0 || sm.ctor_sigs_len > 0)
+		&& c.function_sym_gid != nil_global_symbol_id
+	if c.global_object_ty == mem.nil_type_id && (sd_flags & tf_object) != 0 {
+		_ = c.has_global_object_prop_candidate(mem.empty_atom_id)
+	}
+	mut fn_rm_loaded := false
+	mut fn_rm := unsafe { &ResolvedMembers(nil) }
+	mut missing_names := []string{cap: 5}
+	mut count := 0
+	mut saw_first := false
+	for ti in 0 .. tm_props_len {
+		tp := c.store.prop_at(tm_props_start + ti)
+		if tp.is_optional() || c.is_static_private_id_prop(tp) {
+			continue
+		}
+		if tp.name_atom == first_atom {
+			saw_first = true
+			count++
+			if missing_names.len < 5 {
+				missing_names << c.atom_text(tp.name_atom)
+			}
+			continue
+		}
+		mut found_sp := false
+		if use_lazy_src {
+			lres := c.try_get_property_of_type_lazy(source, tp.name_atom)
+			if lres.status == .fallback {
+				unsafe {
+					missing_names.free()
+				}
+				return 2741
+			}
+			found_sp = lres.status == .found
+		} else {
+			sm_cur := c.store.get_members(source) or {
+				unsafe {
+					missing_names.free()
+				}
+				return 2741
+			}
+			if _ := c.store.find_property_in_members(sm_cur, tp.name_atom) {
+				found_sp = true
+			}
+			if !found_sp && sm_has_fn_apparent {
+				if _ := c.relate_structured_fn_apparent_prop_slow(source, tp.name_atom,
+					mut &fn_rm_loaded, mut &fn_rm) {
+					found_sp = true
+				}
+			}
+		}
+		if !found_sp && (sd_flags & tf_object) != 0
+			&& c.has_global_object_prop_candidate(tp.name_atom) {
+			if _ := c.get_global_object_property(tp.name_atom) {
+				if c.global_object_ty != source {
+					found_sp = true
+				}
+			}
+		}
+		if !found_sp {
+			count++
+			if missing_names.len < 5 {
+				missing_names << c.atom_text(tp.name_atom)
+			}
+		}
+	}
+	if !saw_first || count <= 1 {
+		unsafe {
+			missing_names.free()
+		}
+		return 2741
+	}
+	src_err := c.get_widened_type_for_error_reporting(source, target)
+	src_str := c.type_to_string(src_err)
+	tgt_str := c.type_to_string(target)
+	if count > 5 {
+		joined := missing_names[..4].join(', ')
+		unsafe {
+			missing_names.free()
+		}
+		out_args << src_str
+		out_args << tgt_str
+		out_args << joined
+		out_args << '${count - 4}'
+		return 2740
+	}
+	joined := missing_names.join(', ')
+	unsafe {
+		missing_names.free()
+	}
+	out_args << src_str
+	out_args << tgt_str
+	out_args << joined
+	return 2739
 }
 
 @[noinline]
