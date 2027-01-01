@@ -68,7 +68,7 @@ fn w2_strict_opts() tsmod.CompilerOptions {
 }
 
 fn test_w2_constants_and_num_atoms() {
-	assert checker.worker_long_cmp_slots == 2048
+	assert checker.worker_long_cmp_slots == 16384
 	assert checker.worker_alias_inst_l1_slots == 4096
 	assert checker.worker_resolved_idx_l1_slots == 4096
 	assert checker.worker_dist_memo_slots == 4096

@@ -302,17 +302,42 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 	mut res_gid := nil_global_symbol_id
 	if k == .identifier {
 		if id_atom != mem.empty_atom_id {
-			if is_global_only_id {
-				if no_local_syms || !c.bf_has_mod_decls_fast(unsafe { c.worker_ring() }) {
-					res_gid = c.resolve_global_name_atom(id_atom, leaf_meaning)
-				} else {
-					res_gid = c.resolve_in_enclosing_modules(node, id_atom, leaf_meaning)
+			if is_global_only_id || bf_bloom_checked {
+				if !is_global_only_id {
+					// bf_bloom_checked implies !no_local_syms and c.cur_nr already synced to c.bf.
+					mut local_sym := c.cur_nr.resolve_atom(node, id_atom, leaf_meaning)
+					if local_sym == mem.nil_symbol_id
+						&& _unlikely_(c.sf.is_js() && node != mem.nil_node_id
+							&& c.is_inside_jsdoc_node(node)) {
+						local_sym = c.cur_nr.resolve_atom(c.sf.root, id_atom, leaf_meaning)
+					}
+					if local_sym != mem.nil_symbol_id {
+						gid := c.current_global_id(local_sym)
+						if gid != nil_global_symbol_id {
+							if (c.env.symbol_flags(gid) & binder.sym_alias) != 0
+								&& (leaf_meaning & ~binder.sym_alias) != 0 {
+								target := c.resolve_alias(gid)
+								if target != nil_global_symbol_id && target != gid
+									&& (c.env.symbol_flags(target) & binder.sym_alias) == 0
+									&& (c.env.symbol_flags(target) & (leaf_meaning & ~binder.sym_alias)) == 0 {
+									// Value-only / non-type alias does not shadow outer/global type meaning.
+								} else {
+									res_gid = gid
+								}
+							} else {
+								res_gid = gid
+							}
+						}
+					}
+				}
+				if res_gid == nil_global_symbol_id {
+					if !no_local_syms && c.bf_has_mod_decls_fast(unsafe { c.worker_ring() }) {
+						res_gid = c.resolve_in_enclosing_modules(node, id_atom, leaf_meaning)
+					}
 					if res_gid == nil_global_symbol_id {
 						res_gid = c.resolve_global_name_atom(id_atom, leaf_meaning)
 					}
 				}
-			} else if bf_bloom_checked {
-				res_gid = c.resolve_name_atom_checked(node, id_atom, leaf_meaning, false)
 			} else {
 				res_gid = c.resolve_name_atom(node, id_atom, leaf_meaning)
 			}
@@ -8516,24 +8541,27 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 	mut wc := unsafe { &WorkerShadowCache(nil) }
 	mut lkey := u64(0)
 	mut lidx := 0
-	if c.worker_id >= 0 && c.worker_id < 64 {
-		lkey = (u64(u32(lo_id)) << 32) | u64(u32(hi_id))
-		lidx = int(((lkey * u64(0x9e37_79b9_7f4a_7c15)) >> 50) & u64(worker_long_cmp_slots - 2))
+	can_slot := c.worker_id >= 0 && c.worker_id < 64 && u32(hi_id) < 0x8000_0000
+	if can_slot {
+		lkey = (u64(u32(lo_id)) << 31) | u64(u32(hi_id))
+		lidx = int(((lkey * u64(0x9e37_79b9_7f4a_7c15)) >> worker_long_cmp_shift) & u64(worker_long_cmp_slots - 2))
 		wc = unsafe { c.store.get_worker_cycle_cache(c.worker_id) }
 		if !isnil(wc) {
-			if wc.long_cmp_keys[lidx] == lkey && wc.long_cmp_vals[lidx] != 0 {
-				cached := int(wc.long_cmp_vals[lidx]) - 2
+			e0 := wc.long_cmp[lidx]
+			if (e0 & long_cmp_key_mask) == lkey {
+				cached := int(e0 >> 62) - 2
 				return if swapped { -cached } else { cached }
 			}
-			if wc.long_cmp_keys[lidx + 1] == lkey && wc.long_cmp_vals[lidx + 1] != 0 {
-				cached := int(wc.long_cmp_vals[lidx + 1]) - 2
+			e1 := wc.long_cmp[lidx + 1]
+			if (e1 & long_cmp_key_mask) == lkey {
+				cached := int(e1 >> 62) - 2
 				return if swapped { -cached } else { cached }
 			}
 		}
 	}
 	mut steps := 0
 	res := c.union_cmp_struct_slow_counted(lo_id, hi_id, 0, mut &steps)
-	if steps > 1 && c.worker_id >= 0 && c.worker_id < 64 {
+	if steps > 1 && can_slot {
 		ta := c.store.get(lo_id)
 		can_cache := ta.kind in [.union, .intersection, .tuple, .conditional, .object]
 			|| (ta.kind == .type_reference && ta.scalar1 >= 1)
@@ -8545,17 +8573,16 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 				}
 			}
 			if !isnil(wc) {
-				dst_idx := if wc.long_cmp_keys[lidx] == 0 {
+				dst_idx := if wc.long_cmp[lidx] == 0 {
 					lidx
-				} else if wc.long_cmp_keys[lidx + 1] == 0 {
+				} else if wc.long_cmp[lidx + 1] == 0 {
 					lidx + 1
 				} else if ((lkey >> 16) & 1) == 0 {
 					lidx
 				} else {
 					lidx + 1
 				}
-				wc.long_cmp_keys[dst_idx] = lkey
-				wc.long_cmp_vals[dst_idx] = i8(res + 2)
+				wc.long_cmp[dst_idx] = (u64(u32(res + 2)) << 62) | lkey
 			}
 		}
 	}
