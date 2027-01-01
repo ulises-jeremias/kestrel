@@ -194,6 +194,14 @@ mut:
 
 const rel_pure_l1_slots = 16384
 const rel_pure_l1_bucket_mask = u64((rel_pure_l1_slots >> 1) - 1)
+const rel_limit_cache_slots = 128
+
+struct RelLimitSlot {
+mut:
+	key  u64
+	gen  u32
+	meta u32 // bits 0..2: kind, bit 3: err_mode, bits 4..31: def_cycle_seq & 0x0fff_ffff
+}
 
 struct RelPureL1Slot {
 mut:
@@ -208,6 +216,7 @@ mut:
 	large_unions           &LargeUnionLitEntry     = unsafe { nil }
 	base_heritages         &InferBaseHeritageEntry = unsafe { nil }
 	pure_l1                &RelPureL1Slot          = unsafe { nil }
+	limit_cache            &RelLimitSlot           = unsafe { nil }
 	infer_memo             &WorkerInferMemo        = unsafe { nil }
 	global_obj_bloom       u64
 	global_obj_bloom_ready bool
@@ -336,6 +345,10 @@ fn (mut rc RelationCache) free_worker_rel_arenas() {
 		if !isnil(rc.worker_rel_arenas.pure_l1) {
 			mem.free_noscan(rc.worker_rel_arenas.pure_l1)
 			rc.worker_rel_arenas.pure_l1 = unsafe { nil }
+		}
+		if !isnil(rc.worker_rel_arenas.limit_cache) {
+			mem.free_noscan(rc.worker_rel_arenas.limit_cache)
+			rc.worker_rel_arenas.limit_cache = unsafe { nil }
 		}
 		if !isnil(rc.worker_rel_arenas.infer_memo) {
 			free_worker_infer_memo(rc.worker_rel_arenas.infer_memo)
@@ -1414,7 +1427,6 @@ fn (mut s RelationState) reset_maybe_stack(maybe_start int, mark_succeeded bool,
 					c.relations[cache_idx].set_l1_only(ms, mt, .true_)
 				}
 				c.rel_write_count++
-				s.relation_count--
 			}
 		}
 	}
@@ -2022,9 +2034,88 @@ fn (mut c Checker) push_prop_error_chain(prop_atom mem.AtomId, s_prop_ty mem.Typ
 	})
 }
 
+@[direct_array_access; noinline]
+fn (mut c Checker) rel_limit_record(source mem.TypeId, target mem.TypeId, kind RelationKind, err_mode bool) {
+	if c.in_variance_probe || c.resolving_members.count() > 0
+		|| c.resolving_declared_symbols.count() > 0 || c.rules.file_gen == 0
+		|| c.relations.len == 0 {
+		return
+	}
+	mut wa := c.relations[0].ensure_worker_rel_arenas_ptr()
+	if isnil(wa.limit_cache) {
+		wa.limit_cache = mem.alloc_noscan_array[RelLimitSlot](rel_limit_cache_slots)
+	}
+	k := (u64(u32(source)) << 32) | u64(u32(target))
+	gen := c.rules.file_gen
+	kind_u := u32(kind) & 7
+	dseq_u := (c.def_cycle_seq & 0x0fff_ffff) << 4
+	meta := dseq_u | (if err_mode { u32(8) } else { u32(0) }) | kind_u
+	h := fast_mix64(k ^ (u64(kind_u) * u64(0x9e37_79b9_7f4a_7c15)))
+	idx := int(h & u64(rel_limit_cache_slots - 1))
+	for step in 0 .. 4 {
+		i := (idx + step) & (rel_limit_cache_slots - 1)
+		mut slot := unsafe { &wa.limit_cache[i] }
+		if slot.gen == gen && slot.key == k && (slot.meta & 7) == kind_u {
+			// Keep err_mode=false (stronger: probe hit limit) over err_mode=true.
+			if (slot.meta & 8) == 0 && err_mode {
+				return
+			}
+			slot.meta = meta
+			c.rules.saw_rel_limit = true
+			return
+		}
+		if slot.gen != gen {
+			slot.key = k
+			slot.gen = gen
+			slot.meta = meta
+			c.rules.saw_rel_limit = true
+			return
+		}
+	}
+	mut slot := unsafe { &wa.limit_cache[idx] }
+	slot.key = k
+	slot.gen = gen
+	slot.meta = meta
+	c.rules.saw_rel_limit = true
+}
+
+@[direct_array_access; noinline]
+fn (c &Checker) rel_limit_hit(source mem.TypeId, target mem.TypeId, kind RelationKind, err_mode bool) bool {
+	if c.in_variance_probe || c.resolving_members.count() > 0
+		|| c.resolving_declared_symbols.count() > 0 || c.relations.len == 0 {
+		return false
+	}
+	wa := c.relations[0].worker_rel_arenas
+	if isnil(wa) || isnil(wa.limit_cache) {
+		return false
+	}
+	k := (u64(u32(source)) << 32) | u64(u32(target))
+	gen := c.rules.file_gen
+	kind_u := u32(kind) & 7
+	dseq_u := (c.def_cycle_seq & 0x0fff_ffff) << 4
+	h := fast_mix64(k ^ (u64(kind_u) * u64(0x9e37_79b9_7f4a_7c15)))
+	idx := int(h & u64(rel_limit_cache_slots - 1))
+	for step in 0 .. 4 {
+		i := (idx + step) & (rel_limit_cache_slots - 1)
+		slot := unsafe { &wa.limit_cache[i] }
+		if slot.gen == gen && slot.key == k && (slot.meta & 7) == kind_u
+			&& (slot.meta & 0xffff_fff0) == dseq_u {
+			if err_mode || (slot.meta & 8) == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 @[noinline]
 fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.TypeId, kind RelationKind, error_node mem.NodeId, code u32, check_err_code_2322 bool) bool {
 	if error_node == mem.nil_node_id || !c.can_emit_diag() {
+		return false
+	}
+	if _unlikely_(c.rules.saw_rel_limit && c.rel_limit_hit(source, target, kind, true)) {
+		c.rules.note_limit()
+		c.error_at_node(error_node, 2859, c.type_to_string(source), c.type_to_string(target))
 		return false
 	}
 	sd_u := c.store.types.get_unchecked(u32(source))
@@ -2102,6 +2193,7 @@ fn (mut c Checker) report_relation_error_slow(source mem.TypeId, target mem.Type
 		}
 	}
 	if state_hit_limit {
+		c.rel_limit_record(source, target, kind, true)
 		c.rules.note_limit()
 		c.error_at_node(error_node, 2859, c.type_to_string(source), c.type_to_string(target))
 		return false
@@ -2318,6 +2410,13 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 				code, true)
 		}
 	}
+	if _unlikely_(c.rules.saw_rel_limit && c.rel_limit_hit(source, target, .assignable, false)) {
+		c.rules.note_limit()
+		if error_node != mem.nil_node_id {
+			c.error_at_node(error_node, 2859, c.type_to_string(source), c.type_to_string(target))
+		}
+		return false
+	}
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
 	dseq0 := c.def_cycle_seq
@@ -2344,6 +2443,7 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 			.assignable, mem.nil_node_id, use_direct_slow)
 	}
 	if _unlikely_(fast_hit_limit) {
+		c.rel_limit_record(source, target, .assignable, false)
 		c.rules.note_limit()
 		if error_node != mem.nil_node_id {
 			c.error_at_node(error_node, 2859, c.type_to_string(source), c.type_to_string(target))
@@ -2717,6 +2817,19 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			}
 		}
 	}
+	if _unlikely_(c.rules.saw_rel_limit && c.rel_limit_hit(source, target, kind, false)) {
+		c.rules.note_limit()
+		if report_errors && error_node != mem.nil_node_id {
+			c.error_at_node(error_node, 2859, c.type_to_string(source), c.type_to_string(target))
+		}
+		$if kestrel_prof ? {
+			if mut pw := prof_worker(c.worker_id) {
+				pw.rel_ns += prof_now_ns() - prof_rel_t0
+			}
+		}
+		_ = prof_rel_t0
+		return false
+	}
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
 	dseq0 := c.def_cycle_seq
@@ -2743,6 +2856,7 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 			mem.nil_node_id, use_direct_slow)
 	}
 	if _unlikely_(fast_hit_limit) {
+		c.rel_limit_record(source, target, kind, false)
 		c.rules.note_limit()
 		if report_errors && error_node != mem.nil_node_id {
 			c.error_at_node(error_node, 2859, c.type_to_string(source), c.type_to_string(target))
@@ -2831,11 +2945,17 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 
 	if _likely_(!has_ov && state.override_count == 0)
 		&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
-		if _unlikely_(state.fail_count > 0 && state.error_node == mem.nil_node_id
+		if _unlikely_(state.fail_count > 0
+			&& (state.error_node == mem.nil_node_id || state.error_code != 0 || state.error_chain.len > 0 || state.depth >= 8)
 			&& (u32(source) | u32(target)) < u32(0x8000_0000)) {
 			if state.has_fail_key_slow(source, target, state.skip_weak_and_excess) {
 				return .false_
 			}
+		}
+		if _unlikely_(c.rules.saw_rel_limit && !state.skip_weak_and_excess
+			&& c.rel_limit_hit(source, target, state.kind, state.error_node != mem.nil_node_id)) {
+			state.hit_limit = true
+			return .false_
 		}
 	}
 
@@ -2991,7 +3111,6 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 					if (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0 {
 						c.relations[cache_idx].set_cond(source, target, .true_, allow_share)
 						c.rel_write_count++
-						state.relation_count--
 					}
 					unsafe {
 						state.maybe_keys.len = maybe_start
@@ -3031,7 +3150,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			}
 		}
 		if !state.hit_limit && !had_cutoff && !had_sig_cyc && !c.in_variance_probe
-			&& !has_ov && state.override_count == 0 && state.error_node == mem.nil_node_id
+			&& !has_ov && state.override_count == 0
 			&& exp0 == 0 && us0 == 0
 			&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
 			&& c.rules.cycle_seq == cyc0 && c.rules.limit_seq == lim0
@@ -3040,7 +3159,6 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			&& (u32(source) | u32(target)) < u32(0x8000_0000) {
 			state.add_fail_key_slow(source, target, skip_we0)
 		}
-		state.relation_count--
 		if _likely_(state.maybe_set.count() == 0) {
 			unsafe {
 				state.maybe_keys.len = maybe_start
