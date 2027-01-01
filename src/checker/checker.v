@@ -476,6 +476,11 @@ pub mut:
 	sig_inst_l1_mask      u64
 	res_sym_l1            &ResSymL1Slot = unsafe { nil }
 	res_sym_l1_mask       u64
+	st_cur_sym            &u32                = unsafe { nil }
+	st_cur_sym_cap        u32
+	st_cur_sym_len        u32
+	st_cur_sym_sf         &ast.SourceFileData = unsafe { nil }
+	st_cur_sym_file       int                 = -2
 	decl_cont_cache       [256]DeclContCacheEntry
 	err_text_cache        binder.ErrorTextCache
 	flow_alias_bloom      [4]u64
@@ -858,6 +863,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		c.sig_inst_l1_mask = if use_l1 { u64(sig_cap - 1) } else { 0 }
 		c.res_sym_l1 = res_sym_l1_ptr
 		c.res_sym_l1_mask = if use_res_sym_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
+		c.st_cur_sym_file = -2
 	} $else {
 		c = &Checker{
 			worker_id:              worker_id
@@ -881,6 +887,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 			sig_inst_l1_mask:       if use_l1 { u64(sig_cap - 1) } else { 0 }
 			res_sym_l1:             res_sym_l1_ptr
 			res_sym_l1_mask:        if use_res_sym_l1 { u64(res_sym_l1_cap - 1) } else { 0 }
+			st_cur_sym_file:        -2
 		}
 	}
 	c.init_builtin_atoms(env)
@@ -996,6 +1003,14 @@ pub fn (mut c Checker) free() {
 		if !isnil(c.res_sym_l1) {
 			mem.free_noscan(c.res_sym_l1)
 			c.res_sym_l1 = unsafe { nil }
+		}
+		if !isnil(c.st_cur_sym) {
+			mem.free_noscan(c.st_cur_sym)
+			c.st_cur_sym = unsafe { nil }
+			c.st_cur_sym_cap = 0
+			c.st_cur_sym_len = 0
+			c.st_cur_sym_sf = unsafe { nil }
+			c.st_cur_sym_file = -2
 		}
 		if !isnil(c.disc_type_cache) {
 			mem.free_noscan(c.disc_type_cache)
@@ -1334,9 +1349,65 @@ fn (mut c Checker) ensure_cond_eval_l1() &CondEvalL1Slot {
 	return c.cond_eval_l1
 }
 
+const st_cur_sym_max_nodes = u32(1_048_576)
+const st_cur_sym_shrink_cap = u32(65_536)
+
+@[inline]
+fn (mut c Checker) reset_st_cur_sym() {
+	c.st_cur_sym_sf = unsafe { nil }
+	c.st_cur_sym_file = -2
+	c.st_cur_sym_len = 0
+}
+
+@[direct_array_access; inline]
+fn st_node_dense_idx(sf &ast.SourceFileData, node mem.NodeId) u32 {
+	if node == mem.nil_node_id || u32(node) >= 0x1000_0000
+		|| u32(node) + 5 >= u32(sf.tree.pool.words.len) {
+		return 0
+	}
+	return unsafe { (&u32(sf.tree.pool.words.data))[u32(node) + 5] }
+}
+
+@[noinline]
+fn (mut c Checker) prepare_st_cur_sym() bool {
+	if c.store.shared || isnil(c.sf) || c.sf.is_declaration_file
+		|| c.checking_file_idx < 0 || c.file_idx != c.checking_file_idx {
+		return false
+	}
+	need := c.sf.tree.next_id
+	if need <= 1 || need > st_cur_sym_max_nodes {
+		c.reset_st_cur_sym()
+		return false
+	}
+	if isnil(c.st_cur_sym) || c.st_cur_sym_cap < need
+		|| (c.st_cur_sym_cap > st_cur_sym_shrink_cap && need <= (st_cur_sym_shrink_cap >> 1)) {
+		mut new_cap := u32(1024)
+		for new_cap < need {
+			new_cap <<= 1
+		}
+		if new_cap > st_cur_sym_max_nodes {
+			new_cap = st_cur_sym_max_nodes
+		}
+		if !isnil(c.st_cur_sym) {
+			mem.free_noscan(c.st_cur_sym)
+		}
+		c.st_cur_sym = mem.alloc_noscan_array[u32](int(new_cap))
+		c.st_cur_sym_cap = new_cap
+	} else {
+		unsafe {
+			C.memset(c.st_cur_sym, 0, uint(need) * sizeof(u32))
+		}
+	}
+	c.st_cur_sym_len = need
+	c.st_cur_sym_sf = c.sf
+	c.st_cur_sym_file = c.checking_file_idx
+	return true
+}
+
 fn (mut c Checker) reset_per_file_caches() {
 	c.ts2589_nil_count = 0
 	c.last_inst_mapper = nil_mapper_id
+	c.reset_st_cur_sym()
 	shared_mode := c.store.shared
 	if c.flow_ref_cache.count() > 0 {
 		big_fr := c.flow_ref_cache.count() > if shared_mode { u64(65536) } else { u64(16384) }
@@ -1695,6 +1766,9 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 	c.file_idx = file_idx
 	prev_checking := c.checking_file_idx
 	c.checking_file_idx = file_idx
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.file_diagnostics = []diag.Diagnostic{}
 	c.rules.reset_for_file()
 	if prev_checking < 0 && c.flow_depth == 0 {
@@ -1703,12 +1777,18 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 
 	// Skip JS files unless allowJs + (checkJs or @ts-check)
 	if c.sf.is_js() && !c.should_check_js_file(c.sf) {
+		if prev_checking != file_idx {
+			c.reset_st_cur_sym()
+		}
 		c.checking_file_idx = prev_checking
 		c.stats.files_checked++
 		c.stats.check_time_ns += u64(time.ticks() - t0) * 1_000_000
 		return empty_checker_diags
 	}
 	if c.sf.script_kind == .json || c.should_skip_file_diagnostics(c.sf) {
+		if prev_checking != file_idx {
+			c.reset_st_cur_sym()
+		}
 		c.checking_file_idx = prev_checking
 		c.stats.files_checked++
 		c.stats.check_time_ns += u64(time.ticks() - t0) * 1_000_000
@@ -1850,6 +1930,9 @@ pub fn (mut c Checker) check_source_file_with_tracker(file_idx int, worker_id in
 		}
 	}
 	c.file_diagnostics = []diag.Diagnostic{}
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.checking_file_idx = prev_checking
 	if c.local_inst_count > 0 {
 		if c.store.shared {
@@ -1940,6 +2023,9 @@ pub fn (mut c Checker) check_source_file_stolen_part(part StolenPart, tracker &F
 	prev_part_end := c.part_end_pos
 	c.deferred_check_items = c.take_deferred_buf()
 	c.checking_file_idx = file_idx
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.part_tracker = unsafe { tracker }
 	c.in_return_expr = false
 	c.active_deferred_node = mem.nil_node_id
@@ -2003,6 +2089,9 @@ pub fn (mut c Checker) check_source_file_stolen_part(part StolenPart, tracker &F
 	c.in_return_expr = prev_in_ret_expr
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.checking_file_idx = prev_checking
 	c.ts2589_nil_count = prev_ts2589
 	c.top_inst_start = prev_top_inst
@@ -2045,6 +2134,9 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 	prev_is_part := c.is_part_worker
 	c.deferred_check_items = c.take_deferred_buf()
 	c.checking_file_idx = file_idx
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.part_tracker = unsafe { tracker }
 	c.in_return_expr = false
 	c.active_deferred_node = mem.nil_node_id
@@ -2093,6 +2185,9 @@ pub fn (mut c Checker) check_source_file_stolen(file_idx int, mut slot ActivePar
 	c.in_return_expr = prev_in_ret_expr
 	c.deferred_check_active = prev_def_active
 	c.part_tracker = prev_tracker
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.checking_file_idx = prev_checking
 	c.ts2589_nil_count = prev_ts2589
 	c.top_inst_start = prev_top_inst
@@ -2122,6 +2217,9 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 	c.file_idx = file_idx
 	prev_checking := c.checking_file_idx
 	c.checking_file_idx = file_idx
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	prev_part := c.is_part_worker
 	prev_sup := c.suppress_errors
 	prev_def_active := c.deferred_check_active
@@ -2154,6 +2252,9 @@ pub fn (mut c Checker) check_source_file_range(file_idx int, start_pos i32, end_
 	c.is_part_worker = prev_part
 	c.suppress_errors = prev_sup
 	c.deferred_check_active = prev_def_active
+	if prev_checking != file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.checking_file_idx = prev_checking
 }
 
@@ -4484,6 +4585,9 @@ pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, track
 	c.deferred_check_items = c.take_deferred_buf()
 	c.file_idx = cjob.file_idx
 	c.checking_file_idx = cjob.file_idx
+	if prev_checking != cjob.file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.sf = c.env.files[cjob.file_idx]
 	c.bf = c.env.bound_files[cjob.file_idx]
 	c.sync_cur_nr_fast()
@@ -4543,6 +4647,9 @@ pub fn (mut c Checker) check_class_members_stolen(mut cjob StolenClassJob, track
 	c.sf = prev_sf
 	c.bf = prev_bf
 	c.file_idx = prev_file
+	if prev_checking != cjob.file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.checking_file_idx = prev_checking
 	c.sync_cur_nr_fast()
 }
@@ -4660,6 +4767,9 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 	c.deferred_check_items = c.take_deferred_buf()
 	c.file_idx = djob.file_idx
 	c.checking_file_idx = djob.file_idx
+	if prev_checking != djob.file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.sf = c.env.files[djob.file_idx]
 	c.bf = c.env.bound_files[djob.file_idx]
 	c.sync_cur_nr_fast()
@@ -4706,6 +4816,9 @@ pub fn (mut c Checker) check_deferred_nodes_stolen(mut djob StolenDeferredJob, t
 	c.sf = prev_sf
 	c.bf = prev_bf
 	c.file_idx = prev_file
+	if prev_checking != djob.file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.checking_file_idx = prev_checking
 	c.sync_cur_nr_fast()
 }
@@ -4800,6 +4913,9 @@ pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker
 	c.deferred_check_items = c.take_deferred_buf()
 	c.file_idx = bjob.file_idx
 	c.checking_file_idx = bjob.file_idx
+	if prev_checking != bjob.file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.sf = c.env.files[bjob.file_idx]
 	c.bf = c.env.bound_files[bjob.file_idx]
 	c.sync_cur_nr_fast()
@@ -4872,6 +4988,9 @@ pub fn (mut c Checker) check_block_stmts_stolen(mut bjob StolenBlockJob, tracker
 	c.sf = prev_sf
 	c.bf = prev_bf
 	c.file_idx = prev_file
+	if prev_checking != bjob.file_idx {
+		c.reset_st_cur_sym()
+	}
 	c.checking_file_idx = prev_checking
 	c.sync_cur_nr_fast()
 }
@@ -8560,6 +8679,16 @@ fn (mut c Checker) resolve_unused_ident_ref(node mem.NodeId, atom mem.AtomId, me
 					return
 				}
 			} else if cached := c.res_sym_l2_get(rkey) {
+				if cached > 1 {
+					c.mark_unused_sym_used(GlobalSymbolId(cached - 1), mut st)
+					return
+				}
+			}
+		} else if pref_tag == 1 && c.checking_file_idx >= 0 && c.file_idx == c.checking_file_idx
+			&& voidptr(c.st_cur_sym_sf) == voidptr(c.sf) && c.st_cur_sym_file == c.checking_file_idx {
+			dnid := st_node_dense_idx(c.sf, node)
+			if dnid > 0 && dnid < c.st_cur_sym_len {
+				cached := unsafe { c.st_cur_sym[dnid] }
 				if cached > 1 {
 					c.mark_unused_sym_used(GlobalSymbolId(cached - 1), mut st)
 					return

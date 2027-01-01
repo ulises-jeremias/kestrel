@@ -150,7 +150,18 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 		u64(0)
 	}
 	if _unlikely_(!c.store.shared) {
-		return c.resolve_symbol_with_meaning_nonshared(node, leaf_meaning, ns_meaning, rkey)
+		if mtag == 1 && c.file_idx == c.checking_file_idx && c.st_cur_sym_file == c.checking_file_idx
+			&& voidptr(c.st_cur_sym_sf) == voidptr(c.sf) {
+			dnid := st_node_dense_idx(c.sf, node)
+			if dnid > 0 && dnid < c.st_cur_sym_len {
+				cached := unsafe { c.st_cur_sym[dnid] }
+				if cached != 0 {
+					return GlobalSymbolId(cached - 1)
+				}
+			}
+		}
+		return c.resolve_symbol_with_meaning_nonshared(node, leaf_meaning, ns_meaning,
+			rkey, mtag)
 	}
 	if rkey != 0 {
 		if cached := c.res_sym_l1_get(rkey) {
@@ -161,8 +172,29 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) resolve_symbol_with_meaning_nonshared(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags, rkey u64) GlobalSymbolId {
-	if rkey != 0 {
+fn (mut c Checker) resolve_symbol_with_meaning_nonshared(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags, rkey u64, mtag u64) GlobalSymbolId {
+	mut dnid := u32(0)
+	mut use_cur_sym := mtag == 1 && !c.sf.is_declaration_file
+		&& c.checking_file_idx >= 0 && c.file_idx == c.checking_file_idx
+	if use_cur_sym {
+		dnid = st_node_dense_idx(c.sf, node)
+		if dnid == 0 || dnid >= st_cur_sym_max_nodes {
+			use_cur_sym = false
+		} else if voidptr(c.st_cur_sym_sf) == voidptr(c.sf)
+			&& c.st_cur_sym_file == c.checking_file_idx {
+			if dnid < c.st_cur_sym_len {
+				cached := unsafe { c.st_cur_sym[dnid] }
+				if cached != 0 {
+					return GlobalSymbolId(cached - 1)
+				}
+			} else {
+				use_cur_sym = false
+			}
+		} else {
+			use_cur_sym = c.prepare_st_cur_sym() && dnid < c.st_cur_sym_len
+		}
+	}
+	if !use_cur_sym && rkey != 0 {
 		if cached := c.store.resolved_sym_cache.get(rkey) {
 			return GlobalSymbolId(cached - 1)
 		}
@@ -179,7 +211,14 @@ fn (mut c Checker) resolve_symbol_with_meaning_nonshared(node mem.NodeId, leaf_m
 	} else {
 		c.resolve_qualified_or_prop_symbol(node, k, leaf_meaning, ns_meaning)
 	}
-	if rkey != 0 {
+	if use_cur_sym {
+		if voidptr(c.st_cur_sym_sf) == voidptr(c.sf) && c.st_cur_sym_file == c.checking_file_idx
+			&& dnid > 0 && dnid < c.st_cur_sym_len {
+			unsafe {
+				c.st_cur_sym[dnid] = u32(res_gid) + 1
+			}
+		}
+	} else if rkey != 0 {
 		c.store.resolved_sym_cache.set(rkey, u32(res_gid) + 1)
 	}
 	return res_gid
@@ -8366,7 +8405,7 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 	}
 	mut steps := 0
 	res := c.union_cmp_struct_slow_counted(lo_id, hi_id, 0, mut &steps)
-	if steps > 4 && can_cache && c.worker_id >= 0 && c.worker_id < 64 {
+	if steps > 1 && can_cache && c.worker_id >= 0 && c.worker_id < 64 {
 		if isnil(wc) {
 			mut st := unsafe { c.store }
 			wc = st.ensure_worker_shadow_cache(c.worker_id) or {
