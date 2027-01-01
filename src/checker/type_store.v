@@ -3183,13 +3183,27 @@ pub fn new_type_store(shared bool, atoms &mem.AtomTable) &TypeStore {
 	return new_type_store_sized(shared, atoms, 0)
 }
 
+@[inline]
+fn slab_advise_nohuge(ptr voidptr, bytes u64, enabled bool) {
+	$if linux && !freestanding && !syscalls {
+		if enabled && !isnil(ptr) && bytes > 0 {
+			unsafe {
+				_ = C.madvise(ptr, uint(bytes), C.MADV_NOHUGEPAGE)
+			}
+		}
+	}
+}
+
 @[noinline]
-fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_big u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_sm u64, types_batch u32, thp_active u64, no_mprotect bool, use_thp bool, use_populate bool) {
+fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_big u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_sm u64, types_batch u32, thp_active u64, no_mprotect bool, use_thp bool, use_thp_sec bool, use_populate bool) {
+	nh_sparse := no_mprotect && use_thp
+	nh_sec := nh_sparse && !use_thp_sec
 	st.types = new_flat_slab_arena_thp_batched[TypeData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_types), types_batch, true, res_types, init_active, step_active,
 		thp_active, no_mprotect, use_thp, use_populate)
 	st.type_extras = new_flat_slab_arena_init[TypeExtra](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.type_extras.base, res_sm, nh_sparse)
 	st.signatures = new_flat_slab_arena_thp_batched[SignatureData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_big), 16, true, res_big, init_active, step_active, thp_active,
 		no_mprotect, use_thp, use_populate)
@@ -3198,10 +3212,13 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 		use_thp, use_populate)
 	st.sig_lists = new_flat_slab_arena_batched[u32](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), 16, false, res_med, init_active, step_active, no_mprotect)
+	slab_advise_nohuge(st.sig_lists.base, res_med, nh_sparse)
 	st.tuple_elems = new_flat_slab_arena_init[TupleElementInfo](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_big, no_mprotect)
+	slab_advise_nohuge(st.tuple_elems.base, res_med, nh_sparse)
 	st.sig_params = new_flat_slab_arena_init[SignatureParam](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_big, no_mprotect)
+	slab_advise_nohuge(st.sig_params.base, res_med, nh_sec)
 	props_batch := if types_batch >= 256 {
 		u32(256)
 	} else if types_batch >= 64 {
@@ -3214,62 +3231,88 @@ fn init_type_store_slabs_primary(mut st TypeStore, shared bool, arena_base voidp
 		thp_active, no_mprotect, use_thp, use_populate)
 	st.prop_extras = new_flat_slab_arena_init[PropWriteExtra](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.prop_extras.base, res_sm, nh_sparse)
 	st.prop_map_bufs = new_flat_slab_arena_init[PropMapBuf](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.prop_map_bufs.base, res_sm, nh_sparse)
 	st.prop_map_bytes = new_flat_slab_arena_init[u8](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.prop_map_bytes.base, res_sm, nh_sparse)
 	st.sig_predicates = new_flat_slab_arena_init[TypePredicate](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_big, no_mprotect)
+	slab_advise_nohuge(st.sig_predicates.base, res_sm, nh_sparse)
 	st.indices = new_flat_slab_arena_init[IndexInfo](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_big, no_mprotect)
+	slab_advise_nohuge(st.indices.base, res_med, nh_sparse)
 }
 
 @[noinline]
-fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_med u64, step_sm u64, thp_active u64, no_mprotect bool, use_thp bool, use_populate bool) {
+fn init_type_store_slabs_secondary(mut st TypeStore, shared bool, arena_base voidptr, mut arena_off &u64, res_types u64, res_med u64, res_sm u64, init_active u64, step_active u64, step_big u64, step_med u64, step_sm u64, thp_active u64, no_mprotect bool, use_thp bool, use_thp_sec bool, use_populate bool) {
+	nh_sparse := no_mprotect && use_thp
+	nh_sec := nh_sparse && !use_thp_sec
 	st.members = new_flat_slab_arena_thp_batched[ResolvedMembers](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_types), 16, true, res_types, init_active, step_active, thp_active,
 		no_mprotect, use_thp, use_populate)
 	st.members_ids = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.members_ids.base, res_med, nh_sec)
 	st.rm_plain_layouts = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.rm_plain_layouts.base, res_med, nh_sec)
 	st.plain_bit_words = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.plain_bit_words.base, res_sm, nh_sparse)
 	st.lazy_members = new_flat_slab_arena_init[LazyMembers](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_big, no_mprotect)
+	slab_advise_nohuge(st.lazy_members.base, res_med, nh_sec)
 	st.lazy_members_ids = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.lazy_members_ids.base, res_med, nh_sec)
 	st.lazy_prop_types = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.lazy_prop_types.base, res_med, nh_sec)
 	st.mappers = new_flat_slab_arena_batched[MapperData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), 16, true, res_med, init_active, step_active, no_mprotect)
+	slab_advise_nohuge(st.mappers.base, res_med, nh_sec)
 	st.mapper_pairs = new_flat_slab_arena_init[MapperPair](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, init_active, step_active, no_mprotect)
+	slab_advise_nohuge(st.mapper_pairs.base, res_med, nh_sec)
 	st.alias_insts = new_flat_slab_arena_init[AliasInstData](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_big, no_mprotect)
+	slab_advise_nohuge(st.alias_insts.base, res_sm, nh_sparse)
 	if shared {
 		mut ss := st.ensure_shadow_state()
 		ss.cond_shadows = new_flat_slab_arena_init[CondShadowEntry](shared, arena_slab_slice(arena_base,
 			mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_big, no_mprotect)
+		slab_advise_nohuge(ss.cond_shadows.base, res_sm, nh_sparse)
 		ss.shadow_root_metas = new_flat_slab_arena_init[ShadowRootMeta](shared, arena_slab_slice(arena_base,
 			mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+		slab_advise_nohuge(ss.shadow_root_metas.base, res_sm, nh_sparse)
 	}
 	st.fn_types_by_sig = new_flat_slab_arena_init[u32](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.fn_types_by_sig.base, res_med, nh_sec)
 	st.sig_members_by_sig = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.sig_members_by_sig.base, res_sm, nh_sparse)
 	st.tp_var_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.tp_var_bits.base, res_med, nh_sparse)
 	st.sig_tp_var_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.sig_tp_var_bits.base, res_med, nh_sparse)
 	st.tp_mask_slab = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.tp_mask_slab.base, res_med, nh_sparse)
 	st.sig_tp_mask_slab = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_med), res_med, flat_slab_page_bytes, step_med, no_mprotect)
+	slab_advise_nohuge(st.sig_tp_mask_slab.base, res_med, nh_sparse)
 	st.bf_has_mod_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.bf_has_mod_bits.base, res_sm, nh_sparse)
 	st.has_this_type_bits = new_flat_slab_arena_init[u64](shared, arena_slab_slice(arena_base,
 		mut arena_off, res_sm), res_sm, flat_slab_page_bytes, step_sm, no_mprotect)
+	slab_advise_nohuge(st.has_this_type_bits.base, res_sm, nh_sparse)
 }
 
 @[noinline]
@@ -3628,6 +3671,7 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 		u32(16)
 	}
 	use_thp_large := size_hint > 600_000
+	use_thp_sec := size_hint > 900_000
 	thp_active := if use_thp_large { mem.thp_page_bytes } else { u64(0) }
 	use_populate := false
 	mut arena_base := voidptr(nil)
@@ -3642,9 +3686,11 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 			panic('TypeStore arena mmap reserve failed (${total_req_bytes} bytes)')
 		}
 		$if linux {
-			if no_mprotect && total_arena_bytes > 0 {
-				// Default the entire reserved arena to 4 KiB pages so small/sparse slabs
-				// never inflate RSS; primary dense slabs opt into guarded 2 MiB THP below.
+			if no_mprotect && total_arena_bytes > 0 && !use_thp_large {
+				// Default small-repo arenas to 4 KiB pages so sparse slabs never inflate RSS.
+				// Large arenas (>600K) advise MADV_NOHUGEPAGE strictly on sparse slabs below,
+				// leaving dense slabs eligible for opportunistic kernel THP even when buddyinfo
+				// dips below 64 MiB (avoiding 4 KiB fallback while keeping MADV_HUGEPAGE guarded).
 				unsafe {
 					C.madvise(arena_base, uint(total_arena_bytes), C.MADV_NOHUGEPAGE)
 				}
@@ -3660,10 +3706,10 @@ pub fn new_type_store_sized(shared bool, atoms &mem.AtomTable, size_hint int) &T
 	}
 	init_type_store_slabs_primary(mut st, shared, arena_base, mut &arena_off, res_types,
 		res_big, res_med, res_sm, init_active, step_active, step_big, step_sm, types_batch,
-		thp_active, no_mprotect, use_thp_large, use_populate)
+		thp_active, no_mprotect, use_thp_large, use_thp_sec, use_populate)
 	init_type_store_slabs_secondary(mut st, shared, arena_base, mut &arena_off, res_types,
 		res_med, res_sm, init_active, step_active, step_big, step_med, step_sm, thp_active,
-		no_mprotect, use_thp_large, use_populate)
+		no_mprotect, use_thp_large, use_thp_sec, use_populate)
 	if !isnil(arena_base) && arena_off != total_arena_bytes {
 		panic('TypeStore arena size mismatch: ${arena_off} != ${total_arena_bytes}')
 	}

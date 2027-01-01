@@ -1689,12 +1689,14 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 		|| mem.atomic_load_acq_u64(&t.active_class_jobs) > 0
 		|| mem.atomic_load_acq_u64(&t.active_block_jobs) > 0
 		|| mem.atomic_load_acq_u64(&t.active_deferred_jobs) > 0 {
-		for sp in 0 .. 16 {
+		for sp in 0 .. 128 {
 			if t.has_stealable_work_fast() {
 				return true, mem.atomic_load_acq_u64(&t.publish_seq)
 			}
-			if (sp & 3) == 3 {
+			if (sp & 31) == 31 {
 				C.sched_yield()
+			} else {
+				mem.cpu_pause()
 			}
 		}
 	}
@@ -1722,7 +1724,7 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 		if !isnil(cancel) {
 			mut ts := C.timespec{}
 			C.clock_gettime(C.CLOCK_REALTIME, &ts)
-			add_ns := ts.tv_nsec + 2_000_000
+			add_ns := ts.tv_nsec + 500_000
 			if add_ns >= 1_000_000_000 {
 				ts.tv_sec += add_ns / 1_000_000_000
 				ts.tv_nsec = add_ns % 1_000_000_000
