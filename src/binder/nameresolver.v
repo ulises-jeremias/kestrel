@@ -1,6 +1,7 @@
 module binder
 
 import ast
+import math.bits
 import mem
 import module as mod
 
@@ -81,6 +82,7 @@ const nr_kind_has_locals = u8(1) << 0
 const nr_kind_has_match = u8(1) << 1
 const nr_kind_is_func_like = u8(1) << 2
 const nr_kind_skip_scope = u8(1) << 3
+const nr_kind_is_cond_type = u8(1) << 4
 
 @[inline]
 fn is_class_element_kind(k ast.SyntaxKind) bool {
@@ -138,6 +140,7 @@ fn build_nr_scope_kind_table() [ast.syntax_kind_count]u8 {
 	for k in match_kinds {
 		tbl[int(k)] |= nr_kind_has_match
 	}
+	tbl[int(ast.SyntaxKind.conditional_type)] |= nr_kind_is_cond_type
 	tbl[int(ast.SyntaxKind.decorator)] |= nr_kind_skip_scope
 	tbl[int(ast.SyntaxKind.export_specifier)] |= nr_kind_skip_scope
 	return tbl
@@ -279,18 +282,8 @@ fn resolve_atom_match_scope(r &NameResolver, sf &ast.SourceFileData, location me
 	return mem.nil_symbol_id, false
 }
 
-@[direct_array_access]
-pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.AtomId, meaning SymbolFlags) mem.SymbolId {
-	if _unlikely_(isnil(r.bound) || isnil(r.bound.sf) || location_in == mem.nil_node_id
-		|| name_atom == mem.empty_atom_id) {
-		return mem.nil_symbol_id
-	}
-	sf := r.bound.sf
-	words := unsafe { &u32(sf.tree.pool.words.data) }
-	default_atom := r.default_atom
-	const_atom := r.const_atom
-	check_default := (r.bound.lazy_init_mask & bf_atoms_cached) == 0
-		|| (r.bound.lazy_init_mask & bf_has_default_export) != 0
+@[direct_array_access; noinline]
+fn resolve_atom_hash(r &NameResolver, bound &BoundFile, sf &ast.SourceFileData, words &u32, location_in mem.NodeId, name_atom mem.AtomId, meaning SymbolFlags, default_atom mem.AtomId, const_atom mem.AtomId, check_default bool) mem.SymbolId {
 	mut location := location_in
 	mut last_location := mem.nil_node_id
 
@@ -303,6 +296,18 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 			u8(0)
 		}
 		if kflags == 0 {
+			last_location = location
+			location = unsafe { mem.NodeId(words[location + 2]) }
+			continue
+		}
+		if kflags == nr_kind_has_locals {
+			locals := SymbolTableId(bound.u_locals.get_or_zero(u32(location)))
+			if locals != nil_symbol_table_id {
+				res := bound.symbol_tables.get(locals, name_atom)
+				if res != mem.nil_symbol_id && (bound.symbols.get(res).flags & meaning) != 0 {
+					return res
+				}
+			}
 			last_location = location
 			location = unsafe { mem.NodeId(words[location + 2]) }
 			continue
@@ -322,49 +327,223 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 			location = unsafe { mem.NodeId(words[location + 2]) }
 			continue
 		}
-
 		if (kflags & nr_kind_has_locals) != 0 {
 			is_root_sf := lk == .source_file
-			if !(is_root_sf && !r.bound.is_external_or_commonjs_module()) {
-				locals := if is_root_sf {
-					r.bound.locals
-				} else {
-					r.bound.locals_of(location)
-				}
-				if locals != nil_symbol_table_id {
-					res := r.bound.symbol_tables.get(locals, name_atom)
-					if res != mem.nil_symbol_id {
-						sym := r.bound.symbols.get(res)
-						if (sym.flags & meaning) != 0 {
-							mut use_res := true
-							if (kflags & nr_kind_is_func_like) != 0
-								&& last_location != mem.nil_node_id
-								&& last_location != fast_body_of(sf, location) {
-								lpk := unsafe { ast.SyntaxKind(u16(words[last_location] & 0xffff)) }
-								if (meaning & sym.flags & sym_type) != 0 && lpk != .jsdoc {
-									use_res = (sym.flags & sym_type_parameter) != 0
-										&& (last_location == fast_type_of(sf, location)
-											|| lpk == .parameter || lpk == .type_parameter
-											|| lpk == .jsdoc_parameter_tag
-											|| lpk == .jsdoc_return_tag)
-								}
-								if (meaning & sym.flags & sym_variable) != 0 {
-									if (sym.flags & sym_function_scoped_variable) != 0 {
-										use_res = lpk == .parameter
-											|| (last_location == fast_type_of(sf, location)
-												&& is_part_of_parameter_declaration(sf,
-													sym.value_decl))
-									}
-								}
-							} else if lk == .conditional_type {
-								use_res = last_location == fast_true_type_of(sf, location)
+			if is_root_sf && !bound.is_external_or_commonjs_module() {
+				break
+			}
+			locals := if is_root_sf {
+				bound.locals
+			} else {
+				SymbolTableId(bound.u_locals.get_or_zero(u32(location)))
+			}
+			if locals != nil_symbol_table_id {
+				res := bound.symbol_tables.get(locals, name_atom)
+				if res != mem.nil_symbol_id {
+					sym := bound.symbols.get(res)
+					if (sym.flags & meaning) != 0 {
+						mut use_res := true
+						if (kflags & nr_kind_is_func_like) != 0
+							&& last_location != mem.nil_node_id
+							&& last_location != fast_body_of(sf, location) {
+							lpk := unsafe { ast.SyntaxKind(u16(words[last_location] & 0xffff)) }
+							if (meaning & sym.flags & sym_type) != 0 && lpk != .jsdoc {
+								use_res = (sym.flags & sym_type_parameter) != 0
+									&& (last_location == fast_type_of(sf, location)
+										|| lpk == .parameter || lpk == .type_parameter
+										|| lpk == .jsdoc_parameter_tag
+										|| lpk == .jsdoc_return_tag)
 							}
-							if use_res {
-								return res
+							if (meaning & sym.flags & sym_variable) != 0 {
+								if (sym.flags & sym_function_scoped_variable) != 0 {
+									use_res = lpk == .parameter
+										|| (last_location == fast_type_of(sf, location)
+											&& is_part_of_parameter_declaration(sf,
+												sym.value_decl))
+								}
 							}
+						} else if (kflags & nr_kind_is_cond_type) != 0 {
+							use_res = last_location == fast_true_type_of(sf, location)
+						}
+						if use_res {
+							return res
 						}
 					}
 				}
+			}
+		}
+		if (kflags & nr_kind_has_match) != 0 {
+			m_res, stop := resolve_atom_match_scope(r, sf, location, last_location, lk,
+				name_atom, meaning, default_atom, check_default)
+			if stop {
+				if m_res != mem.nil_symbol_id {
+					return m_res
+				}
+				break
+			}
+		}
+		if (kflags & nr_kind_skip_scope) != 0 {
+			location = nr_skip_scope_step(sf, words, location, last_location, lk)
+		}
+		last_location = location
+		location = unsafe { mem.NodeId(words[location + 2]) }
+	}
+	if _unlikely_(r.globals != nil_symbol_table_id) {
+		return r.lookup_in_table_atom(r.globals, name_atom, meaning | sym_global_lookup)
+	}
+	return mem.nil_symbol_id
+}
+
+@[direct_array_access; inline]
+fn nr_skip_scope_step(sf &ast.SourceFileData, words &u32, location_in mem.NodeId, last_location mem.NodeId, lk ast.SyntaxKind) mem.NodeId {
+	mut location := location_in
+	if lk == .decorator {
+		p1 := unsafe { mem.NodeId(words[location + 2]) }
+		if p1 != mem.nil_node_id && unsafe { ast.SyntaxKind(u16(words[p1] & 0xffff)) } == .parameter {
+			location = p1
+		}
+		p2 := unsafe { mem.NodeId(words[location + 2]) }
+		if p2 != mem.nil_node_id {
+			p2k := unsafe { ast.SyntaxKind(u16(words[p2] & 0xffff)) }
+			if p2k == .class_declaration || is_class_element_kind(p2k) {
+				location = p2
+			}
+		}
+	} else if lk == .export_specifier {
+		if last_location != mem.nil_node_id && last_location == fast_prop_name_of(sf, location) {
+			named_exps := unsafe { mem.NodeId(words[location + 2]) }
+			if named_exps != mem.nil_node_id {
+				exp_decl := unsafe { mem.NodeId(words[named_exps + 2]) }
+				if exp_decl != mem.nil_node_id && fast_mod_spec_of(sf, exp_decl) != mem.nil_node_id {
+					exp_parent := unsafe { mem.NodeId(words[exp_decl + 2]) }
+					if exp_parent != mem.nil_node_id {
+						location = exp_parent
+					}
+				}
+			}
+		}
+	}
+	return location
+}
+
+@[direct_array_access]
+pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.AtomId, meaning SymbolFlags) mem.SymbolId {
+	if _unlikely_(isnil(r.bound) || isnil(r.bound.sf) || location_in == mem.nil_node_id
+		|| name_atom == mem.empty_atom_id) {
+		return mem.nil_symbol_id
+	}
+	bound := r.bound
+	sf := bound.sf
+	words := unsafe { &u32(sf.tree.pool.words.data) }
+	default_atom := r.default_atom
+	const_atom := r.const_atom
+	check_default := (bound.lazy_init_mask & bf_atoms_cached) == 0
+		|| (bound.lazy_init_mask & bf_has_default_export) != 0
+	if _unlikely_(isnil(bound.u_locals.slots) || bound.u_locals.grow != 0) {
+		return resolve_atom_hash(r, bound, sf, words, location_in, name_atom, meaning,
+			default_atom, const_atom, check_default)
+	}
+	rank_ptr := unsafe { &u64(voidptr(bound.u_locals.slots)) }
+	rank_cap := bound.u_locals.len
+	rank_nwords := (rank_cap + 63) >> 6
+	rank_bases := unsafe { &u16(voidptr(&u8(rank_ptr) + (rank_nwords * 8))) }
+	rank_vals_off := ((rank_nwords * 10) + 3) & ~u32(3)
+	rank_vals := unsafe { &SymbolTableId(voidptr(&u8(rank_ptr) + rank_vals_off)) }
+	mut location := location_in
+	mut last_location := mem.nil_node_id
+
+	for location != mem.nil_node_id {
+		lk := unsafe { ast.SyntaxKind(u16(words[location] & 0xffff)) }
+		kidx := int(lk)
+		kflags := if _likely_(kidx >= 0 && kidx < ast.syntax_kind_count) {
+			nr_scope_flags_by_kind[kidx]
+		} else {
+			u8(0)
+		}
+		if kflags == 0 {
+			last_location = location
+			location = unsafe { mem.NodeId(words[location + 2]) }
+			continue
+		}
+		if kflags != nr_kind_has_locals {
+			if _unlikely_(lk == .as_expression) {
+				if name_atom == const_atom && const_atom != mem.empty_atom_id
+					&& is_const_assertion_atom(sf, location, const_atom) {
+					return mem.nil_symbol_id
+				}
+				last_location = location
+				location = unsafe { mem.NodeId(words[location + 2]) }
+				continue
+			}
+			if (lk == .module_declaration || lk == .enum_declaration)
+				&& last_location != mem.nil_node_id && fast_name_of(sf, location) == last_location {
+				last_location = location
+				location = unsafe { mem.NodeId(words[location + 2]) }
+				continue
+			}
+		}
+
+		if (kflags & nr_kind_has_locals) != 0 {
+			is_root_sf := lk == .source_file
+			mut locals := nil_symbol_table_id
+			if is_root_sf {
+				if !bound.is_external_or_commonjs_module() {
+					break
+				}
+				locals = bound.locals
+			} else {
+				uid := unsafe { words[location + 5] }
+				if _likely_(uid < rank_cap) {
+					w := uid >> 6
+					bit := u64(1) << (uid & 63)
+					mask := unsafe { rank_ptr[w] }
+					if (mask & bit) != 0 {
+						idx := u32(unsafe { rank_bases[w] }) + u32(bits.ones_count_64(mask & (bit - 1)))
+						locals = unsafe { rank_vals[idx] }
+					}
+				}
+			}
+			if locals != nil_symbol_table_id {
+				res := bound.symbol_tables.get(locals, name_atom)
+				if res != mem.nil_symbol_id {
+					sym := bound.symbols.get(res)
+					if (sym.flags & meaning) != 0 {
+						if kflags == nr_kind_has_locals {
+							return res
+						}
+						mut use_res := true
+						if (kflags & nr_kind_is_func_like) != 0
+							&& last_location != mem.nil_node_id
+							&& last_location != fast_body_of(sf, location) {
+							lpk := unsafe { ast.SyntaxKind(u16(words[last_location] & 0xffff)) }
+							if (meaning & sym.flags & sym_type) != 0 && lpk != .jsdoc {
+								use_res = (sym.flags & sym_type_parameter) != 0
+									&& (last_location == fast_type_of(sf, location)
+										|| lpk == .parameter || lpk == .type_parameter
+										|| lpk == .jsdoc_parameter_tag
+										|| lpk == .jsdoc_return_tag)
+							}
+							if (meaning & sym.flags & sym_variable) != 0 {
+								if (sym.flags & sym_function_scoped_variable) != 0 {
+									use_res = lpk == .parameter
+										|| (last_location == fast_type_of(sf, location)
+											&& is_part_of_parameter_declaration(sf,
+												sym.value_decl))
+								}
+							}
+						} else if (kflags & nr_kind_is_cond_type) != 0 {
+							use_res = last_location == fast_true_type_of(sf, location)
+						}
+						if use_res {
+							return res
+						}
+					}
+				}
+			}
+			if kflags == nr_kind_has_locals {
+				last_location = location
+				location = unsafe { mem.NodeId(words[location + 2]) }
+				continue
 			}
 		}
 
@@ -380,35 +559,7 @@ pub fn (r &NameResolver) resolve_atom(location_in mem.NodeId, name_atom mem.Atom
 		}
 
 		if (kflags & nr_kind_skip_scope) != 0 {
-			if lk == .decorator {
-				p1 := unsafe { mem.NodeId(words[location + 2]) }
-				if p1 != mem.nil_node_id
-					&& unsafe { ast.SyntaxKind(u16(words[p1] & 0xffff)) } == .parameter {
-					location = p1
-				}
-				p2 := unsafe { mem.NodeId(words[location + 2]) }
-				if p2 != mem.nil_node_id {
-					p2k := unsafe { ast.SyntaxKind(u16(words[p2] & 0xffff)) }
-					if p2k == .class_declaration || is_class_element_kind(p2k) {
-						location = p2
-					}
-				}
-			} else if lk == .export_specifier {
-				if last_location != mem.nil_node_id
-					&& last_location == fast_prop_name_of(sf, location) {
-					named_exps := unsafe { mem.NodeId(words[location + 2]) }
-					if named_exps != mem.nil_node_id {
-						exp_decl := unsafe { mem.NodeId(words[named_exps + 2]) }
-						if exp_decl != mem.nil_node_id
-							&& fast_mod_spec_of(sf, exp_decl) != mem.nil_node_id {
-							exp_parent := unsafe { mem.NodeId(words[exp_decl + 2]) }
-							if exp_parent != mem.nil_node_id {
-								location = exp_parent
-							}
-						}
-					}
-				}
-			}
+			location = nr_skip_scope_step(sf, words, location, last_location, lk)
 		}
 
 		last_location = location
