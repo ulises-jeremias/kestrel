@@ -19,8 +19,10 @@ pub mut:
 	saw_cycle       bool
 	saw_limit       bool
 	saw_order_doubt bool
+	saw_rel_limit   bool
 	cycle_seq       u32
 	limit_seq       u32
+	file_gen        u32 = 1
 }
 
 pub fn new_shared_rules(mode CheckExecutionMode, alone bool) SharedRules {
@@ -45,6 +47,11 @@ pub fn (mut r SharedRules) reset_for_file() {
 	r.saw_cycle = false
 	r.saw_limit = false
 	r.saw_order_doubt = false
+	r.saw_rel_limit = false
+	r.file_gen++
+	if r.file_gen == 0 {
+		r.file_gen = 1
+	}
 }
 
 @[inline; noalloc]
