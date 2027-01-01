@@ -1,7 +1,7 @@
 # Kestrel TypeScript 7.x Compatibility & Verification
 
 > Target baseline: **TypeScript 7.x** (`tsc 7.1.2` / `typescript-go`).
-> Verified snapshot: **`v0.7.14-preview.1`** (`main @ c271099`, `2027-01-01`, `V 0.5.3 f6e6698`).
+> Verified snapshot: **`v0.7.15-preview.1`** (`main @ c9283bf`, `2027-01-01`, `V 0.5.3 f6e6698`).
 
 Kestrel implements TypeScript 7.x parsing, module resolution, type checking, emit, project builds, CLI behavior, and LSP/API tooling natively in V, bundling unmodified `lib/lib*.d.ts` declarations and `lib/loc/*.json.gz` localized diagnostic tables (see [NOTICE.md](NOTICE.md)).
 
@@ -35,29 +35,29 @@ Kestrel implements TypeScript 7.x parsing, module resolution, type checking, emi
 
 - **`--lsp --stdio` / `--lsp --pipe`:** `Content-Length`-framed JSON-RPC 2.0 server supporting incremental overlay edits, semantic/syntactic diagnostics, hover, go-to-definition, references, completions, signature help, document symbols, formatting, rename, and code actions.
 - **`--api --stdio` (and `--async --stdio`):** Length-framed MessagePack RPC (`--api`) or async JSON-RPC (`--api --async`) with `CallbackFS` virtual filesystem hooks for embedded tooling.
-- **Bounded memory lifetime (prior baseline `fa825af`, not re-run at `c271099`):** 60 consecutive live edits on `vscode` completed with `0` failures, `0.59 ms` median edit latency, and `+19.02 MiB` total RSS added (`0.3171 MiB/edit`).
+- **Bounded memory lifetime (prior baseline `fa825af`, not re-run at `c9283bf`):** 60 consecutive live edits on `vscode` completed with `0` failures, `0.59 ms` median edit latency, and `+19.02 MiB` total RSS added (`0.3171 MiB/edit`).
 
 ---
 
-## 4. Verified Conformance & Sanitizer Status (`c271099`)
+## 4. Verified Conformance & Sanitizer Status (`c9283bf`)
 
 | Check | Result | Scope & Details |
 |---|---|---|
-| **Synthetic conformance (500 cases, normalized)** | **`490 / 500` (`98.0%`)** matching `ts-rust`; **`488 / 500` (`97.6%`)** matching `tsc 7.1.2` | `10` diffs vs `ts-rust` (TypeScript 7.2-dev, `+0/-0` vs `v0.7.13-preview.1`), `12` diffs vs `tsc 7.1.2` (`+0/-0`), **`0` crashes**, **`0` timeouts** |
+| **Synthetic conformance (500 cases, normalized)** | **`490 / 500` (`98.0%`)** matching `ts-rust`; **`488 / 500` (`97.6%`)** matching `tsc 7.1.2` | `10` diffs vs `ts-rust` (TypeScript 7.2-dev, `+0/-0` vs `v0.7.14-preview.1`), `12` diffs vs `tsc 7.1.2` (`+0/-0`), **`0` crashes**, **`0` timeouts** |
 | **`trpc-server` real-world check** | **`0` errors (3 / 3 modes)** | `0` errors across `--fast`, `default`, and `--singleThreaded` (`TS2307=0`, `stderr=0 B`, matching `ts-rattle` and `Bun 1.5.0`) |
-| **`t3-web` parallel `TS2859`** | **`0 / 38` recorded parallel runs (resolved)** | `0/6` main matrix (`--fast` & `default`), `0/10` `--fast` repeat, `0/10` `default` repeat, `0/12` head-to-head vs `v0.7.13-preview.1` (`0/47` including `--singleThreaded`) |
-| **`ASan+UBSan` memory/UB checks** | **`0` hits (9 / 9 checks, default 8 MiB stack)** | `gcc` `-O0 -g1 -fsanitize=address,undefined -fno-omit-frame-pointer` (no `jemalloc`, `detect_leaks=0:halt_on_error=1:symbolize=1`, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) on `trpc-server --fast` (`rc=0`, `0.97s`), `excalidraw --singleThreaded` (`rc=2`, `13.52s`), `excalidraw --fast` (`rc=2`, `3.44s`), `t3-web --fast` (`rc=2`, `10.88s`), `t3-server --fast` (`rc=2`, `23.91s`), `sentry --fast` (`rc=2`, `15.63s`), `vscode --fast` (`rc=2`, `26.13s`), `typeUsedAsValueError.ts --strict false` (`rc=2`, `0.25s`), and `zod --fast` (`rc=2`, `5.36s`) |
-| **Parse & Bind (`--noCheck --fast`)** | **`11 / 11` clean `rc=0`** | All 11 real-world repos finish cleanly in `0.0170s-0.2108s` (`65.2-276.6 MiB` RSS) |
-| **Separate profile training corpus** | **All 14 runs clean** | `0` panics across 7 disjoint training repositories (`zod`, `hono`, `drizzle-orm`, `tanstack-query`, `nestjs`, `synthetic-stress`, and `effect`, `--fast` and `--singleThreaded`; Stage 2 `zod --fast` finished in `0.2176s` with `1,432` errors, `zod --singleThreaded` in `1.7854s` with `1,467` errors) |
+| **`t3-web` parallel `TS2859`** | **`0 / 38` recorded parallel runs (resolved)** | `0/6` main matrix (`--fast` & `default`), `0/10` `--fast` repeat, `0/10` `default` repeat, `0/12` head-to-head vs `v0.7.14-preview.1` (`0/47` including `--singleThreaded`) |
+| **`ASan+UBSan` memory/UB checks** | **`0` hits (9 / 9 checks, default 8 MiB stack)** | `gcc` `-O0 -g1 -fsanitize=address,undefined -fno-omit-frame-pointer` (no `jemalloc`, `detect_leaks=0:halt_on_error=1:symbolize=1`, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) on `trpc-server --fast` (`rc=0`, `1.01s`), `excalidraw --singleThreaded` (`rc=2`, `14.13s`), `excalidraw --fast` (`rc=2`, `3.61s`), `t3-web --fast` (`rc=2`, `11.80s`), `t3-server --fast` (`rc=2`, `24.76s`), `sentry --fast` (`rc=2`, `17.08s`), `vscode --fast` (`rc=2`, `52.41s`), `typeUsedAsValueError.ts --strict false` (`rc=2`, `0.30s`), and `zod --fast` (`rc=2`, `3.83s`) |
+| **Parse & Bind (`--noCheck --fast`)** | **`11 / 11` clean `rc=0`** | All 11 real-world repos finish cleanly in `0.0179s-0.2124s` (`65.6-281.6 MiB` RSS) |
+| **Separate profile training corpus** | **All 14 runs clean** | `0` panics across 7 disjoint training repositories (`zod`, `hono`, `drizzle-orm`, `tanstack-query`, `nestjs`, `synthetic-stress`, and `effect`, `--fast` and `--singleThreaded`; Stage 2 `zod --fast` finished in `0.1795s` with `1,430` errors, `zod --singleThreaded` in `1.8117s` with `1,467` errors) |
 | **Upstream V toolchain alignment** | **`11 / 11` issues + `2` PRs landed** | All 11 compiler/stdlib issues reported while building Kestrel have landed in `V 0.5.3 f6e6698` (`0` open) |
 
-### Key Correctness Fixes (`573a1f4 -> c271099`)
+### Key Correctness Fixes (`c271099 -> c9283bf`)
 
-- Eliminated a relation-budget double-decrement and added per-file `limit_cache` plus error-mode `fail_slots`, resolving intermittent parallel `TS2859` on `t3-web` (`0/38` recorded parallel runs; `sentry` stays at `TS2859=41` parity across all 3 modes).
-- Added `-gc boehm` scanning for `WildcardStemTable` and guarded resolver `GC_FREE` calls (`src/module/resolver.v`, `src/module/tsconfig.v`) with zero `-gc none` overhead.
-- Outlined `get_call_signatures_of_type` with a stack-allocated `[16]` union signature buffer and fixed leaked slices, while preserving exact `--singleThreaded` error parity across all 6 tracked reference repos (`trpc-server=0`, `t3-server=1,416`, `t3-web=1,760`, `excalidraw=469`, `sentry=6,393`, `vscode=8,183`).
+- Added `-gc boehm` scanning for `CallArgCache` entries (`src/checker/inference.v`), reducing spurious `TS2307` on `sentry` with single-threaded `GC_MARKERS=1` from `2,938` to `130` (`-95.6%`).
+- Fixed non-OS `stat_` cache key cloning (`src/program/vfs_cache.v`) alongside direct `openat`/`read`/`close` file loading and removal of pre-check `purge_allocator_pages`.
+- Updated 5 store tier/member tests and 3 stale checker tests while keeping exact `--singleThreaded` error parity across all 6 tracked reference repos (`trpc-server=0`, `t3-server=1,416`, `t3-web=1,760`, `excalidraw=469`, `sentry=6,393`, `vscode=8,183`).
 
-### Real-World Diagnostic Status (`v0.7.14-preview.1` / `c271099`)
+### Real-World Diagnostic Status (`v0.7.15-preview.1` / `c9283bf`)
 
 Zero panics and `stderr=0 B` across all 33 cells:
 
@@ -65,17 +65,17 @@ Zero panics and `stderr=0 B` across all 33 cells:
 - `t3-shared`: `9` (`TS18047: 6`, `TS2345: 1`, `TS2322: 1`, `TS2532: 1`)
 - `typeorm`: `194` `--fast`/`default`, `201` `--singleThreaded`
 - `t3-client-runtime`: `632` (all 3 modes)
-- `excalidraw`: `453` `--fast`, `452-456` `default`, `469` `--singleThreaded`
-- `playwright`: `355-356` `--fast`, `354-356` `default`, `356` `--singleThreaded`
+- `excalidraw`: `453-454` `--fast`, `451-454` `default`, `469` `--singleThreaded`
+- `playwright`: `356-357` `--fast`, `356` `default`/`--singleThreaded`
 - `t3-mobile`: `943` (all 3 modes)
-- `t3-web`: `1,757-1,760` `--fast`, `1,755-1,759` `default`, `1,760` `--singleThreaded` (`0/38` parallel `TS2859`)
+- `t3-web`: `1,757-1,759` `--fast`, `1,755-1,759` `default`, `1,760` `--singleThreaded` (`0/38` parallel `TS2859`)
 - `t3-server`: `1,413` `--fast`, `1,414` `default`, `1,416` `--singleThreaded`
-- `sentry`: `6,373-6,374` `--fast`, `6,371-6,379` `default`, `6,393` `--singleThreaded` (`TS2859=41` parity across all 3 modes)
-- `vscode`: `8,178-8,196` `--fast`, `8,190-8,199` `default`, `8,183` `--singleThreaded`
+- `sentry`: `6,374-6,385` `--fast`, `6,378-6,383` `default`, `6,393` `--singleThreaded` (`TS2859=41` parity across all 3 modes)
+- `vscode`: `8,178-8,190` `--fast`, `8,187-8,232` `default`, `8,183` `--singleThreaded`
 
 ---
 
-## 5. Known Remaining Gaps & Open Issues (`c271099`)
+## 5. Known Remaining Gaps & Open Issues (`c9283bf`)
 
 - **Remaining 500-case synthetic conformance differences (`10 / 500` normalized matching `ts-rust`; `12 / 500` matching `tsc 7.1.2`):** The two differences between the baselines are `corpus/compiler/controlFlowNullishCoalescingFalsyLeft.ts#check` and `corpus/compiler/reactJsxReactResolvedNodeNext.tsx#check` (both match `ts-rust`). The remaining 10 cases differing from both baselines are:
   - `corpus/compiler/builtinIterator.ts#check`
@@ -88,10 +88,10 @@ Zero panics and `stderr=0 B` across all 33 cells:
   - `corpus/compiler/relationComplexitySharedCheckOrder.ts#check`
   - `corpus/compiler/typeReferenceRecursionIdentityCheckOrder.ts#check`
   - `corpus/conformance/declarationEmit/typesVersionsDeclarationEmit.multiFileBackReferenceToSelf.ts#check`
-- **Real-world diagnostic gaps:** Compared with `ts-rattle` (`0` errors on `9/11` repos, `1` error on `t3-server` and `sentry`) and `Bun 1.5.0` (`rc=0` with `0` errors on `9/11`, `rc=1` with `1` error on `t3-server` and `sentry`), Kestrel still reports diagnostics on `t3-shared` (`9`), `typeorm` (`194-201`), `playwright` (`354-356`), `excalidraw` (`452-469`), `t3-client-runtime` (`632`), `t3-mobile` (`943`), `t3-server` (`1,413-1,416`), `t3-web` (`1,755-1,760`), `sentry` (`6,371-6,393`), and `vscode` (`8,178-8,199`).
-- **Parallel error-count variance:** Repeated parallel runs show small variance on `excalidraw` (`452-456` `default`), `playwright` (`355-356` `--fast`, `354-356` `default`), `t3-web` (`1,757-1,760` `--fast`, `1,755-1,759` `default`; repeat check `1,750-1,760` `--fast`, `1,746-1,759` `default`), `sentry` (`6,373-6,374` `--fast`, `6,371-6,379` `default`), and `vscode` (`8,178-8,196` `--fast`, `8,190-8,199` `default`).
-- **`TS2859` recursion-limit diagnostics:** `0` across `10/11` repos including `t3-web` (`0/38` recorded parallel runs); `sentry` reports `41` across all 3 modes (matching `v0.7.13-preview.1` parity).
-- **Open GC issue:** A `-gc boehm` parallel-mark collector issue remains open for investigation (release binaries build with `-gc none -d use_jemalloc`).
+- **Real-world diagnostic gaps:** Compared with `ts-rattle` (`0` errors on `9/11` repos, `1` error on `t3-server` and `sentry`) and `Bun 1.5.0` (`rc=0` with `0` errors on `9/11`, `rc=1` with `1` error on `t3-server` and `sentry`), Kestrel still reports diagnostics on `t3-shared` (`9`), `typeorm` (`194-201`), `playwright` (`356-357`), `excalidraw` (`451-469`), `t3-client-runtime` (`632`), `t3-mobile` (`943`), `t3-server` (`1,413-1,416`), `t3-web` (`1,755-1,760`), `sentry` (`6,374-6,393`), and `vscode` (`8,178-8,232`).
+- **Parallel error-count variance:** Repeated parallel runs show small variance on `excalidraw` (`453-454` `--fast`, `451-454` `default`), `playwright` (`356-357` `--fast`), `t3-web` (`1,757-1,759` `--fast`, `1,755-1,759` `default`; repeat check `1,751-1,760` `--fast`, `1,754-1,758` `default`), `sentry` (`6,374-6,385` `--fast`, `6,378-6,383` `default`), and `vscode` (`8,178-8,190` `--fast`, `8,187-8,232` `default`).
+- **`TS2859` recursion-limit diagnostics:** `0` across `10/11` repos including `t3-web` (`0/38` recorded parallel runs); `sentry` reports `41` across all 3 modes (matching `v0.7.14-preview.1` parity).
+- **Open GC issue:** A `-gc boehm` parallel-mark collector issue remains open for investigation (progress: GC-scanning `CallArgCache` cut spurious `TS2307` on `sentry` with `GC_MARKERS=1` from `2,938` to `130`; release binaries build with `-gc none -d use_jemalloc`).
 
 ---
 
