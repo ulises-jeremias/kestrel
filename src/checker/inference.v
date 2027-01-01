@@ -940,68 +940,84 @@ fn (mut c Checker) acquire_call_arg_cache(args []mem.NodeId, can_rollback bool) 
 			can_rollback: can_rollback
 		}, unsafe { &CallArgCacheEntry(nil) }
 	}
-	mut m := c.ensure_worker_infer_memo()
-	mut ptr := unsafe { &CallArgCacheEntry(nil) }
-	if m.call_cache_pool_len > 0 {
-		m.call_cache_pool_len--
-		ptr = m.call_cache_pool[m.call_cache_pool_len].ptr
-		m.call_cache_pool[m.call_cache_pool_len].ptr = unsafe { nil }
-	} else {
-		ptr = mem.alloc_noscan_array[CallArgCacheEntry](wim_call_cache_init_cap)
-	}
-	entries := unsafe {
-		array{
-			data:         ptr
-			len:          0
-			cap:          wim_call_cache_init_cap
-			element_size: int(sizeof(CallArgCacheEntry))
-			flags:        .noscan_data | .nofree
+	$if gcboehm ? {
+		// CallArgCacheEntry holds GC-managed slices (diags, fn_param_types);
+		// keep the backing buffer GC-scanned and out of the unmanaged noscan pool.
+		return CallArgCache{
+			args:         args
+			entries:      []CallArgCacheEntry{cap: wim_call_cache_init_cap}
+			can_rollback: can_rollback
+		}, unsafe { &CallArgCacheEntry(nil) }
+	} $else {
+		mut m := c.ensure_worker_infer_memo()
+		mut ptr := unsafe { &CallArgCacheEntry(nil) }
+		if m.call_cache_pool_len > 0 {
+			m.call_cache_pool_len--
+			ptr = m.call_cache_pool[m.call_cache_pool_len].ptr
+			m.call_cache_pool[m.call_cache_pool_len].ptr = unsafe { nil }
+		} else {
+			ptr = mem.alloc_noscan_array[CallArgCacheEntry](wim_call_cache_init_cap)
 		}
+		entries := unsafe {
+			array{
+				data:         ptr
+				len:          0
+				cap:          wim_call_cache_init_cap
+				element_size: int(sizeof(CallArgCacheEntry))
+				flags:        .noscan_data | .nofree
+			}
+		}
+		return CallArgCache{
+			args:         args
+			entries:      entries
+			can_rollback: can_rollback
+		}, ptr
 	}
-	return CallArgCache{
-		args:         args
-		entries:      entries
-		can_rollback: can_rollback
-	}, ptr
 }
 
 @[inline]
 fn (mut c Checker) release_call_arg_cache(mut cc CallArgCache, orig_ptr &CallArgCacheEntry) {
-	if isnil(orig_ptr) {
+	$if gcboehm ? {
 		cc.free()
+		cc.entries = empty_view[CallArgCacheEntry]()
 		return
-	}
-	n := cc.entries.len
-	unsafe {
-		for i in 0 .. n {
-			mut e := &cc.entries[i]
-			if e.fn_param_types.cap > 0 {
-				e.fn_param_types.free()
-			}
-			if e.diags.cap > 0 {
-				e.diags.free()
-			}
+	} $else {
+		if isnil(orig_ptr) {
+			cc.free()
+			return
 		}
-		if cc.entries.data == orig_ptr {
-			if n > 0 {
-				vmemset(orig_ptr, 0, n * int(sizeof(CallArgCacheEntry)))
-			}
-		} else {
-			cc.entries.free()
-		}
-	}
-	cc.entries = empty_view[CallArgCacheEntry]()
-	mut m := c.ensure_worker_infer_memo()
-	if int(m.call_cache_pool_len) < wim_call_cache_pool_cap {
+		n := cc.entries.len
 		unsafe {
-			m.call_cache_pool[m.call_cache_pool_len] = WorkerCallCacheBuf{
-				ptr: orig_ptr
-				cap: wim_call_cache_init_cap
+			for i in 0 .. n {
+				mut e := &cc.entries[i]
+				if e.fn_param_types.cap > 0 {
+					e.fn_param_types.free()
+				}
+				if e.diags.cap > 0 {
+					e.diags.free()
+				}
+			}
+			if cc.entries.data == orig_ptr {
+				if n > 0 {
+					vmemset(orig_ptr, 0, n * int(sizeof(CallArgCacheEntry)))
+				}
+			} else {
+				cc.entries.free()
 			}
 		}
-		m.call_cache_pool_len++
-	} else {
-		mem.free_noscan(orig_ptr)
+		cc.entries = empty_view[CallArgCacheEntry]()
+		mut m := c.ensure_worker_infer_memo()
+		if int(m.call_cache_pool_len) < wim_call_cache_pool_cap {
+			unsafe {
+				m.call_cache_pool[m.call_cache_pool_len] = WorkerCallCacheBuf{
+					ptr: orig_ptr
+					cap: wim_call_cache_init_cap
+				}
+			}
+			m.call_cache_pool_len++
+		} else {
+			mem.free_noscan(orig_ptr)
+		}
 	}
 }
 
@@ -5131,6 +5147,15 @@ fn (mut c Checker) infer_types_after_memo(mut ctx InferenceContext, source mem.T
 
 @[direct_array_access; inline]
 fn (mut c Checker) infer_types_dispatch(mut ctx InferenceContext, source mem.TypeId, target mem.TypeId, sd &TypeData, td &TypeData, contravariant bool, depth int) {
+	// Zero-load short-circuit before visited lookup: identical type_reference payload
+	// under skip_identical can never infer anything (zero recursion, zero cache misses).
+	if ctx.skip_identical && td.kind == .type_reference && sd.kind == .type_reference
+		&& (td.flags & (tf_union | tf_intersection)) == 0
+		&& (sd.flags & (tf_union | tf_intersection | tf_type_parameter)) == 0
+		&& sd.type0 == td.type0 && sd.scalar1 == td.scalar1 && sd.scalar0 == td.scalar0
+		&& sd.object_flags == td.object_flags {
+		return
+	}
 	vkey := (u64(source) << 32) | u64(target)
 	write_tag := if ctx.memo_cur_tag != 0 { ctx.memo_cur_tag } else { u8(255) }
 	if !c.infer_types_check_and_mark_visited(mut ctx, vkey, contravariant, write_tag) {
@@ -6994,13 +7019,14 @@ fn (mut c Checker) infer_target_lazy_slot_type(ctx &InferenceContext, sig &Signa
 		return raw, true
 	}
 	rd := c.store.get(raw)
-	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0 {
-		return raw, true
+	if (rd.flags & (tf_intrinsic | tf_literal | tf_unique_es_symbol)) != 0
+		|| (rd.object_flags & of_noinfer) != 0 {
+		return mem.nil_type_id, false
 	}
 	ib := rd.extra_u8 >> 4
 	tv_bits := if ib != 0 { ib } else { c.store.get_tp_var_bits_side(raw) }
 	if (tv_bits & 12) == 4 {
-		return raw, true
+		return mem.nil_type_id, false
 	}
 	if rd.kind == .type_parameter {
 		return c.infer_lookup_tp_in_mapper(raw, sig.mapper), true

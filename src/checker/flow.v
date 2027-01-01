@@ -2417,6 +2417,7 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 		no_ptr := unsafe { &u8(c.flow_node_opaque.data) }
 		nb_ptr := unsafe { &u64(c.flow_node_bloom.data) }
 		sj_ptr := unsafe { &u32(c.flow_start_jump.data) }
+		mut resolved_calls_state := i8(-1)
 		for flow_id != mem.nil_flow_id && int(flow_id) < flow_len && hops < 256 {
 			hops++
 			ro_v := unsafe { ro_ptr[flow_id] }
@@ -2426,11 +2427,10 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 						return state.initial_type
 					}
 					sj := unsafe { sj_ptr[flow_id] }
-					if sj == u32(flow_id) {
-						break
-					}
 					if sj != 0 {
-						flow_id = mem.FlowId(sj)
+						if sj != u32(flow_id) {
+							flow_id = mem.FlowId(sj)
+						}
 						break
 					}
 					fn_d := unsafe { &flow_nodes[flow_id] }
@@ -2489,26 +2489,35 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 						}
 						break
 					}
-					if (nop & (flow_no_is_assign | flow_no_is_call)) == 0 {
+					try_assign := (nop & flow_no_is_assign) != 0 && !state.is_destructured
+					mut try_call := false
+					if (nop & flow_no_is_call) != 0 && (nop & 2) == 0 {
+						if resolved_calls_state < 0 {
+							resolved_calls_state = if c.resolved_call_sigs.count() > 0 {
+								i8(1)
+							} else {
+								i8(0)
+							}
+						}
+						try_call = resolved_calls_state == 1
+					}
+					if !try_assign && !try_call {
 						break
 					}
 					fn_d := unsafe { &flow_nodes[flow_id] }
-					if (nop & flow_no_is_assign) != 0 && !state.is_destructured
-						&& fn_d.node != mem.nil_node_id {
+					if try_assign && fn_d.node != mem.nil_node_id {
 						if c.flow_assign_matches_skip(fn_d.node, state.prop_atoms[0],
 							state.is_prop_chain) {
 							flow_id = mem.FlowId(unsafe { sj_ptr[flow_id] })
 							continue
 						}
 					}
-					if (nop & flow_no_is_call) != 0 && (nop & 2) == 0
-						&& fn_d.node != mem.nil_node_id && c.resolved_call_sigs.count() > 0 {
+					if try_call && fn_d.node != mem.nil_node_id {
 						if c.should_skip_resolved_flow_call(flow_id, fn_d.node, true) {
 							flow_id = mem.FlowId(unsafe { sj_ptr[flow_id] })
 							continue
 						}
 					}
-					break
 				}
 				break
 			}
