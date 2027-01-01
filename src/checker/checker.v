@@ -242,6 +242,16 @@ mut:
 	hit u32
 }
 
+pub struct FlowSkipEntry {
+pub mut:
+	reach_bloom  u64
+	node_bloom   u64
+	start_jump   u32
+	reach_opaque u8
+	node_opaque  u8
+	pad          u16
+}
+
 struct DiscTypeCacheEntry {
 mut:
 	type_id u32
@@ -403,11 +413,7 @@ pub mut:
 	flow_skip_file             int = -1
 	flow_skip_steps            int
 	flow_skip_steps_file       int = -1
-	flow_node_bloom            []u64
-	flow_reach_bloom           []u64
-	flow_node_opaque           []u8
-	flow_reach_opaque          []u8
-	flow_start_jump            []u32
+	flow_skip                  []FlowSkipEntry
 	rel_scratch_pool           [4]RelationState
 	rel_scratch_used           int
 	inf_ctx_pool               [6]InferenceContext
@@ -862,11 +868,7 @@ pub fn new_checker(env &ProgramEnv, store &TypeStore, shared_relations [5]Relati
 		c.in_progress_ctors = map[mem.TypeId][]mem.SignatureId{}
 		c.flow_state_entries = []FlowStateCacheEntry{}
 		c.active_fn_expr_nodes = []u64{}
-		c.flow_node_bloom = []u64{}
-		c.flow_reach_bloom = []u64{}
-		c.flow_node_opaque = []u8{}
-		c.flow_reach_opaque = []u8{}
-		c.flow_start_jump = []u32{}
+		c.flow_skip = []FlowSkipEntry{}
 		c.tag_memo_entries = []TagMemoEntry{}
 		for fi in 0 .. 8 {
 			c.flow_state_pool[fi].extra_atoms = []mem.AtomId{}
@@ -1010,11 +1012,7 @@ pub fn (mut c Checker) free() {
 		}
 	}
 	unsafe {
-		c.flow_node_bloom.free()
-		c.flow_reach_bloom.free()
-		c.flow_node_opaque.free()
-		c.flow_reach_opaque.free()
-		c.flow_start_jump.free()
+		c.flow_skip.free()
 		if !isnil(c.inst_l1) {
 			mem.free_noscan(c.inst_l1)
 			c.inst_l1 = unsafe { nil }
@@ -1692,35 +1690,11 @@ fn (mut c Checker) reset_per_file_caches() {
 
 fn (mut c Checker) shrink_scratch_pools() {
 	if c.flow_depth == 0 {
-		if c.flow_node_bloom.cap > 1024 {
+		if c.flow_skip.cap > 1024 {
 			unsafe {
-				c.flow_node_bloom.free()
+				c.flow_skip.free()
 			}
-			c.flow_node_bloom = []u64{}
-		}
-		if c.flow_reach_bloom.cap > 1024 {
-			unsafe {
-				c.flow_reach_bloom.free()
-			}
-			c.flow_reach_bloom = []u64{}
-		}
-		if c.flow_node_opaque.cap > 4096 {
-			unsafe {
-				c.flow_node_opaque.free()
-			}
-			c.flow_node_opaque = []u8{}
-		}
-		if c.flow_reach_opaque.cap > 4096 {
-			unsafe {
-				c.flow_reach_opaque.free()
-			}
-			c.flow_reach_opaque = []u8{}
-		}
-		if c.flow_start_jump.cap > 1024 {
-			unsafe {
-				c.flow_start_jump.free()
-			}
-			c.flow_start_jump = []u32{}
+			c.flow_skip = []FlowSkipEntry{}
 		}
 		if c.flow_skip_file >= 0 {
 			c.flow_skip_file = -1

@@ -267,9 +267,11 @@ fn (mut c Checker) resolve_outer_closure_eff_flow(eff_flow_in mem.FlowId, refere
 		}
 		is_outer_captured = cur_fn != mem.nil_node_id && decl_fn != cur_fn
 	}
-	for hop := 0; is_outer_captured && hop < 4 && int(eff_flow) < c.flow_reach_bloom.len
-		&& c.flow_reach_opaque[eff_flow] == 0
-		&& (c.flow_reach_bloom[eff_flow] & bloom_bit) == 0; hop++ {
+	for hop := 0; is_outer_captured && hop < 4 && int(eff_flow) < c.flow_skip.len; hop++ {
+		eff_skip := unsafe { &(&FlowSkipEntry(c.flow_skip.data))[eff_flow] }
+		if eff_skip.reach_opaque != 0 || (eff_skip.reach_bloom & bloom_bit) != 0 {
+			break
+		}
 		eff_fn_d := unsafe { &c.bf.flows.nodes[eff_flow] }
 		if (eff_fn_d.flags & binder.flow_unreachable) != 0 || eff_fn_d.flow_container != cur_fn {
 			break
@@ -590,7 +592,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 				}
 			}
 		}
-		if c.flow_skip_file == c.file_idx && int(eff_flow) < c.flow_reach_bloom.len {
+		if c.flow_skip_file == c.file_idx && int(eff_flow) < c.flow_skip.len {
 			state.can_node_bloom = true
 			new_eff, can_bskip, reassigned_stop := c.resolve_outer_closure_eff_flow(eff_flow,
 				reference, flow_container, target_sym, sym_meta.container, state.bloom_bit,
@@ -608,13 +610,16 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 			eff_flow = new_eff
 			state.can_bloom_skip = can_bskip
 			if state.can_bloom_skip && state.initial_type == declared_type
-				&& int(eff_flow) < c.flow_reach_bloom.len && c.flow_reach_opaque[eff_flow] == 0
-				&& (c.flow_reach_bloom[eff_flow] & state.bloom_bit) == 0 {
-				if can_ref_cache && (!c.suppress_errors || !maybe_def_assign) {
-					c.cache_flow_ref(rkey, declared_type, declared_type)
+				&& int(eff_flow) < c.flow_skip.len {
+				eff_skip := unsafe { &(&FlowSkipEntry(c.flow_skip.data))[eff_flow] }
+				if eff_skip.reach_opaque == 0 && (eff_skip.reach_bloom & state.bloom_bit) == 0 {
+					if can_ref_cache && (!c.suppress_errors || !maybe_def_assign) {
+						c.cache_flow_ref(rkey, declared_type, declared_type)
+					}
+					c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference,
+						declared_type)
+					return declared_type
 				}
-				c.maybe_check_ts2454(maybe_def_assign, flow, target_sym, reference, declared_type)
-				return declared_type
 			}
 		}
 	}
@@ -1649,33 +1654,17 @@ fn (mut c Checker) ensure_flow_skip_index() {
 	}
 	n := c.bf.flows.nodes.len
 	c.flow_skip_file = c.file_idx
-	if c.flow_node_bloom.cap < n {
-		c.flow_node_bloom.ensure_cap(n)
-		c.flow_reach_bloom.ensure_cap(n)
-		c.flow_node_opaque.ensure_cap(n)
-		c.flow_reach_opaque.ensure_cap(n)
-		c.flow_start_jump.ensure_cap(n)
+	if c.flow_skip.cap < n {
+		c.flow_skip.ensure_cap(n)
 	}
-	if c.flow_node_bloom.len < n {
+	if c.flow_skip.len < n {
 		unsafe {
-			c.flow_node_bloom.len = n
-			c.flow_reach_bloom.len = n
-			c.flow_node_opaque.len = n
-			c.flow_reach_opaque.len = n
-			c.flow_start_jump.len = n
+			c.flow_skip.len = n
 		}
 	}
-	node_bloom := unsafe { &u64(c.flow_node_bloom.data) }
-	reach_bloom := unsafe { &u64(c.flow_reach_bloom.data) }
-	node_opaque := unsafe { &u8(c.flow_node_opaque.data) }
-	reach_opaque := unsafe { &u8(c.flow_reach_opaque.data) }
-	start_jump := unsafe { &u32(c.flow_start_jump.data) }
+	skip_ptr := unsafe { &FlowSkipEntry(c.flow_skip.data) }
 	unsafe {
-		node_bloom[0] = 0
-		reach_bloom[0] = 0
-		node_opaque[0] = 0
-		reach_opaque[0] = 0
-		start_jump[0] = 0
+		skip_ptr[0] = FlowSkipEntry{}
 	}
 	c.build_tight_cond_alias_bloom()
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
@@ -1823,10 +1812,6 @@ fn (mut c Checker) ensure_flow_skip_index() {
 				}
 			}
 		}
-		unsafe {
-			node_bloom[i] = m
-			node_opaque[i] = op
-		}
 		mut rb := m
 		mut ro := op & 1
 		mut sj := u32(0)
@@ -1847,16 +1832,17 @@ fn (mut c Checker) ensure_flow_skip_index() {
 					for ai in 0 .. al {
 						ant := int(unsafe { list_buf[ls + ai] })
 						if ant > 0 && ant < i {
-							ant_ro := unsafe { reach_opaque[ant] }
+							ant_e := unsafe { &skip_ptr[ant] }
+							ant_ro := ant_e.reach_opaque
 							if ant_ro == 2 {
 								continue
 							}
 							any_live = true
 							ro |= ant_ro & 1
 							if (ro & 1) == 0 {
-								rb |= unsafe { reach_bloom[ant] }
+								rb |= ant_e.reach_bloom
 							}
-							ant_sj := unsafe { start_jump[ant] }
+							ant_sj := ant_e.start_jump
 							if live_first {
 								sj = ant_sj
 								live_first = false
@@ -1886,7 +1872,8 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			} else {
 				ant := int(fn_data.antecedent)
 				if ant > 0 && ant < i {
-					ant_ro := unsafe { reach_opaque[ant] }
+					ant_e := unsafe { &skip_ptr[ant] }
+					ant_ro := ant_e.reach_opaque
 					if (op & 1) != 0 {
 						ro = 1
 					} else if ant_ro == 2 {
@@ -1894,9 +1881,9 @@ fn (mut c Checker) ensure_flow_skip_index() {
 					} else {
 						ro |= ant_ro & 1
 						if (ro & 1) == 0 {
-							rb |= unsafe { reach_bloom[ant] }
+							rb |= ant_e.reach_bloom
 						}
-						sj = unsafe { start_jump[ant] }
+						sj = ant_e.start_jump
 					}
 				} else if ant >= i && ant < n {
 					has_back = true
@@ -1923,9 +1910,13 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			}
 		}
 		unsafe {
-			reach_bloom[i] = rb
-			reach_opaque[i] = ro
-			start_jump[i] = sj
+			skip_ptr[i] = FlowSkipEntry{
+				reach_bloom:  rb
+				node_bloom:   m
+				start_jump:   sj
+				reach_opaque: ro
+				node_opaque:  op
+			}
 		}
 	}
 	back_cnt := if back_dsts_heap.len > 0 { back_dsts_heap.len } else { back_dsts_len }
@@ -1936,26 +1927,25 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			ptr_view(unsafe { &back_dsts_buf[0] }, back_dsts_len)
 		}
 		propagate_flow_skip_back_edges(n, max_back_ant, back_dsts, flow_nodes, list_buf,
-			list_buf_len, reach_bloom, reach_opaque)
+			list_buf_len, skip_ptr)
 		if back_dsts_heap.len > 0 {
 			unsafe {
 				back_dsts_heap.free()
 			}
 		}
 	}
-	// Repurpose unused start_jump[i] slots on reach_opaque[i] == 1 nodes to cache
+	// Repurpose unused start_jump slots on reach_opaque == 1 nodes to cache
 	// their direct antecedent (and transitively path-compress pure unconditional skips),
 	// avoiding 40-byte FlowNode loads in get_type_at_flow_node / skip_flow_antecedent.
 	for i in 1 .. n {
-		if unsafe { reach_opaque[i] } != 1 {
+		mut e := unsafe { &skip_ptr[i] }
+		if e.reach_opaque != 1 {
 			continue
 		}
 		fn_d := unsafe { &flow_nodes[i] }
 		fl := fn_d.flags
 		if (fl & binder.flow_start) != 0 {
-			unsafe {
-				node_opaque[i] |= flow_no_is_start
-			}
+			e.node_opaque |= flow_no_is_start
 			continue
 		}
 		if (fl & (binder.flow_unreachable | binder.flow_reduce_label | binder.flow_loop_label)) != 0 {
@@ -1966,10 +1956,8 @@ fn (mut c Checker) ensure_flow_skip_index() {
 			if fn_d.list_len == 1 && int(fn_d.list_start) < list_buf_len {
 				ant = u32(unsafe { list_buf[fn_d.list_start] })
 				if ant > 0 && int(ant) < n {
-					unsafe {
-						node_bloom[i] = 0
-						node_opaque[i] = flow_no_fast_ant
-					}
+					e.node_bloom = 0
+					e.node_opaque = flow_no_fast_ant
 				} else {
 					ant = 0
 				}
@@ -1977,43 +1965,41 @@ fn (mut c Checker) ensure_flow_skip_index() {
 		} else {
 			ant = u32(fn_d.antecedent)
 			if ant > 0 && int(ant) < n {
-				unsafe {
-					node_opaque[i] |= flow_no_fast_ant
-				}
+				e.node_opaque |= flow_no_fast_ant
 			} else {
 				ant = 0
 			}
 		}
 		if ant > 0 {
-			if int(ant) < i && unsafe { reach_opaque[ant] } == 1
-				&& (unsafe { node_opaque[ant] } & flow_no_fast_ant) != 0
-				&& (unsafe { node_opaque[ant] } & 5) == 0
-				&& unsafe { node_bloom[ant] } == 0 {
-				next_ant := unsafe { start_jump[ant] }
-				if next_ant > 0 && int(next_ant) < n {
-					ant = next_ant
+			if int(ant) < i {
+				ant_e := unsafe { &skip_ptr[ant] }
+				if ant_e.reach_opaque == 1 && (ant_e.node_opaque & flow_no_fast_ant) != 0
+					&& (ant_e.node_opaque & 5) == 0 && ant_e.node_bloom == 0 {
+					next_ant := ant_e.start_jump
+					if next_ant > 0 && int(next_ant) < n {
+						ant = next_ant
+					}
 				}
 			}
-			unsafe {
-				start_jump[i] = ant
-			}
+			e.start_jump = ant
 		}
 	}
 }
 
 @[direct_array_access; noinline]
-fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow_nodes &binder.FlowNode, list_buf &mem.FlowId, list_buf_len int, reach_bloom &u64, reach_opaque &u8) {
+fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow_nodes &binder.FlowNode, list_buf &mem.FlowId, list_buf_len int, skip_ptr &FlowSkipEntry) {
 	mut min_dirty := n
 	mut any_loop_pass := false
 	mut any_changed := false
 	for bi in back_dsts {
 		fn_data := unsafe { &flow_nodes[bi] }
 		fl := fn_data.flags
-		mut ro_i := unsafe { reach_opaque[bi] }
+		mut e_bi := unsafe { &skip_ptr[bi] }
+		mut ro_i := e_bi.reach_opaque
 		if (ro_i & 1) != 0 {
 			continue
 		}
-		mut rb_i := unsafe { reach_bloom[bi] }
+		mut rb_i := e_bi.reach_bloom
 		mut need := false
 		if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
 			ls := int(fn_data.list_start)
@@ -2022,7 +2008,8 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 				for ai in 0 .. al {
 					ant := int(unsafe { list_buf[ls + ai] })
 					if ant >= bi && ant < n {
-						ant_ro := unsafe { reach_opaque[ant] }
+						ant_e := unsafe { &skip_ptr[ant] }
+						ant_ro := ant_e.reach_opaque
 						if ant_ro == 2 {
 							continue
 						}
@@ -2033,7 +2020,7 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 								break
 							}
 						}
-						ant_rb := unsafe { reach_bloom[ant] }
+						ant_rb := ant_e.reach_bloom
 						if (ant_rb & ~rb_i) != 0 {
 							rb_i |= ant_rb
 							need = true
@@ -2044,14 +2031,15 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 		} else {
 			ant := int(fn_data.antecedent)
 			if ant >= bi && ant < n {
-				ant_ro := unsafe { reach_opaque[ant] }
+				ant_e := unsafe { &skip_ptr[ant] }
+				ant_ro := ant_e.reach_opaque
 				if ant_ro != 2 {
 					if (ant_ro & 1) != 0 || ro_i == 2 {
 						ro_i = if (ant_ro & 1) != 0 { u8(1) } else { u8(0) }
 						need = true
 					}
 					if (ro_i & 1) == 0 {
-						ant_rb := unsafe { reach_bloom[ant] }
+						ant_rb := ant_e.reach_bloom
 						if (ant_rb & ~rb_i) != 0 {
 							rb_i |= ant_rb
 							need = true
@@ -2061,11 +2049,9 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 			}
 		}
 		if need {
-			unsafe {
-				reach_opaque[bi] = ro_i
-				if (ro_i & 1) == 0 {
-					reach_bloom[bi] = rb_i
-				}
+			e_bi.reach_opaque = ro_i
+			if (ro_i & 1) == 0 {
+				e_bi.reach_bloom = rb_i
 			}
 			any_changed = true
 			any_loop_pass = true
@@ -2091,11 +2077,12 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 			if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
 				continue
 			}
-			mut ro := unsafe { reach_opaque[i] }
+			mut e_i := unsafe { &skip_ptr[i] }
+			mut ro := e_i.reach_opaque
 			if (ro & 1) != 0 {
 				continue
 			}
-			mut rb := unsafe { reach_bloom[i] }
+			mut rb := e_i.reach_bloom
 			if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
 				ls := int(fn_data.list_start)
 				al := int(fn_data.list_len)
@@ -2104,7 +2091,8 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 					for ai in 0 .. al {
 						ant := int(unsafe { list_buf[ls + ai] })
 						if ant > 0 && ant < n {
-							ant_ro := unsafe { reach_opaque[ant] }
+							ant_e := unsafe { &skip_ptr[ant] }
+							ant_ro := ant_e.reach_opaque
 							if ant_ro == 2 {
 								continue
 							}
@@ -2113,7 +2101,7 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 								ro = 1
 								break
 							}
-							rb |= unsafe { reach_bloom[ant] }
+							rb |= ant_e.reach_bloom
 						}
 					}
 					if any_live && (ro & 1) == 0 {
@@ -2123,28 +2111,25 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 			} else {
 				ant := int(fn_data.antecedent)
 				if ant > 0 && ant < n {
-					ant_ro := unsafe { reach_opaque[ant] }
+					ant_e := unsafe { &skip_ptr[ant] }
+					ant_ro := ant_e.reach_opaque
 					if ant_ro != 2 {
 						ro = ant_ro & 1
 						if ro == 0 {
-							rb |= unsafe { reach_bloom[ant] }
+							rb |= ant_e.reach_bloom
 						}
 					}
 				}
 			}
-			if ro != unsafe { reach_opaque[i] } {
-				unsafe {
-					reach_opaque[i] = ro
-					if (ro & 1) == 0 {
-						reach_bloom[i] = rb
-					}
+			if ro != e_i.reach_opaque {
+				e_i.reach_opaque = ro
+				if (ro & 1) == 0 {
+					e_i.reach_bloom = rb
 				}
 				pass_changed = true
 				any_changed = true
-			} else if (ro & 1) == 0 && rb != unsafe { reach_bloom[i] } {
-				unsafe {
-					reach_bloom[i] = rb
-				}
+			} else if (ro & 1) == 0 && rb != e_i.reach_bloom {
+				e_i.reach_bloom = rb
 				pass_changed = true
 				any_changed = true
 			}
@@ -2157,8 +2142,9 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 		for bi in back_dsts {
 			fn_data := unsafe { &flow_nodes[bi] }
 			fl := fn_data.flags
-			mut ro_i := unsafe { reach_opaque[bi] }
-			mut rb_i := unsafe { reach_bloom[bi] }
+			mut e_bi := unsafe { &skip_ptr[bi] }
+			mut ro_i := e_bi.reach_opaque
+			mut rb_i := e_bi.reach_bloom
 			if (ro_i & 1) != 0 {
 				continue
 			}
@@ -2170,7 +2156,8 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 					for ai in 0 .. al {
 						ant := int(unsafe { list_buf[ls + ai] })
 						if ant >= bi && ant < n {
-							ant_ro := unsafe { reach_opaque[ant] }
+							ant_e := unsafe { &skip_ptr[ant] }
+							ant_ro := ant_e.reach_opaque
 							if ant_ro == 2 {
 								continue
 							}
@@ -2181,7 +2168,7 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 									break
 								}
 							}
-							ant_rb := unsafe { reach_bloom[ant] }
+							ant_rb := ant_e.reach_bloom
 							if (ant_rb & ~rb_i) != 0 {
 								rb_i |= ant_rb
 								need = true
@@ -2192,14 +2179,15 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 			} else {
 				ant := int(fn_data.antecedent)
 				if ant >= bi && ant < n {
-					ant_ro := unsafe { reach_opaque[ant] }
+					ant_e := unsafe { &skip_ptr[ant] }
+					ant_ro := ant_e.reach_opaque
 					if ant_ro != 2 {
 						if (ant_ro & 1) != 0 || ro_i == 2 {
 							ro_i = if (ant_ro & 1) != 0 { u8(1) } else { u8(0) }
 							need = true
 						}
 						if (ro_i & 1) == 0 {
-							ant_rb := unsafe { reach_bloom[ant] }
+							ant_rb := ant_e.reach_bloom
 							if (ant_rb & ~rb_i) != 0 {
 								rb_i |= ant_rb
 								need = true
@@ -2209,11 +2197,9 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 				}
 			}
 			if need {
-				unsafe {
-					reach_opaque[bi] = ro_i
-					if (ro_i & 1) == 0 {
-						reach_bloom[bi] = rb_i
-					}
+				e_bi.reach_opaque = ro_i
+				if (ro_i & 1) == 0 {
+					e_bi.reach_bloom = rb_i
 				}
 				if bi < min_dirty {
 					min_dirty = bi
@@ -2224,7 +2210,7 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 	if min_dirty < n {
 		for i in min_dirty .. n {
 			unsafe {
-				reach_opaque[i] = 1
+				skip_ptr[i].reach_opaque = 1
 			}
 		}
 	} else if any_loop_pass && any_changed && loop_limit < n {
@@ -2234,11 +2220,12 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 			if (fl & (binder.flow_unreachable | binder.flow_start)) != 0 {
 				continue
 			}
-			mut ro := unsafe { reach_opaque[i] }
+			mut e_i := unsafe { &skip_ptr[i] }
+			mut ro := e_i.reach_opaque
 			if (ro & 1) != 0 {
 				continue
 			}
-			mut rb := unsafe { reach_bloom[i] }
+			mut rb := e_i.reach_bloom
 			if (fl & (binder.flow_reduce_label | binder.flow_label | binder.flow_loop_label)) != 0 {
 				ls := int(fn_data.list_start)
 				al := int(fn_data.list_len)
@@ -2247,7 +2234,8 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 					for ai in 0 .. al {
 						ant := int(unsafe { list_buf[ls + ai] })
 						if ant > 0 && ant < n {
-							ant_ro := unsafe { reach_opaque[ant] }
+							ant_e := unsafe { &skip_ptr[ant] }
+							ant_ro := ant_e.reach_opaque
 							if ant_ro == 2 {
 								continue
 							}
@@ -2256,7 +2244,7 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 								ro = 1
 								break
 							}
-							rb |= unsafe { reach_bloom[ant] }
+							rb |= ant_e.reach_bloom
 						}
 					}
 					if any_live && (ro & 1) == 0 {
@@ -2266,26 +2254,23 @@ fn propagate_flow_skip_back_edges(n int, max_back_ant int, back_dsts []int, flow
 			} else {
 				ant := int(fn_data.antecedent)
 				if ant > 0 && ant < n {
-					ant_ro := unsafe { reach_opaque[ant] }
+					ant_e := unsafe { &skip_ptr[ant] }
+					ant_ro := ant_e.reach_opaque
 					if ant_ro != 2 {
 						ro = ant_ro & 1
 						if ro == 0 {
-							rb |= unsafe { reach_bloom[ant] }
+							rb |= ant_e.reach_bloom
 						}
 					}
 				}
 			}
-			if ro != unsafe { reach_opaque[i] } {
-				unsafe {
-					reach_opaque[i] = ro
-					if (ro & 1) == 0 {
-						reach_bloom[i] = rb
-					}
+			if ro != e_i.reach_opaque {
+				e_i.reach_opaque = ro
+				if (ro & 1) == 0 {
+					e_i.reach_bloom = rb
 				}
-			} else if (ro & 1) == 0 && rb != unsafe { reach_bloom[i] } {
-				unsafe {
-					reach_bloom[i] = rb
-				}
+			} else if (ro & 1) == 0 && rb != e_i.reach_bloom {
+				e_i.reach_bloom = rb
 			}
 		}
 	}
@@ -2319,13 +2304,13 @@ fn (mut c Checker) get_type_at_flow_node(flow_id_in mem.FlowId, mut state FlowAn
 		state.dag_cycle_hits++
 		return state.declared_type
 	}
-	if state.can_node_bloom && int(flow_id_in) < c.flow_reach_bloom.len {
-		ro0 := unsafe { c.flow_reach_opaque[flow_id_in] }
+	if state.can_node_bloom && int(flow_id_in) < c.flow_skip.len {
+		e0 := unsafe { &c.flow_skip[flow_id_in] }
+		ro0 := e0.reach_opaque
 		if ro0 == 2 {
 			return c.store.never_type
 		}
-		if ro0 == 0 && state.can_bloom_skip
-			&& (unsafe { c.flow_reach_bloom[flow_id_in] } & state.bloom_bit) == 0 {
+		if ro0 == 0 && state.can_bloom_skip && (e0.reach_bloom & state.bloom_bit) == 0 {
 			return state.initial_type
 		}
 	}
@@ -2400,9 +2385,7 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
 	list_buf := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
 	list_buf_len := c.bf.flows.list_buf.len
-	use_bloom := state.can_node_bloom && c.flow_reach_bloom.len >= flow_len
-		&& c.flow_reach_opaque.len >= flow_len && c.flow_node_opaque.len >= flow_len
-		&& c.flow_node_bloom.len >= flow_len && c.flow_start_jump.len >= flow_len
+	use_bloom := state.can_node_bloom && c.flow_skip.len >= flow_len
 	if _unlikely_(!use_bloom) {
 		nb_fid, nb_hops, nb_unreach := c.get_type_at_flow_node_walk_nobloom(flow_id, flow_len,
 			bbit, flow_nodes, list_buf, list_buf_len, mut state)
@@ -2412,21 +2395,18 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 		flow_id = nb_fid
 		hops = nb_hops
 	} else {
-		ro_ptr := unsafe { &u8(c.flow_reach_opaque.data) }
-		rb_ptr := unsafe { &u64(c.flow_reach_bloom.data) }
-		no_ptr := unsafe { &u8(c.flow_node_opaque.data) }
-		nb_ptr := unsafe { &u64(c.flow_node_bloom.data) }
-		sj_ptr := unsafe { &u32(c.flow_start_jump.data) }
+		skip_ptr := unsafe { &FlowSkipEntry(c.flow_skip.data) }
 		mut resolved_calls_state := i8(-1)
 		for flow_id != mem.nil_flow_id && int(flow_id) < flow_len && hops < 256 {
 			hops++
-			ro_v := unsafe { ro_ptr[flow_id] }
+			e := unsafe { &skip_ptr[flow_id] }
+			ro_v := e.reach_opaque
 			if ro_v == 0 {
-				if (unsafe { rb_ptr[flow_id] } & bbit) == 0 {
+				if (e.reach_bloom & bbit) == 0 {
 					if can_bloom_skip {
 						return state.initial_type
 					}
-					sj := unsafe { sj_ptr[flow_id] }
+					sj := e.start_jump
 					if sj != 0 {
 						if sj != u32(flow_id) {
 							flow_id = mem.FlowId(sj)
@@ -2444,7 +2424,7 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 							}
 							ant0 := unsafe { list_buf[fn_d.list_start] }
 							if ant0 != mem.nil_flow_id && int(ant0) < int(flow_id)
-								&& unsafe { ro_ptr[ant0] } == 0 {
+								&& unsafe { skip_ptr[ant0].reach_opaque } == 0 {
 								flow_id = ant0
 								continue
 							}
@@ -2457,7 +2437,7 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 					}
 					break
 				}
-				if (unsafe { nb_ptr[flow_id] } & bbit) != 0 {
+				if (e.node_bloom & bbit) != 0 {
 					break
 				}
 				fn_d := unsafe { &flow_nodes[flow_id] }
@@ -2477,14 +2457,14 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 				break
 			}
 			if ro_v == 1 {
-				nop := unsafe { no_ptr[flow_id] }
+				nop := e.node_opaque
 				if (nop & flow_no_fast_ant) != 0 {
 					if (nop & 4) != 0 {
 						return c.store.never_type
 					}
 					if (nop & 1) == 0 {
-						if (unsafe { nb_ptr[flow_id] } & bbit) == 0 {
-							flow_id = mem.FlowId(unsafe { sj_ptr[flow_id] })
+						if (e.node_bloom & bbit) == 0 {
+							flow_id = mem.FlowId(e.start_jump)
 							continue
 						}
 						break
@@ -2508,13 +2488,13 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 					if try_assign && fn_d.node != mem.nil_node_id {
 						if c.flow_assign_matches_skip(fn_d.node, state.prop_atoms[0],
 							state.is_prop_chain) {
-							flow_id = mem.FlowId(unsafe { sj_ptr[flow_id] })
+							flow_id = mem.FlowId(e.start_jump)
 							continue
 						}
 					}
 					if try_call && fn_d.node != mem.nil_node_id {
 						if c.should_skip_resolved_flow_call(flow_id, fn_d.node, true) {
-							flow_id = mem.FlowId(unsafe { sj_ptr[flow_id] })
+							flow_id = mem.FlowId(e.start_jump)
 							continue
 						}
 					}
@@ -2779,8 +2759,9 @@ fn (mut c Checker) should_skip_resolved_flow_call(flow_id mem.FlowId, node mem.N
 		if !rs.has_type_predicate() && (c.store.flags(c.get_sig_ret_type(rsig)) & tf_never) == 0 {
 			if has_bloom_slot {
 				unsafe {
-					c.flow_node_bloom[flow_id] = 0
-					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
+					mut e := &c.flow_skip[flow_id]
+					e.node_bloom = 0
+					e.node_opaque = (e.node_opaque & 0xf8) | 2
 				}
 			}
 			return true
@@ -3008,7 +2989,7 @@ fn (mut c Checker) resolve_flow_reduce_label_many(flow_id mem.FlowId, red_len in
 }
 
 @[direct_array_access; inline]
-fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, can_bloom_skip bool, rlen int, bbit u64, ro_ptr &u8, rb_ptr &u64, no_ptr &u8, nb_ptr &u64, sj_ptr &u32, sj_len int, flow_nodes &binder.FlowNode, flow_len int, mut state FlowAnalysisState) (mem.FlowId, mem.TypeId) {
+fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, can_bloom_skip bool, bbit u64, skip_ptr &FlowSkipEntry, skip_len int, flow_nodes &binder.FlowNode, flow_len int, mut state FlowAnalysisState) (mem.FlowId, mem.TypeId) {
 	mut ant := ant_in
 	list_buf := unsafe { &mem.FlowId(c.bf.flows.list_buf.data) }
 	list_buf_len := c.bf.flows.list_buf.len
@@ -3018,37 +2999,36 @@ fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, 
 		}
 		mut ro_a := u8(0)
 		mut rb_hit := true
-		if can_node_bloom && int(ant) < rlen {
-			ro_a = unsafe { ro_ptr[ant] }
+		if can_node_bloom && int(ant) < skip_len {
+			e := unsafe { &skip_ptr[ant] }
+			ro_a = e.reach_opaque
 			if ro_a == 2 {
 				return ant, c.store.never_type
 			}
 			if ro_a == 0 {
-				rb_hit = (unsafe { rb_ptr[ant] } & bbit) != 0
+				rb_hit = (e.reach_bloom & bbit) != 0
 				if !rb_hit {
 					if can_bloom_skip {
 						return ant, state.initial_type
 					}
-					if int(ant) < sj_len {
-						sj := unsafe { sj_ptr[ant] }
-						if sj != 0 && sj != u32(ant) {
-							ant = mem.FlowId(sj)
-							continue
-						}
+					sj := e.start_jump
+					if sj != 0 && sj != u32(ant) {
+						ant = mem.FlowId(sj)
+						continue
 					}
-				} else if (unsafe { nb_ptr[ant] } & bbit) != 0 {
+				} else if (e.node_bloom & bbit) != 0 {
 					break
 				}
 			} else {
-				nop := unsafe { no_ptr[ant] }
+				nop := e.node_opaque
 				if (nop & flow_no_fast_ant) != 0 {
 					if (nop & 4) != 0 {
 						state.narrowed_to_never = true
 						return ant, c.store.never_type
 					}
 					if (nop & 1) == 0 {
-						if (unsafe { nb_ptr[ant] } & bbit) == 0 {
-							ant = mem.FlowId(unsafe { sj_ptr[ant] })
+						if (e.node_bloom & bbit) == 0 {
+							ant = mem.FlowId(e.start_jump)
 							continue
 						}
 						break
@@ -3060,7 +3040,7 @@ fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, 
 					if ad.node != mem.nil_node_id
 						&& c.flow_assign_matches_skip(ad.node, state.prop_atoms[0],
 							state.is_prop_chain) {
-						ant = mem.FlowId(unsafe { sj_ptr[ant] })
+						ant = mem.FlowId(e.start_jump)
 						continue
 					}
 					break
@@ -3105,7 +3085,7 @@ fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, 
 				if ro_a == 0 && !rb_hit {
 					ant0 := unsafe { list_buf[ad.list_start] }
 					if ant0 != mem.nil_flow_id && int(ant0) < int(ant)
-						&& unsafe { ro_ptr[ant0] } == 0 {
+						&& unsafe { skip_ptr[ant0].reach_opaque } == 0 {
 						ant = ant0
 						continue
 					}
@@ -3122,7 +3102,7 @@ fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, 
 		}
 		if ad.antecedent != mem.nil_flow_id
 			&& ((afl & binder.flow_array_mutation) != 0
-				|| (can_node_bloom && int(ant) < rlen && ro_a == 0)) {
+				|| (can_node_bloom && int(ant) < skip_len && ro_a == 0)) {
 			ant = ad.antecedent
 			continue
 		}
@@ -3135,14 +3115,9 @@ fn (mut c Checker) skip_flow_antecedent(ant_in mem.FlowId, can_node_bloom bool, 
 fn (mut c Checker) resolve_flow_label_huge(list_ptr &mem.FlowId, list_start int, ant_len int, mut state FlowAnalysisState) mem.TypeId {
 	can_node_bloom := state.can_node_bloom
 	can_bloom_skip := state.can_bloom_skip
-	rlen := c.flow_reach_bloom.len
+	skip_len := c.flow_skip.len
 	bbit := state.bloom_bit
-	ro_ptr := unsafe { &u8(c.flow_reach_opaque.data) }
-	rb_ptr := unsafe { &u64(c.flow_reach_bloom.data) }
-	no_ptr := unsafe { &u8(c.flow_node_opaque.data) }
-	nb_ptr := unsafe { &u64(c.flow_node_bloom.data) }
-	sj_ptr := unsafe { &u32(c.flow_start_jump.data) }
-	sj_len := c.flow_start_jump.len
+	skip_ptr := unsafe { &FlowSkipEntry(c.flow_skip.data) }
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
 	flow_len := c.bf.flows.nodes.len
 	huge_mark := state.flow_arena.mark()
@@ -3156,8 +3131,8 @@ fn (mut c Checker) resolve_flow_label_huge(list_ptr &mem.FlowId, list_start int,
 		mut ant := unsafe { list_ptr[list_start + i] }
 		mut t := mem.nil_type_id
 		if can_node_bloom {
-			ant, t = c.skip_flow_antecedent(ant, true, can_bloom_skip, rlen, bbit, ro_ptr,
-				rb_ptr, no_ptr, nb_ptr, sj_ptr, sj_len, flow_nodes, flow_len, mut state)
+			ant, t = c.skip_flow_antecedent(ant, true, can_bloom_skip, bbit, skip_ptr, skip_len,
+				flow_nodes, flow_len, mut state)
 		} else if ant != mem.nil_flow_id && int(ant) < flow_len {
 			ad := unsafe { &flow_nodes[ant] }
 			if (ad.flags & binder.flow_start) != 0
@@ -3211,14 +3186,9 @@ fn (mut c Checker) resolve_flow_label_huge(list_ptr &mem.FlowId, list_start int,
 fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, ant_len int, mut state FlowAnalysisState) mem.TypeId {
 	can_node_bloom := state.can_node_bloom
 	can_bloom_skip := state.can_bloom_skip
-	rlen := c.flow_reach_bloom.len
+	skip_len := c.flow_skip.len
 	bbit := state.bloom_bit
-	ro_ptr := unsafe { &u8(c.flow_reach_opaque.data) }
-	rb_ptr := unsafe { &u64(c.flow_reach_bloom.data) }
-	no_ptr := unsafe { &u8(c.flow_node_opaque.data) }
-	nb_ptr := unsafe { &u64(c.flow_node_bloom.data) }
-	sj_ptr := unsafe { &u32(c.flow_start_jump.data) }
-	sj_len := c.flow_start_jump.len
+	skip_ptr := unsafe { &FlowSkipEntry(c.flow_skip.data) }
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
 	flow_len := c.bf.flows.nodes.len
 	mut s_parts := [64]mem.TypeId{}
@@ -3231,8 +3201,8 @@ fn (mut c Checker) resolve_flow_label_mid(list_ptr &mem.FlowId, list_start int, 
 		mut ant := unsafe { list_ptr[list_start + i] }
 		mut t := mem.nil_type_id
 		if can_node_bloom {
-			ant, t = c.skip_flow_antecedent(ant, true, can_bloom_skip, rlen, bbit, ro_ptr,
-				rb_ptr, no_ptr, nb_ptr, sj_ptr, sj_len, flow_nodes, flow_len, mut state)
+			ant, t = c.skip_flow_antecedent(ant, true, can_bloom_skip, bbit, skip_ptr, skip_len,
+				flow_nodes, flow_len, mut state)
 		} else if ant != mem.nil_flow_id && int(ant) < flow_len {
 			ad := unsafe { &flow_nodes[ant] }
 			if (ad.flags & binder.flow_start) != 0
@@ -3301,10 +3271,11 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 	mut t0_saved := mem.nil_type_id
 	if c.is_short_flow_decl(mut state) {
 		ant0 := unsafe { list_ptr[list_start] }
-		if state.can_node_bloom && state.can_bloom_skip && int(ant0) < c.flow_reach_bloom.len
-			&& unsafe { c.flow_reach_opaque[ant0] } == 0
-			&& (unsafe { c.flow_reach_bloom[ant0] } & state.bloom_bit) == 0 {
-			return state.declared_type
+		if state.can_node_bloom && state.can_bloom_skip && int(ant0) < c.flow_skip.len {
+			e0 := unsafe { &c.flow_skip[ant0] }
+			if e0.reach_opaque == 0 && (e0.reach_bloom & state.bloom_bit) == 0 {
+				return state.declared_type
+			}
 		}
 		t0 := c.get_type_at_flow_node(ant0, mut state)
 		if t0 == state.declared_type {
@@ -3321,14 +3292,9 @@ fn (mut c Checker) resolve_flow_label_many(flow_id mem.FlowId, ant_len int, mut 
 fn (mut c Checker) resolve_flow_label_small_tail(list_ptr &mem.FlowId, list_start int, ant_len int, start_i int, t0_saved mem.TypeId, mut state FlowAnalysisState) mem.TypeId {
 	can_node_bloom := state.can_node_bloom
 	can_bloom_skip := state.can_bloom_skip
-	rlen := c.flow_reach_bloom.len
+	skip_len := c.flow_skip.len
 	bbit := state.bloom_bit
-	ro_ptr := unsafe { &u8(c.flow_reach_opaque.data) }
-	rb_ptr := unsafe { &u64(c.flow_reach_bloom.data) }
-	no_ptr := unsafe { &u8(c.flow_node_opaque.data) }
-	nb_ptr := unsafe { &u64(c.flow_node_bloom.data) }
-	sj_ptr := unsafe { &u32(c.flow_start_jump.data) }
-	sj_len := c.flow_start_jump.len
+	skip_ptr := unsafe { &FlowSkipEntry(c.flow_skip.data) }
 	flow_nodes := unsafe { &binder.FlowNode(c.bf.flows.nodes.data) }
 	flow_len := c.bf.flows.nodes.len
 	mut s_parts := [8]mem.TypeId{}
@@ -3346,8 +3312,8 @@ fn (mut c Checker) resolve_flow_label_small_tail(list_ptr &mem.FlowId, list_star
 		mut ant := unsafe { list_ptr[list_start + i] }
 		mut t := mem.nil_type_id
 		if can_node_bloom {
-			ant, t = c.skip_flow_antecedent(ant, true, can_bloom_skip, rlen, bbit, ro_ptr,
-				rb_ptr, no_ptr, nb_ptr, sj_ptr, sj_len, flow_nodes, flow_len, mut state)
+			ant, t = c.skip_flow_antecedent(ant, true, can_bloom_skip, bbit, skip_ptr, skip_len,
+				flow_nodes, flow_len, mut state)
 		} else if ant != mem.nil_flow_id && int(ant) < flow_len {
 			ad := unsafe { &flow_nodes[ant] }
 			if (ad.flags & binder.flow_start) != 0
@@ -3482,11 +3448,12 @@ fn (mut c Checker) get_type_at_flow_node_worker(flow_id mem.FlowId, flags binder
 		}
 		if ant_len == 2 {
 			ant0 := unsafe { lp[ls] }
-			if state.can_node_bloom && state.can_bloom_skip && int(ant0) < c.flow_reach_bloom.len
-				&& unsafe { c.flow_reach_opaque[ant0] } == 0
-				&& (unsafe { c.flow_reach_bloom[ant0] } & state.bloom_bit) == 0
-				&& c.is_short_flow_decl(mut state) {
-				return state.declared_type
+			if state.can_node_bloom && state.can_bloom_skip && int(ant0) < c.flow_skip.len {
+				e0 := unsafe { &c.flow_skip[ant0] }
+				if e0.reach_opaque == 0 && (e0.reach_bloom & state.bloom_bit) == 0
+					&& c.is_short_flow_decl(mut state) {
+					return state.declared_type
+				}
 			}
 			t0 := c.get_type_at_flow_node(ant0, mut state)
 			if t0 == state.declared_type && c.is_short_flow_decl(mut state) {
@@ -3957,8 +3924,8 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 		return ant_ty
 	}
 	has_skip := flow_id != mem.nil_flow_id && state.can_node_bloom
-		&& c.flow_skip_file == c.file_idx && int(flow_id) < c.flow_node_opaque.len
-	cached_op := if has_skip { c.flow_node_opaque[flow_id] } else { u8(0) }
+		&& c.flow_skip_file == c.file_idx && int(flow_id) < c.flow_skip.len
+	cached_op := if has_skip { unsafe { c.flow_skip[flow_id].node_opaque } } else { u8(0) }
 	if (cached_op & 4) != 0 {
 		state.narrowed_to_never = true
 		return c.store.never_type
@@ -3971,7 +3938,8 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 			if has_skip {
 				ck0 := node_key(c.sf.file_id, call_node)
 				if !c.active_flow_calls.contains(ck0) && !c.active_call_exprs.contains(ck0) {
-					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 4
+					mut e := unsafe { &c.flow_skip[flow_id] }
+					e.node_opaque = (e.node_opaque & 0xf8) | 4
 				}
 			}
 			state.narrowed_to_never = true
@@ -3979,8 +3947,9 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 		}
 		if resolved && !has_asserts {
 			if has_skip {
-				c.flow_node_bloom[flow_id] = 0
-				c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
+				mut e := unsafe { &c.flow_skip[flow_id] }
+				e.node_bloom = 0
+				e.node_opaque = (e.node_opaque & 0xf8) | 2
 			}
 			return ant_ty
 		}
@@ -3988,11 +3957,12 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 			ck0 := node_key(c.sf.file_id, call_node)
 			if !c.active_flow_calls.contains(ck0) && !c.active_call_exprs.contains(ck0) {
 				cm, cop := c.collect_call_bloom(callee, args)
+				mut e := unsafe { &c.flow_skip[flow_id] }
 				if !cop {
-					c.flow_node_bloom[flow_id] = cm
-					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
+					e.node_bloom = cm
+					e.node_opaque = (e.node_opaque & 0xf8) | 2
 				} else {
-					c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 3
+					e.node_opaque = (e.node_opaque & 0xf8) | 3
 				}
 			}
 		}
@@ -4043,8 +4013,9 @@ fn (mut c Checker) narrow_type_by_call_at_flow(ant_ty mem.TypeId, flow_id mem.Fl
 			}
 		}
 		if pred_sigs == 0 && has_skip && !c.active_call_exprs.contains(ckey) {
-			c.flow_node_bloom[flow_id] = 0
-			c.flow_node_opaque[flow_id] = (c.flow_node_opaque[flow_id] & 0xf8) | 2
+			mut e := unsafe { &c.flow_skip[flow_id] }
+			e.node_bloom = 0
+			e.node_opaque = (e.node_opaque & 0xf8) | 2
 		}
 		if pred_sigs > 0 {
 			if pred_sigs == 1 && first_pred_sig != mem.nil_signature_id {
