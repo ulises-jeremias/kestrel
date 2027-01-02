@@ -7,6 +7,8 @@ module checker
 // re-checks only those files in deterministic order.
 // ============================================================================
 
+pub const no_reentry_depth = u32(0xffff_ffff)
+
 pub struct SharedRules {
 pub:
 	enabled      bool
@@ -23,6 +25,7 @@ pub mut:
 	cycle_seq       u32
 	limit_seq       u32
 	file_gen        u32 = 1
+	rel_cycle_seq   u32
 }
 
 pub fn new_shared_rules(mode CheckExecutionMode, alone bool) SharedRules {
@@ -69,6 +72,31 @@ pub fn (mut r SharedRules) note_limit() {
 	if r.enabled && r.track_limits {
 		r.saw_limit = true
 	}
+}
+
+@[inline; noalloc]
+pub fn (mut r SharedRules) note_rel_cycle() {
+	r.rel_cycle_seq++
+	if r.enabled && r.track_cycles {
+		r.saw_cycle = true
+	}
+}
+
+// outer_cycle_tainted reports whether a re-entry or loop dependency reached
+// state opened strictly before `entry_depth` (modeling tsrs sharedresults.rs).
+// Self-contained inner cycles (`reentry_depth >= entry_depth`, including
+// `no_reentry_depth`) do not taint the enclosing computation.
+@[inline; noalloc]
+pub fn outer_cycle_tainted(reentry_depth u32, entry_depth u32) bool {
+	return reentry_depth < entry_depth
+}
+
+// is_outer_cycle_tainted reports whether an inner frame observed either an
+// outer-cycle re-entry (`reentry_depth < entry_depth`) or an instantiation/
+// relation limit bump relative to `limit_before`.
+@[inline; noalloc]
+pub fn (r &SharedRules) is_outer_cycle_tainted(reentry_depth u32, entry_depth u32, limit_before u32) bool {
+	return reentry_depth < entry_depth || r.limit_seq != limit_before
 }
 
 @[inline; noalloc]

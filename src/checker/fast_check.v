@@ -18,27 +18,251 @@ fn C.sched_yield() i32
 
 const facts_places = 4096
 const facts_words = 2048
+const facts_priv_slots = 2048
+const facts_priv_mask = u64(facts_priv_slots - 1)
+const facts_priv_probe = 16
 const facts_shards = 16
 const facts_max_workers = 64
+const facts_wait_stride = 8
 const facts_fact_mask = (u64(1) << 40) - 1
 const facts_thread_mask = ((u64(1) << 16) - 1) << 40
 const facts_waited_bit = u64(1) << 63
 const facts_wait_step_ns = i64(2_000_000)
 const facts_longest_wait_ms = i64(5000)
 
+const facts_trace_table_cap = 131072
+const facts_trace_table_mask = u64(facts_trace_table_cap - 1)
+const facts_trace_state_priv = u64(1) << 40
+const facts_trace_state_pub = u64(1) << 41
+const facts_trace_state_dup_priv = u64(1) << 42
+const facts_trace_state_priv_after_pub = u64(1) << 43
+const facts_trace_state_pub_after_priv = u64(1) << 44
+
+struct FactsTrace {
+mut:
+	mu                     C.pthread_mutex_t
+	table                  &u64 = unsafe { nil }
+	table_overflow         u64
+	exact_unique_priv      u64
+	exact_unique_pub       u64
+	exact_both             u64
+	begin_calls            u64
+	begin_won              u64
+	begin_priv_hit         u64
+	begin_priv_bloom_fp    u64
+	begin_slot_coll        u64
+	begin_self_reenter     u64
+	wait_enter             u64
+	wait_won               u64
+	wait_lost_priv         u64
+	wait_lost_priv_fp      u64
+	wait_lost_other        u64
+	wait_loops             u64
+	wait_circles           u64
+	wait_timeouts          u64
+	wait_total_ms          u64
+	wait_max_ms            u64
+	end_pub                u64
+	end_priv               u64
+	end_transient          u64
+	end_priv_dup           u64
+	end_priv_bloom_already u64
+	end_priv_after_pub     u64
+	end_pub_after_priv     u64
+	end_woke               u64
+	leave_calls            u64
+	leave_released         u64
+	tag_begin              [5]u64
+	tag_won                [5]u64
+	tag_priv_hit           [5]u64
+	tag_priv_fp            [5]u64
+	tag_slot_coll          [5]u64
+	tag_wait               [5]u64
+	tag_wait_ms            [5]u64
+	tag_end_pub            [5]u64
+	tag_end_priv           [5]u64
+	tag_end_priv_dup       [5]u64
+}
+
+@[inline]
+fn fact_tag_idx(fact u64) int {
+	return match fact >> 37 {
+		0 { 0 }
+		2 { 1 }
+		4 { 2 }
+		5 { 3 }
+		6 { 4 }
+		else { 0 }
+	}
+}
+
+fn new_facts_trace() &FactsTrace {
+	mut t := &FactsTrace{
+		table: mem.alloc_noscan_array[u64](facts_trace_table_cap)
+	}
+	unsafe {
+		C.pthread_mutex_init(&t.mu, nil)
+	}
+	return t
+}
+
+fn (mut t FactsTrace) free() {
+	if !isnil(t.table) {
+		unsafe {
+			C.pthread_mutex_destroy(&t.mu)
+			mem.free_noscan(t.table)
+			t.table = nil
+		}
+	}
+}
+
+fn (mut t FactsTrace) is_exact_priv(fact u64) bool {
+	C.pthread_mutex_lock(&t.mu)
+	mut idx := ((fact * u64(0x9e3779b97f4a7c15)) >> 40) & facts_trace_table_mask
+	mut found := false
+	for _ in 0 .. 64 {
+		entry := unsafe { t.table[idx] }
+		if entry == 0 {
+			break
+		}
+		if (entry & facts_fact_mask) == fact {
+			found = (entry & facts_trace_state_priv) != 0
+			break
+		}
+		idx = (idx + 1) & facts_trace_table_mask
+	}
+	C.pthread_mutex_unlock(&t.mu)
+	return found
+}
+
+fn (mut t FactsTrace) note_end(fact u64, is_private bool) {
+	C.pthread_mutex_lock(&t.mu)
+	mut idx := ((fact * u64(0x9e3779b97f4a7c15)) >> 40) & facts_trace_table_mask
+	mut stored := false
+	for _ in 0 .. 64 {
+		entry := unsafe { t.table[idx] }
+		if entry == 0 {
+			st := if is_private {
+				t.exact_unique_priv++
+				facts_trace_state_priv
+			} else {
+				t.exact_unique_pub++
+				facts_trace_state_pub
+			}
+			unsafe {
+				t.table[idx] = fact | st
+			}
+			stored = true
+			break
+		}
+		if (entry & facts_fact_mask) == fact {
+			mut next := entry
+			had_priv := (entry & facts_trace_state_priv) != 0
+			had_pub := (entry & facts_trace_state_pub) != 0
+			if is_private {
+				if had_priv {
+					next |= facts_trace_state_dup_priv
+					mem.atomic_fetch_add_rlx_u64(&t.end_priv_dup, 1)
+					mem.atomic_fetch_add_rlx_u64(&t.tag_end_priv_dup[fact_tag_idx(fact)], 1)
+				} else {
+					t.exact_unique_priv++
+					next |= facts_trace_state_priv
+					if had_pub {
+						t.exact_both++
+						next |= facts_trace_state_priv_after_pub
+						mem.atomic_fetch_add_rlx_u64(&t.end_priv_after_pub, 1)
+					}
+				}
+			} else if !had_pub {
+				t.exact_unique_pub++
+				next |= facts_trace_state_pub
+				if had_priv {
+					t.exact_both++
+					next |= facts_trace_state_pub_after_priv
+					mem.atomic_fetch_add_rlx_u64(&t.end_pub_after_priv, 1)
+				}
+			}
+			unsafe {
+				t.table[idx] = next
+			}
+			stored = true
+			break
+		}
+		idx = (idx + 1) & facts_trace_table_mask
+	}
+	if !stored {
+		t.table_overflow++
+	}
+	C.pthread_mutex_unlock(&t.mu)
+}
+
+fn (mut t FactsTrace) update_max_wait(ms u64) {
+	for {
+		cur := mem.atomic_load_rlx_u64(&t.wait_max_ms)
+		if ms <= cur {
+			return
+		}
+		if mem.atomic_cas_acq_rel_u64(&t.wait_max_ms, cur, ms) {
+			return
+		}
+	}
+}
+
+fn (f &FactsInWork) dump_trace() {
+	if isnil(f.trace) {
+		return
+	}
+	t := f.trace
+	mut pop := u64(0)
+	for i in 0 .. facts_words {
+		mut w := mem.atomic_load_rlx_u64(unsafe { f.priv + i })
+		for w != 0 {
+			w &= w - 1
+			pop++
+		}
+	}
+	mut exact_used := u64(0)
+	for i in 0 .. facts_priv_slots {
+		if mem.atomic_load_rlx_u64(unsafe { f.priv_exact + i }) != 0 {
+			exact_used++
+		}
+	}
+	ovf := mem.atomic_load_rlx_u64(&f.priv_has_overflow)
+	tot_bits := u64(facts_words * 64)
+	fp_pct := if t.begin_priv_hit > 0 {
+		f64(t.begin_priv_bloom_fp) * 100.0 / f64(t.begin_priv_hit)
+	} else {
+		0.0
+	}
+	fill_pct := f64(pop) * 100.0 / f64(tot_bits)
+	eprintln('[FACTS_TRACE] begin=${t.begin_calls} won=${t.begin_won} priv_hit=${t.begin_priv_hit} priv_fp=${t.begin_priv_bloom_fp} (${fp_pct:.2f}%) slot_coll=${t.begin_slot_coll} self_reenter=${t.begin_self_reenter}')
+	eprintln('[FACTS_TRACE] wait=${t.wait_enter} wait_won=${t.wait_won} wait_lost_priv=${t.wait_lost_priv} (fp=${t.wait_lost_priv_fp}) wait_lost_other=${t.wait_lost_other} loops=${t.wait_loops} circles=${t.wait_circles} timeouts=${t.wait_timeouts} total_ms=${t.wait_total_ms} max_ms=${t.wait_max_ms}')
+	eprintln('[FACTS_TRACE] end_pub=${t.end_pub} end_priv=${t.end_priv} end_tr=${t.end_transient} dup_priv=${t.end_priv_dup} bloom_already=${t.end_priv_bloom_already} priv_after_pub=${t.end_priv_after_pub} pub_after_priv=${t.end_pub_after_priv} woke=${t.end_woke} leave=${t.leave_calls}/${t.leave_released}')
+	eprintln('[FACTS_TRACE] priv_exact=${exact_used}/${facts_priv_slots} ovf=${ovf} priv_bits=${pop}/${tot_bits} (${fill_pct:.2f}%) uniq_priv=${t.exact_unique_priv} uniq_pub=${t.exact_unique_pub} both=${t.exact_both} overflow=${t.table_overflow}')
+	names := ['sym', 'rm', 'ta', 'ret', 'sig']
+	for i in 0 .. 5 {
+		eprintln('[FACTS_TRACE] tag=${names[i]} begin=${t.tag_begin[i]} won=${t.tag_won[i]} priv_hit=${t.tag_priv_hit[i]} priv_fp=${t.tag_priv_fp[i]} slot_coll=${t.tag_slot_coll[i]} wait=${t.tag_wait[i]} wait_ms=${t.tag_wait_ms[i]} end_pub=${t.tag_end_pub[i]} end_priv=${t.tag_end_priv[i]} dup_priv=${t.tag_end_priv_dup[i]}')
+	}
+}
+
 struct FactShard {
 mut:
 	mu   C.pthread_mutex_t
 	cond C.pthread_cond_t
+	pad  [5]u64
 }
 
 @[nocopy]
 pub struct FactsInWork {
 mut:
-	places      &u64       = unsafe { nil }
-	priv        &u64       = unsafe { nil }
-	shards      &FactShard = unsafe { nil }
-	worker_wait [64]u64
+	places            &u64 = unsafe { nil }
+	priv              &u64 = unsafe { nil }
+	priv_exact        &u64 = unsafe { nil }
+	priv_has_overflow u64
+	shards            &FactShard  = unsafe { nil }
+	trace             &FactsTrace = unsafe { nil }
+	pad_hdr           [2]u64
+	worker_wait       [facts_max_workers * facts_wait_stride]u64
 }
 
 @[inline]
@@ -55,6 +279,7 @@ pub fn new_facts_in_work() &FactsInWork {
 	// `mem.alloc_noscan_array` uses `C.calloc`, so buffers are already zero-initialized.
 	mut places := mem.alloc_noscan_array[u64](facts_places)
 	mut priv := mem.alloc_noscan_array[u64](facts_words)
+	mut priv_exact := mem.alloc_noscan_array[u64](facts_priv_slots)
 	mut shards := mem.alloc_noscan_array[FactShard](facts_shards)
 	unsafe {
 		for i in 0 .. facts_shards {
@@ -62,14 +287,30 @@ pub fn new_facts_in_work() &FactsInWork {
 			C.pthread_cond_init(&shards[i].cond, nil)
 		}
 	}
+	trace := if os.getenv('KESTREL_TRACE_FACTS') == '1' {
+		new_facts_trace()
+	} else {
+		unsafe { &FactsTrace(nil) }
+	}
 	return &FactsInWork{
-		places: places
-		priv:   priv
-		shards: shards
+		places:     places
+		priv:       priv
+		priv_exact: priv_exact
+		shards:     shards
+		trace:      trace
 	}
 }
 
 pub fn (mut f FactsInWork) free() {
+	if !isnil(f.trace) {
+		f.trace.free()
+		$if !gcboehm ? {
+			unsafe {
+				free(f.trace)
+			}
+		}
+		f.trace = unsafe { nil }
+	}
 	if !isnil(f.shards) {
 		unsafe {
 			for i in 0 .. facts_shards {
@@ -92,11 +333,22 @@ pub fn (mut f FactsInWork) free() {
 			f.priv = nil
 		}
 	}
+	if !isnil(f.priv_exact) {
+		unsafe {
+			mem.free_noscan(f.priv_exact)
+			f.priv_exact = nil
+		}
+	}
+}
+
+@[inline]
+fn fact_hash(fact u64) u64 {
+	return (fact * u64(0x9e3779b97f4a7c15)) >> 40
 }
 
 @[inline]
 fn fact_slot_idx(fact u64) u64 {
-	return ((fact * u64(0x9e3779b97f4a7c15)) >> 40) & u64(facts_places - 1)
+	return fact_hash(fact) & u64(facts_places - 1)
 }
 
 @[inline]
@@ -106,10 +358,56 @@ fn (f &FactsInWork) place_ptr_slot(slot_idx u64) &u64 {
 
 @[inline]
 fn (f &FactsInWork) is_private(fact u64) bool {
-	h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
+	h := fact_hash(fact)
+	mut idx := h & facts_priv_mask
+	for _ in 0 .. facts_priv_probe {
+		cur := mem.atomic_load_acq_u64(unsafe { f.priv_exact + idx })
+		if cur == 0 {
+			break
+		}
+		if cur == fact {
+			return true
+		}
+		idx = (idx + 1) & facts_priv_mask
+	}
+	if mem.atomic_load_acq_u64(&f.priv_has_overflow) != 0 {
+		widx := (h >> 6) & u64(facts_words - 1)
+		bit := u64(1) << (h & 63)
+		return (mem.atomic_load_rlx_u64(unsafe { f.priv + widx }) & bit) != 0
+	}
+	return false
+}
+
+@[noinline]
+fn (mut f FactsInWork) mark_private(fact u64) {
+	h := fact_hash(fact)
+	mut idx := h & facts_priv_mask
+	for _ in 0 .. facts_priv_probe {
+		ptr := unsafe { f.priv_exact + idx }
+		cur := mem.atomic_load_acq_u64(ptr)
+		if cur == fact {
+			return
+		}
+		if cur == 0 {
+			if mem.atomic_cas_acq_rel_u64(ptr, 0, fact) {
+				return
+			}
+			if mem.atomic_load_acq_u64(ptr) == fact {
+				return
+			}
+		}
+		idx = (idx + 1) & facts_priv_mask
+	}
+	// Probe chain full: set fallback Bloom bit first, then publish overflow flag.
 	widx := (h >> 6) & u64(facts_words - 1)
 	bit := u64(1) << (h & 63)
-	return (mem.atomic_load_rlx_u64(unsafe { f.priv + widx }) & bit) != 0
+	pptr := unsafe { f.priv + widx }
+	if (mem.atomic_load_rlx_u64(pptr) & bit) == 0 {
+		atomic_fetch_or_u64(pptr, bit)
+	}
+	if mem.atomic_load_rlx_u64(&f.priv_has_overflow) == 0 {
+		mem.atomic_store_rel_u64(&f.priv_has_overflow, 1)
+	}
 }
 
 @[direct_array_access]
@@ -128,13 +426,78 @@ fn (f &FactsInWork) is_circle(fact u64, me u64) bool {
 		if hw < 0 || hw >= facts_max_workers {
 			return false
 		}
-		next_fact := mem.atomic_load_acq_u64(unsafe { &f.worker_wait[0] + hw })
+		next_fact := mem.atomic_load_acq_u64(unsafe { &f.worker_wait[0] + hw * facts_wait_stride })
 		if next_fact == 0 {
 			return false
 		}
 		cur_fact = next_fact
 	}
 	return true
+}
+
+@[noinline]
+fn (mut f FactsInWork) trace_begin_call(fact u64) {
+	mem.atomic_fetch_add_rlx_u64(&f.trace.begin_calls, 1)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.tag_begin[fact_tag_idx(fact)], 1)
+}
+
+@[noinline]
+fn (mut f FactsInWork) trace_begin_priv(fact u64) {
+	tag := fact_tag_idx(fact)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.begin_priv_hit, 1)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.tag_priv_hit[tag], 1)
+	if !f.trace.is_exact_priv(fact) {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.begin_priv_bloom_fp, 1)
+		mem.atomic_fetch_add_rlx_u64(&f.trace.tag_priv_fp[tag], 1)
+	}
+}
+
+@[noinline]
+fn (mut f FactsInWork) trace_wait_done(fact u64, start_ms i64, loops u64, hit_circle bool, hit_timeout bool, won bool, is_priv_after bool) {
+	elapsed := u64(time.ticks() - start_ms)
+	tag := fact_tag_idx(fact)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.wait_enter, 1)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.tag_wait[tag], 1)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.wait_loops, loops)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.wait_total_ms, elapsed)
+	mem.atomic_fetch_add_rlx_u64(&f.trace.tag_wait_ms[tag], elapsed)
+	f.trace.update_max_wait(elapsed)
+	if hit_circle {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.wait_circles, 1)
+	}
+	if hit_timeout {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.wait_timeouts, 1)
+	}
+	if won {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.wait_won, 1)
+	} else if is_priv_after {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.wait_lost_priv, 1)
+		if !f.trace.is_exact_priv(fact) {
+			mem.atomic_fetch_add_rlx_u64(&f.trace.wait_lost_priv_fp, 1)
+		}
+	} else {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.wait_lost_other, 1)
+	}
+}
+
+@[noinline]
+fn (mut f FactsInWork) trace_end(fact u64, is_private bool) {
+	tag := fact_tag_idx(fact)
+	if is_private {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.end_priv, 1)
+		mem.atomic_fetch_add_rlx_u64(&f.trace.tag_end_priv[tag], 1)
+		h := fact_hash(fact)
+		widx := (h >> 6) & u64(facts_words - 1)
+		bit := u64(1) << (h & 63)
+		if (mem.atomic_load_rlx_u64(unsafe { f.priv + widx }) & bit) != 0 {
+			mem.atomic_fetch_add_rlx_u64(&f.trace.end_priv_bloom_already, 1)
+		}
+		f.trace.note_end(fact, true)
+	} else {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.end_pub, 1)
+		mem.atomic_fetch_add_rlx_u64(&f.trace.tag_end_pub[tag], 1)
+		f.trace.note_end(fact, false)
+	}
 }
 
 @[noinline]
@@ -153,21 +516,33 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 		if !isnil(cancel) && cancel.is_cancelled() {
 			return false
 		}
+		mem.cpu_pause()
 	}
 	shard := unsafe { &f.shards[slot_idx & u64(facts_shards - 1)] }
-	ww_ptr := unsafe { &f.worker_wait[0] + w }
+	ww_ptr := unsafe { &f.worker_wait[0] + w * facts_wait_stride }
 	start_ms := time.ticks()
 	C.pthread_mutex_lock(&shard.mu)
 	mem.atomic_store_rel_u64(ww_ptr, fact)
+	mut loops := u64(0)
+	mut hit_circle := false
+	mut hit_timeout := false
 	for {
 		now := mem.atomic_load_acq_u64(place_ptr)
-		if (now & facts_fact_mask) != fact || (!isnil(cancel) && cancel.is_cancelled())
-			|| (time.ticks() - start_ms) >= facts_longest_wait_ms || f.is_circle(fact, me) {
+		if (now & facts_fact_mask) != fact || (!isnil(cancel) && cancel.is_cancelled()) {
+			break
+		}
+		if (time.ticks() - start_ms) >= facts_longest_wait_ms {
+			hit_timeout = true
+			break
+		}
+		if f.is_circle(fact, me) {
+			hit_circle = true
 			break
 		}
 		if !mem.atomic_cas_acq_rel_u64(place_ptr, now, now | facts_waited_bit) {
 			continue
 		}
+		loops++
 		mut ts := C.timespec{}
 		C.clock_gettime(C.CLOCK_REALTIME, &ts)
 		add_ns := ts.tv_nsec + facts_wait_step_ns
@@ -181,21 +556,49 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 	}
 	mem.atomic_store_rel_u64(ww_ptr, 0)
 	C.pthread_mutex_unlock(&shard.mu)
-	return !f.is_private(fact) && mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
+	is_priv_after := f.is_private(fact)
+	won := !is_priv_after && mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
+	if !isnil(f.trace) {
+		f.trace_wait_done(fact, start_ms, loops, hit_circle, hit_timeout, won, is_priv_after)
+	}
+	return won
 }
 
 pub fn (mut f FactsInWork) begin(fact u64, me u64, cancel &mem.CancelToken) bool {
-	if me == 0 || fact == 0 || (fact & ~facts_fact_mask) != 0 || f.is_private(fact) {
+	if me == 0 || fact == 0 || (fact & ~facts_fact_mask) != 0 {
+		return false
+	}
+	if !isnil(f.trace) {
+		f.trace_begin_call(fact)
+	}
+	if f.is_private(fact) {
+		if !isnil(f.trace) {
+			f.trace_begin_priv(fact)
+		}
 		return false
 	}
 	slot_idx := fact_slot_idx(fact)
 	place_ptr := f.place_ptr_slot(slot_idx)
 	if mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me) {
+		if !isnil(f.trace) {
+			mem.atomic_fetch_add_rlx_u64(&f.trace.begin_won, 1)
+			mem.atomic_fetch_add_rlx_u64(&f.trace.tag_won[fact_tag_idx(fact)], 1)
+		}
 		return true
 	}
 	now := mem.atomic_load_acq_u64(place_ptr)
-	if (now & facts_fact_mask) == fact && (now & facts_thread_mask) != me {
-		return f.wait(fact, me, slot_idx, cancel)
+	if (now & facts_fact_mask) == fact {
+		if (now & facts_thread_mask) != me {
+			return f.wait(fact, me, slot_idx, cancel)
+		}
+		if !isnil(f.trace) {
+			mem.atomic_fetch_add_rlx_u64(&f.trace.begin_self_reenter, 1)
+		}
+		return false
+	}
+	if !isnil(f.trace) {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.begin_slot_coll, 1)
+		mem.atomic_fetch_add_rlx_u64(&f.trace.tag_slot_coll[fact_tag_idx(fact)], 1)
 	}
 	return false
 }
@@ -209,15 +612,40 @@ fn (mut f FactsInWork) tell_shard(shard_idx u64) {
 }
 
 pub fn (mut f FactsInWork) end(fact u64, is_private bool) {
+	if fact == 0 || (fact & ~facts_fact_mask) != 0 {
+		return
+	}
+	if !isnil(f.trace) {
+		f.trace_end(fact, is_private)
+	}
 	if is_private {
-		h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
-		widx := (h >> 6) & u64(facts_words - 1)
-		bit := u64(1) << (h & 63)
-		atomic_fetch_or_u64(unsafe { f.priv + widx }, bit)
+		f.mark_private(fact)
 	}
 	slot_idx := fact_slot_idx(fact)
 	prev := atomic_swap_u64(f.place_ptr_slot(slot_idx), 0)
 	if (prev & facts_waited_bit) != 0 {
+		if !isnil(f.trace) {
+			mem.atomic_fetch_add_rlx_u64(&f.trace.end_woke, 1)
+		}
+		f.tell_shard(slot_idx)
+	}
+}
+
+// end_transient releases waiters on `fact` without permanently marking it private,
+// so a subsequent worker outside a transient cycle or probe can retry publishing it.
+pub fn (mut f FactsInWork) end_transient(fact u64) {
+	if fact == 0 || (fact & ~facts_fact_mask) != 0 {
+		return
+	}
+	if !isnil(f.trace) {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.end_transient, 1)
+	}
+	slot_idx := fact_slot_idx(fact)
+	prev := atomic_swap_u64(f.place_ptr_slot(slot_idx), 0)
+	if (prev & facts_waited_bit) != 0 {
+		if !isnil(f.trace) {
+			mem.atomic_fetch_add_rlx_u64(&f.trace.end_woke, 1)
+		}
 		f.tell_shard(slot_idx)
 	}
 }
@@ -226,12 +654,18 @@ pub fn (mut f FactsInWork) leave(me u64) {
 	if me == 0 || isnil(f.places) {
 		return
 	}
+	if !isnil(f.trace) {
+		mem.atomic_fetch_add_rlx_u64(&f.trace.leave_calls, 1)
+	}
 	mut woke_mask := u32(0)
 	for i in 0 .. facts_places {
 		ptr := unsafe { f.places + i }
 		now := mem.atomic_load_acq_u64(ptr)
 		if (now & facts_thread_mask) == me {
 			prev := atomic_swap_u64(ptr, 0)
+			if !isnil(f.trace) {
+				mem.atomic_fetch_add_rlx_u64(&f.trace.leave_released, 1)
+			}
 			if (prev & facts_waited_bit) != 0 {
 				woke_mask |= u32(1) << u32(i & (facts_shards - 1))
 			}
@@ -4482,6 +4916,9 @@ pub fn run_fast_check_with_options(env &ProgramEnv, worker_count int, pool_opts 
 	if trace_mem {
 		emit_fast_check_mem_trace(env, shared_state.store, shared_state.rels, shared_state.sym_cache,
 			shared_state, eff_workers, rss_pre)
+	}
+	if !isnil(facts) && !isnil(facts.trace) {
+		facts.dump_trace()
 	}
 	mut stats := collect_checker_stats(env, shared_state.store, shared_state.rels, elapsed_shared,
 		u64(n), recheck_count, parts_helped_val)
