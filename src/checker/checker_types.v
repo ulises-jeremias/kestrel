@@ -163,12 +163,186 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 		return c.resolve_symbol_with_meaning_nonshared(node, leaf_meaning, ns_meaning,
 			rkey, mtag)
 	}
+	if mtag == 1 && c.file_idx == c.checking_file_idx && c.checking_file_idx >= 0
+		&& !c.sf.is_declaration_file {
+		if c.st_cur_sym_file == c.checking_file_idx && voidptr(c.st_cur_sym_sf) == voidptr(c.sf) {
+			dnid := st_node_dense_idx(c.sf, node)
+			if dnid > 0 && dnid < c.st_cur_sym_len {
+				cached := unsafe { c.st_cur_sym[dnid] }
+				gen := unsafe { c.st_cur_sym[0] }
+				if (cached >> 24) == gen {
+					return GlobalSymbolId((cached & shared_cur_sym_val_mask) - 1)
+				}
+			}
+		}
+		return c.resolve_symbol_cur_shared(node, leaf_meaning, ns_meaning, rkey)
+	}
 	if rkey != 0 {
 		if cached := c.res_sym_l1_get(rkey) {
 			return GlobalSymbolId(cached - 1)
 		}
 	}
 	return c.resolve_symbol_with_meaning_miss(node, leaf_meaning, ns_meaning, rkey)
+}
+
+const shared_cur_sym_sym_limit = 0x00ff_fffe
+const shared_cur_sym_val_mask = u32(0x00ff_ffff)
+
+@[noinline]
+fn (mut c Checker) prepare_shared_cur_sym() u32 {
+	if isnil(c.sf) || c.sf.is_declaration_file || c.checking_file_idx < 0
+		|| c.file_idx != c.checking_file_idx || c.env.symbols.len >= shared_cur_sym_sym_limit {
+		return 0
+	}
+	need := c.sf.tree.next_id
+	if need <= 1 || need > st_cur_sym_max_nodes {
+		c.reset_st_cur_sym()
+		return 0
+	}
+	mut gen := u32(0)
+	if isnil(c.st_cur_sym) || c.st_cur_sym_cap < need
+		|| (c.st_cur_sym_cap > st_cur_sym_shrink_cap && need <= (st_cur_sym_shrink_cap >> 1)) {
+		mut new_cap := u32(1024)
+		for new_cap < need {
+			new_cap <<= 1
+		}
+		if new_cap > st_cur_sym_max_nodes {
+			new_cap = st_cur_sym_max_nodes
+		}
+		if !isnil(c.st_cur_sym) {
+			mem.free_noscan(c.st_cur_sym)
+		}
+		c.st_cur_sym = mem.alloc_noscan_array[u32](int(new_cap))
+		c.st_cur_sym_cap = new_cap
+		gen = 1
+	} else {
+		prev_gen := unsafe { c.st_cur_sym[0] }
+		if prev_gen == 0 || prev_gen >= 255 {
+			unsafe {
+				C.memset(c.st_cur_sym, 0, uint(c.st_cur_sym_cap) * sizeof(u32))
+			}
+			gen = 1
+		} else {
+			gen = prev_gen + 1
+		}
+	}
+	unsafe {
+		c.st_cur_sym[0] = gen
+	}
+	c.st_cur_sym_len = need
+	c.st_cur_sym_sf = c.sf
+	c.st_cur_sym_file = c.checking_file_idx
+	return gen
+}
+
+@[direct_array_access; inline]
+fn (mut c Checker) resolve_symbol_body(node mem.NodeId, k ast.SyntaxKind, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags, no_local_syms bool, id_atom mem.AtomId, is_global_only_id bool, bf_bloom_checked bool) GlobalSymbolId {
+	mut res_gid := nil_global_symbol_id
+	if k == .identifier {
+		if id_atom != mem.empty_atom_id {
+			if is_global_only_id || bf_bloom_checked {
+				if !is_global_only_id {
+					// bf_bloom_checked implies !no_local_syms and c.cur_nr already synced to c.bf.
+					mut local_sym := c.cur_nr.resolve_atom(node, id_atom, leaf_meaning)
+					if local_sym == mem.nil_symbol_id
+						&& _unlikely_(c.sf.is_js() && node != mem.nil_node_id
+							&& c.is_inside_jsdoc_node(node)) {
+						local_sym = c.cur_nr.resolve_atom(c.sf.root, id_atom, leaf_meaning)
+					}
+					if local_sym != mem.nil_symbol_id {
+						gid := c.current_global_id(local_sym)
+						if gid != nil_global_symbol_id {
+							if (c.env.symbol_flags(gid) & binder.sym_alias) != 0
+								&& (leaf_meaning & ~binder.sym_alias) != 0 {
+								target := c.resolve_alias(gid)
+								if target != nil_global_symbol_id && target != gid
+									&& (c.env.symbol_flags(target) & binder.sym_alias) == 0
+									&& (c.env.symbol_flags(target) & (leaf_meaning & ~binder.sym_alias)) == 0 {
+									// Value-only / non-type alias does not shadow outer/global type meaning.
+								} else {
+									res_gid = gid
+								}
+							} else {
+								res_gid = gid
+							}
+						}
+					}
+				}
+				if res_gid == nil_global_symbol_id {
+					if !no_local_syms && c.bf_has_mod_decls_fast(unsafe { c.worker_ring() }) {
+						res_gid = c.resolve_in_enclosing_modules(node, id_atom, leaf_meaning)
+					}
+					if res_gid == nil_global_symbol_id {
+						res_gid = c.resolve_global_name_atom(id_atom, leaf_meaning)
+					}
+				}
+			} else {
+				res_gid = c.resolve_name_atom(node, id_atom, leaf_meaning)
+			}
+			if res_gid == nil_global_symbol_id && id_atom == c.jsx_atom {
+				res_gid = c.get_jsx_namespace_symbol()
+			}
+		}
+	} else {
+		res_gid = c.resolve_qualified_or_prop_symbol(node, k, leaf_meaning, ns_meaning)
+	}
+	return res_gid
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) resolve_symbol_cur_shared(node mem.NodeId, leaf_meaning binder.SymbolFlags, ns_meaning binder.SymbolFlags, rkey u64) GlobalSymbolId {
+	dnid := st_node_dense_idx(c.sf, node)
+	if dnid == 0 || dnid >= st_cur_sym_max_nodes || c.env.symbols.len >= shared_cur_sym_sym_limit {
+		return c.resolve_symbol_with_meaning_miss(node, leaf_meaning, ns_meaning, rkey)
+	}
+	mut gen := u32(0)
+	if voidptr(c.st_cur_sym_sf) == voidptr(c.sf) && c.st_cur_sym_file == c.checking_file_idx {
+		if dnid >= c.st_cur_sym_len {
+			return c.resolve_symbol_with_meaning_miss(node, leaf_meaning, ns_meaning, rkey)
+		}
+		gen = unsafe { c.st_cur_sym[0] }
+		cached := unsafe { c.st_cur_sym[dnid] }
+		if (cached >> 24) == gen {
+			return GlobalSymbolId((cached & shared_cur_sym_val_mask) - 1)
+		}
+	} else {
+		gen = c.prepare_shared_cur_sym()
+		if gen == 0 || dnid >= c.st_cur_sym_len {
+			return c.resolve_symbol_with_meaning_miss(node, leaf_meaning, ns_meaning, rkey)
+		}
+	}
+	k := c.sf.kind(node)
+	no_local_syms := c.bf.symbols.items.len <= 1
+	id_atom := if k == .identifier { c.sf.tree.identifier_atom(node) } else { mem.empty_atom_id }
+	mut is_global_only_id := false
+	mut bf_bloom_checked := false
+	if k == .identifier && id_atom != mem.empty_atom_id {
+		if no_local_syms {
+			is_global_only_id = true
+		} else if !isnil(c.bf.atom_bloom_ptr) {
+			bf_bloom_checked = true
+			if voidptr(c.cur_nr.bound) != voidptr(c.bf) {
+				c.sync_cur_nr_fast()
+			}
+			if id_atom != c.cur_nr.const_atom && id_atom != c.cur_nr.default_atom
+				&& !c.bf.may_contain_atom(id_atom) {
+				is_global_only_id = true
+			}
+		}
+	}
+	res_gid := c.resolve_symbol_body(node, k, leaf_meaning, ns_meaning, no_local_syms, id_atom,
+		is_global_only_id, bf_bloom_checked)
+	val := u32(res_gid) + 1
+	if voidptr(c.st_cur_sym_sf) == voidptr(c.sf) && c.st_cur_sym_file == c.checking_file_idx
+		&& dnid > 0 && dnid < c.st_cur_sym_len && val <= shared_cur_sym_val_mask {
+		gen_now := unsafe { c.st_cur_sym[0] }
+		if gen_now == gen {
+			unsafe {
+				c.st_cur_sym[dnid] = (gen_now << 24) | val
+			}
+		}
+	}
+	return res_gid
 }
 
 @[direct_array_access; noinline]
@@ -299,55 +473,8 @@ fn (mut c Checker) resolve_symbol_with_meaning_miss(node mem.NodeId, leaf_meanin
 			return GlobalSymbolId(sc - 1)
 		}
 	}
-	mut res_gid := nil_global_symbol_id
-	if k == .identifier {
-		if id_atom != mem.empty_atom_id {
-			if is_global_only_id || bf_bloom_checked {
-				if !is_global_only_id {
-					// bf_bloom_checked implies !no_local_syms and c.cur_nr already synced to c.bf.
-					mut local_sym := c.cur_nr.resolve_atom(node, id_atom, leaf_meaning)
-					if local_sym == mem.nil_symbol_id
-						&& _unlikely_(c.sf.is_js() && node != mem.nil_node_id
-							&& c.is_inside_jsdoc_node(node)) {
-						local_sym = c.cur_nr.resolve_atom(c.sf.root, id_atom, leaf_meaning)
-					}
-					if local_sym != mem.nil_symbol_id {
-						gid := c.current_global_id(local_sym)
-						if gid != nil_global_symbol_id {
-							if (c.env.symbol_flags(gid) & binder.sym_alias) != 0
-								&& (leaf_meaning & ~binder.sym_alias) != 0 {
-								target := c.resolve_alias(gid)
-								if target != nil_global_symbol_id && target != gid
-									&& (c.env.symbol_flags(target) & binder.sym_alias) == 0
-									&& (c.env.symbol_flags(target) & (leaf_meaning & ~binder.sym_alias)) == 0 {
-									// Value-only / non-type alias does not shadow outer/global type meaning.
-								} else {
-									res_gid = gid
-								}
-							} else {
-								res_gid = gid
-							}
-						}
-					}
-				}
-				if res_gid == nil_global_symbol_id {
-					if !no_local_syms && c.bf_has_mod_decls_fast(unsafe { c.worker_ring() }) {
-						res_gid = c.resolve_in_enclosing_modules(node, id_atom, leaf_meaning)
-					}
-					if res_gid == nil_global_symbol_id {
-						res_gid = c.resolve_global_name_atom(id_atom, leaf_meaning)
-					}
-				}
-			} else {
-				res_gid = c.resolve_name_atom(node, id_atom, leaf_meaning)
-			}
-			if res_gid == nil_global_symbol_id && id_atom == c.jsx_atom {
-				res_gid = c.get_jsx_namespace_symbol()
-			}
-		}
-	} else {
-		res_gid = c.resolve_qualified_or_prop_symbol(node, k, leaf_meaning, ns_meaning)
-	}
+	res_gid := c.resolve_symbol_body(node, k, leaf_meaning, ns_meaning, no_local_syms, id_atom,
+		is_global_only_id, bf_bloom_checked)
 	if rkey != 0 {
 		mut val := u32(res_gid) + 1
 		if share_cross_file && (res_gid != nil_global_symbol_id || k != .identifier)
@@ -7682,9 +7809,17 @@ fn free_union_buf(mut buf []mem.TypeId, stack_ptr voidptr) {
 
 // Compact 64B recent-call slot overlaid in the upper half of c.union_l1 (slots 1024..2047).
 // Lower half (slots 0..1023) holds 1024 x 16B UnionL1Slot entries; upper half holds 256 x 64B entries.
+// Tail (slots 2048..7168) holds UnionLongCache (2-way 1024-slot exact cache + 16384-TypeId ring) for len 14..512.
 const union_l1_pair_mask = u64(1023)
+const union_l1_base_slots = 2048
 const union_call_multi_slots = 256
 const union_call_multi_max_len = 13
+const union_long_slots = 1024
+const union_long_arena_len = 16384
+const union_long_min_len = 14
+const union_long_max_len = 512
+// UnionLongCache: 16B header + 1024*16B slots + 16384*4B arena = 81936B = 5121 * 16B UnionL1Slot.
+const union_long_cache_l1_slots = 5121
 
 struct UnionCallMultiSlot {
 mut:
@@ -7694,15 +7829,103 @@ mut:
 	members [union_call_multi_max_len]mem.TypeId
 }
 
+struct UnionLongSlot {
+mut:
+	hash   u32
+	off    u32
+	len    u32
+	result mem.TypeId
+}
+
+struct UnionLongCache {
+mut:
+	arena_head u32
+	pad0       u32
+	pad1       u64
+	slots      [union_long_slots]UnionLongSlot
+	arena      [union_long_arena_len]mem.TypeId
+}
+
+@[inline]
+fn (mut c Checker) ensure_union_l1_ex() &UnionL1Slot {
+	if _unlikely_(isnil(c.union_l1)) {
+		c.union_l1 = mem.alloc_noscan_array[UnionL1Slot](union_l1_base_slots +
+			union_long_cache_l1_slots)
+	}
+	return c.union_l1
+}
+
+@[direct_array_access; inline]
+fn union_seq_hash(types []mem.TypeId) u64 {
+	mut mh := u64(types.len) * u64(0x9e37_79b9_7f4a_7c15)
+	for t in types {
+		mh = (mh ^ u64(u32(t))) * u64(0xbf58_476d_1ce4_e5b9)
+		mh ^= mh >> 29
+	}
+	return mh
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) get_union_type_long_cached(types []mem.TypeId) mem.TypeId {
+	mut ul1 := c.ensure_union_l1_ex()
+	mut lc := unsafe { &UnionLongCache(voidptr(&ul1[union_l1_base_slots])) }
+	mh := union_seq_hash(types)
+	h32 := u32(mh ^ (mh >> 32))
+	n := u32(types.len)
+	idx := int(mh & u64(union_long_slots - 2))
+	s0 := unsafe { &lc.slots[idx] }
+	if s0.len == n && s0.hash == h32 && s0.result != mem.nil_type_id
+		&& s0.off + n <= lc.arena_head && !isnil(types.data) {
+		if unsafe { C.memcmp(&lc.arena[s0.off], types.data, uint(n) * sizeof(mem.TypeId)) } == 0 {
+			return s0.result
+		}
+	}
+	s1 := unsafe { &lc.slots[idx + 1] }
+	if s1.len == n && s1.hash == h32 && s1.result != mem.nil_type_id
+		&& s1.off + n <= lc.arena_head && !isnil(types.data) {
+		if unsafe { C.memcmp(&lc.arena[s1.off], types.data, uint(n) * sizeof(mem.TypeId)) } == 0 {
+			return s1.result
+		}
+	}
+	res := c.get_union_type_uncached_heap_body(types)
+	if res != mem.nil_type_id && res != c.store.error_type && res != c.store.resolving_type
+		&& !isnil(types.data) {
+		if lc.arena_head + n > u32(union_long_arena_len) {
+			unsafe {
+				C.memset(&lc.slots[0], 0, uint(union_long_slots) * sizeof(UnionLongSlot))
+			}
+			lc.arena_head = 0
+		}
+		off := lc.arena_head
+		unsafe {
+			C.memcpy(&lc.arena[off], types.data, uint(n) * sizeof(mem.TypeId))
+		}
+		lc.arena_head = off + n
+		mut w0 := unsafe { &lc.slots[idx] }
+		mut w1 := unsafe { &lc.slots[idx + 1] }
+		mut dst := if w0.len == 0 {
+			w0
+		} else if w1.len == 0 {
+			w1
+		} else if ((mh >> 16) & 1) == 0 {
+			w0
+		} else {
+			w1
+		}
+		dst.hash = h32
+		dst.off = off
+		dst.len = n
+		dst.result = res
+	}
+	return res
+}
+
 @[direct_array_access; noinline]
 fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
-	if types.len >= 2 && types.len <= union_call_multi_max_len {
-		mut ul1 := c.ensure_union_l1()
-		mut mh := u64(types.len) * u64(0x9e37_79b9_7f4a_7c15)
-		for t in types {
-			mh = (mh ^ u64(u32(t))) * u64(0xbf58_476d_1ce4_e5b9)
-			mh ^= mh >> 29
-		}
+	min_mc_len := if c.store.shared { 5 } else { 2 }
+	if types.len >= min_mc_len && types.len <= union_call_multi_max_len {
+		mut ul1 := c.ensure_union_l1_ex()
+		mh := union_seq_hash(types)
 		h32 := u32(mh ^ (mh >> 32))
 		mut mslot := unsafe {
 			&UnionCallMultiSlot(voidptr(&ul1[1024])) + int(mh & u64(union_call_multi_slots - 1))
@@ -7730,6 +7953,9 @@ fn (mut c Checker) get_union_type_uncached_heap(types []mem.TypeId) mem.TypeId {
 			}
 		}
 		return res_mc
+	}
+	if types.len >= union_long_min_len && types.len <= union_long_max_len {
+		return c.get_union_type_long_cached(types)
 	}
 	return c.get_union_type_uncached_heap_body(types)
 }
@@ -9201,7 +9427,7 @@ pub fn (mut c Checker) get_union_type_2(t0 mem.TypeId, t1 mem.TypeId) mem.TypeId
 		}
 		mut uslot := unsafe { &UnionL1Slot(nil) }
 		if c.store.shared {
-			ul1 := c.ensure_union_l1()
+			ul1 := c.ensure_union_l1_ex()
 			uh := (u64(u32(t0)) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(t1)) * u64(0xbf58_476d_1ce4_e5b9))
 			uslot = unsafe { &ul1[(uh >> 54) & union_l1_pair_mask] }
 			if uslot.hit == 1 && uslot.t0 == u32(t0) && uslot.t1 == u32(t1) {
@@ -9221,7 +9447,7 @@ pub fn (mut c Checker) get_union_type_2(t0 mem.TypeId, t1 mem.TypeId) mem.TypeId
 	}
 	mut uslot := unsafe { &UnionL1Slot(nil) }
 	if c.store.shared {
-		ul1 := c.ensure_union_l1()
+		ul1 := c.ensure_union_l1_ex()
 		uh := (u64(u32(t0)) * u64(0x9e37_79b9_7f4a_7c15)) ^ (u64(u32(t1)) * u64(0xbf58_476d_1ce4_e5b9))
 		uslot = unsafe { &ul1[(uh >> 54) & union_l1_pair_mask] }
 		if uslot.hit == 1 && uslot.t0 == u32(t0) && uslot.t1 == u32(t1) {
