@@ -15,9 +15,20 @@ const rel_l1_key_mask = u64(0x3fff_ffff_ffff_ffff)
 const var_coord_slots = 2048
 const var_coord_shards = 4
 const var_coord_key_mask = u64(0x0000_00ff_ffff_ffff)
+const var_coord_owner_mask = ((u64(1) << 23) - 1) << 40
 const var_coord_waited_bit = u64(1) << 63
 const var_coord_wait_ns = i64(5_000_000)
 const var_coord_max_wait_ms = i64(50)
+const var_wide_cache_ways = 4
+const var_wide_cache_buckets = 1024
+const var_wide_cache_mask = u64(var_wide_cache_buckets - 1)
+const var_cache_valid_bit = u64(0x8000_0000_0000_0000)
+
+struct VarCacheBucket {
+mut:
+	keys [4]u64
+	vals [4]u64
+}
 
 struct VarShard {
 mut:
@@ -27,12 +38,13 @@ mut:
 
 pub struct SharedVarianceCoord {
 mut:
-	var_cache &FastSharedPairCache = unsafe { nil }
-	places    &u64                 = unsafe { nil }
-	shards    &VarShard            = unsafe { nil }
+	var_cache      &FastSharedPairCache = unsafe { nil }
+	var_cache_wide &VarCacheBucket      = unsafe { nil }
+	places         &u64                 = unsafe { nil }
+	shards         &VarShard            = unsafe { nil }
 }
 
-fn new_shared_variance_coord(cache_slots int) &SharedVarianceCoord {
+pub fn new_shared_variance_coord(cache_slots int) &SharedVarianceCoord {
 	mut places := mem.alloc_noscan_array[u64](var_coord_slots)
 	mut shards := mem.alloc_noscan_array[VarShard](var_coord_shards)
 	unsafe {
@@ -50,7 +62,7 @@ fn new_shared_variance_coord(cache_slots int) &SharedVarianceCoord {
 	}
 }
 
-fn (mut vc SharedVarianceCoord) free() {
+pub fn (mut vc SharedVarianceCoord) free() {
 	if !isnil(vc.shards) {
 		unsafe {
 			for i in 0 .. var_coord_shards {
@@ -67,6 +79,12 @@ fn (mut vc SharedVarianceCoord) free() {
 			vc.places = nil
 		}
 	}
+	if !isnil(vc.var_cache_wide) {
+		unsafe {
+			mem.free_noscan(vc.var_cache_wide)
+			vc.var_cache_wide = nil
+		}
+	}
 	if !isnil(vc.var_cache) {
 		unsafe {
 			vc.var_cache.free()
@@ -77,7 +95,40 @@ fn (mut vc SharedVarianceCoord) free() {
 }
 
 @[inline]
-fn (vc &SharedVarianceCoord) get_cached(target_type mem.TypeId) ?u64 {
+pub fn (vc &SharedVarianceCoord) has_wide_cache() bool {
+	return !isnil(unsafe {
+		&VarCacheBucket(voidptr(mem.atomic_load_acq_u64(&u64(&vc.var_cache_wide))))
+	})
+}
+
+@[noinline]
+fn (mut vc SharedVarianceCoord) ensure_var_cache_wide() ?&VarCacheBucket {
+	existing := unsafe {
+		&VarCacheBucket(voidptr(mem.atomic_load_acq_u64(&u64(&vc.var_cache_wide))))
+	}
+	if !isnil(existing) {
+		return existing
+	}
+	if isnil(vc.shards) {
+		return none
+	}
+	shard := unsafe { &vc.shards[0] }
+	C.pthread_mutex_lock(&shard.mu)
+	cur := unsafe {
+		&VarCacheBucket(voidptr(mem.atomic_load_acq_u64(&u64(&vc.var_cache_wide))))
+	}
+	if !isnil(cur) {
+		C.pthread_mutex_unlock(&shard.mu)
+		return cur
+	}
+	buckets := mem.alloc_noscan_array[VarCacheBucket](var_wide_cache_buckets)
+	mem.atomic_store_rel_u64(unsafe { &u64(&vc.var_cache_wide) }, u64(voidptr(buckets)))
+	C.pthread_mutex_unlock(&shard.mu)
+	return buckets
+}
+
+@[inline]
+pub fn (vc &SharedVarianceCoord) get_cached(target_type mem.TypeId) ?u64 {
 	if isnil(vc.var_cache) {
 		return none
 	}
@@ -90,7 +141,7 @@ fn (vc &SharedVarianceCoord) get_cached(target_type mem.TypeId) ?u64 {
 }
 
 @[noinline]
-fn (mut vc SharedVarianceCoord) publish(target_type mem.TypeId, packed u64) {
+pub fn (mut vc SharedVarianceCoord) publish(target_type mem.TypeId, packed u64) {
 	if isnil(vc.var_cache) || target_type == mem.nil_type_id {
 		return
 	}
@@ -98,8 +149,105 @@ fn (mut vc SharedVarianceCoord) publish(target_type mem.TypeId, packed u64) {
 	vc.var_cache.insert_or_get(u64(target_type), v32)
 }
 
+@[inline]
+pub fn (vc &SharedVarianceCoord) get_cached_wide(target_type mem.TypeId) ?u64 {
+	buckets := unsafe {
+		&VarCacheBucket(voidptr(mem.atomic_load_acq_u64(&u64(&vc.var_cache_wide))))
+	}
+	if isnil(buckets) || target_type == mem.nil_type_id {
+		return none
+	}
+	key := u64(u32(target_type))
+	h := fast_mix64(key)
+	b0 := h & var_wide_cache_mask
+	bp0 := unsafe { buckets + b0 }
+	mut full := true
+	for p in 0 .. var_wide_cache_ways {
+		k := mem.atomic_load_acq_u64(unsafe { &bp0.keys[0] + p })
+		if k == key {
+			v := mem.atomic_load_acq_u64(unsafe { &bp0.vals[0] + p })
+			if v != 0 {
+				return v
+			}
+			return none
+		}
+		if k == 0 {
+			full = false
+			break
+		}
+	}
+	if !full || var_wide_cache_mask == 0 {
+		return none
+	}
+	b1 := (b0 ^ ((((h >> 32) & 63) << 1) | 1)) & var_wide_cache_mask
+	bp1 := unsafe { buckets + b1 }
+	for p in 0 .. var_wide_cache_ways {
+		k := mem.atomic_load_acq_u64(unsafe { &bp1.keys[0] + p })
+		if k == key {
+			v := mem.atomic_load_acq_u64(unsafe { &bp1.vals[0] + p })
+			if v != 0 {
+				return v
+			}
+			return none
+		}
+		if k == 0 {
+			break
+		}
+	}
+	return none
+}
+
 @[noinline]
-fn (mut vc SharedVarianceCoord) try_begin(target_type mem.TypeId, worker_id int, cancel &mem.CancelToken) bool {
+pub fn (mut vc SharedVarianceCoord) publish_wide(target_type mem.TypeId, packed u64) {
+	if target_type == mem.nil_type_id || (packed & var_cache_valid_bit) == 0 {
+		return
+	}
+	buckets := vc.ensure_var_cache_wide() or { return }
+	key := u64(u32(target_type))
+	h := fast_mix64(key)
+	b0 := h & var_wide_cache_mask
+	bp0 := unsafe { buckets + b0 }
+	for p in 0 .. var_wide_cache_ways {
+		k_ptr := unsafe { &bp0.keys[0] + p }
+		k := mem.atomic_load_acq_u64(k_ptr)
+		if k == key {
+			return
+		}
+		if k == 0 {
+			if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
+				mem.atomic_store_rel_u64(unsafe { &bp0.vals[0] + p }, packed)
+				return
+			}
+			if mem.atomic_load_acq_u64(k_ptr) == key {
+				return
+			}
+		}
+	}
+	if var_wide_cache_mask == 0 {
+		return
+	}
+	b1 := (b0 ^ ((((h >> 32) & 63) << 1) | 1)) & var_wide_cache_mask
+	bp1 := unsafe { buckets + b1 }
+	for p in 0 .. var_wide_cache_ways {
+		k_ptr := unsafe { &bp1.keys[0] + p }
+		k := mem.atomic_load_acq_u64(k_ptr)
+		if k == key {
+			return
+		}
+		if k == 0 {
+			if mem.atomic_cas_acq_rel_u64(k_ptr, 0, key) {
+				mem.atomic_store_rel_u64(unsafe { &bp1.vals[0] + p }, packed)
+				return
+			}
+			if mem.atomic_load_acq_u64(k_ptr) == key {
+				return
+			}
+		}
+	}
+}
+
+@[noinline]
+pub fn (mut vc SharedVarianceCoord) try_begin(target_type mem.TypeId, worker_id int, cancel &mem.CancelToken) bool {
 	if isnil(vc.places) || target_type == mem.nil_type_id {
 		return false
 	}
@@ -111,7 +259,8 @@ fn (mut vc SharedVarianceCoord) try_begin(target_type mem.TypeId, worker_id int,
 		return true
 	}
 	now := stdatomic.load_u64(place_ptr)
-	if (now & var_coord_key_mask) != tk {
+	if (now & var_coord_key_mask) != tk
+		|| (worker_id >= 0 && (now & var_coord_owner_mask) == me) {
 		return false
 	}
 	shard := unsafe { &vc.shards[slot_idx & u64(var_coord_shards - 1)] }
@@ -144,7 +293,7 @@ fn (mut vc SharedVarianceCoord) try_begin(target_type mem.TypeId, worker_id int,
 }
 
 @[noinline]
-fn (mut vc SharedVarianceCoord) end(target_type mem.TypeId) {
+pub fn (mut vc SharedVarianceCoord) end(target_type mem.TypeId) {
 	if isnil(vc.places) || target_type == mem.nil_type_id {
 		return
 	}
@@ -794,53 +943,53 @@ struct RelErrorFrame {
 @[nocopy]
 struct RelationState {
 mut:
-	kind                 RelationKind
-	arena                &mem.ScratchArena = unsafe { nil }
-	temp_arena           &mem.ScratchArena = unsafe { nil }
-	source_stack         []mem.TypeId
-	target_stack         []mem.TypeId
-	source_identities    []u64
-	target_identities    []u64
-	source_id_blooms     []u64
-	target_id_blooms     []u64
-	source_id_non_one    []u8
-	target_id_non_one    []u8
-	source_id_filled     int
-	target_id_filled     int
-	maybe_keys           []u64
-	maybe_set            mem.FlatMapU64[u8]
-	maybe_bloom          u64
-	depth                int
-	expand_depth         int
-	expanding_flags      u8
-	relation_count       int = default_relation_budget
-	hit_limit            bool
-	hit_depth_cutoff     bool
-	error_reason         string
-	error_code           u32
-	error_src_ty         mem.TypeId
-	error_tgt_ty         mem.TypeId
-	error_prop_atom      mem.AtomId
-	error_args           []string
-	error_chain          []RelErrorFrame
-	error_node           mem.NodeId
-	error_node_override  mem.NodeId
+	kind                     RelationKind
+	arena                    &mem.ScratchArena = unsafe { nil }
+	temp_arena               &mem.ScratchArena = unsafe { nil }
+	source_stack             []mem.TypeId
+	target_stack             []mem.TypeId
+	source_identities        []u64
+	target_identities        []u64
+	source_id_blooms         []u64
+	target_id_blooms         []u64
+	source_id_non_one        []u8
+	target_id_non_one        []u8
+	source_id_filled         int
+	target_id_filled         int
+	maybe_keys               []u64
+	maybe_set                mem.FlatMapU64[u8]
+	maybe_bloom              u64
+	depth                    int
+	expand_depth             int
+	expanding_flags          u8
+	relation_count           int = default_relation_budget
+	hit_limit                bool
+	hit_depth_cutoff         bool
+	error_reason             string
+	error_code               u32
+	error_src_ty             mem.TypeId
+	error_tgt_ty             mem.TypeId
+	error_prop_atom          mem.AtomId
+	error_args               []string
+	error_chain              []RelErrorFrame
+	error_node               mem.NodeId
+	error_node_override      mem.NodeId
 	in_signature             bool
 	skip_weak_and_excess     bool
 	did_skip_weak_and_excess bool
 	union_split_depth        u8
-	skip_shared_depth    int = -1
-	fail_slots           &u64 = unsafe { nil }
-	fail_mask            u32
-	fail_count           u32
-	override_count       u8
-	override_req_mask    u8
-	override_src_0       mem.TypeId
-	override_atom_0      mem.AtomId
-	override_ty_0        mem.TypeId
-	override_src_1       mem.TypeId
-	override_atom_1      mem.AtomId
-	override_ty_1        mem.TypeId
+	skip_shared_depth        int  = -1
+	fail_slots               &u64 = unsafe { nil }
+	fail_mask                u32
+	fail_count               u32
+	override_count           u8
+	override_req_mask        u8
+	override_src_0           mem.TypeId
+	override_atom_0          mem.AtomId
+	override_ty_0            mem.TypeId
+	override_src_1           mem.TypeId
+	override_atom_1          mem.AtomId
+	override_ty_1            mem.TypeId
 }
 
 @[inline; noalloc]
@@ -2425,6 +2574,7 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	}
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
+	rseq0 := c.rules.rel_cycle_seq
 	dseq0 := c.def_cycle_seq
 	use_direct_slow := is_cacheable && !c.store.has_noinfer_types()
 		&& ((sd.object_flags & of_single_signature_type) == 0
@@ -2458,7 +2608,8 @@ pub fn (mut c Checker) check_type_assignable_to_with_code(source mem.TypeId, tar
 	}
 	if can_pure_l1 && !c.in_variance_probe && !(c.suppress_errors && !c.is_part_worker)
 		&& c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
-		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0 {
+		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0
+		&& c.rules.rel_cycle_seq == rseq0 {
 		if fast_res == .true_ {
 			c.rel_pure_l1_set(source, target, .assignable, true)
 		} else if fast_res == .false_ {
@@ -2838,6 +2989,7 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	}
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
+	rseq0 := c.rules.rel_cycle_seq
 	dseq0 := c.def_cycle_seq
 	use_direct_slow := is_cacheable && !c.store.has_noinfer_types()
 		&& ((sd.object_flags & of_single_signature_type) == 0
@@ -2877,7 +3029,8 @@ fn (mut c Checker) check_type_related_to(source mem.TypeId, target mem.TypeId, k
 	}
 	if can_pure_l1 && !c.in_variance_probe && !(c.suppress_errors && !c.is_part_worker)
 		&& c.resolving_members.count() == 0 && c.rules.limit_seq == lim0
-		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0 {
+		&& c.def_cycle_seq == dseq0 && c.rules.cycle_seq == cyc0
+		&& c.rules.rel_cycle_seq == rseq0 {
 		if fast_res == .true_ {
 			c.rel_pure_l1_set(source, target, kind, true)
 		} else if fast_res == .false_ {
@@ -3002,7 +3155,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 	}
 	maybe_bit := u64(1) << ((fast_mix64(pair_k) >> 58) & 63)
 	if _unlikely_((state.maybe_bloom & maybe_bit) != 0) && state.has_maybe_key(pair_k) {
-		c.rules.note_cycle()
+		c.rules.note_rel_cycle()
 		return .maybe
 	}
 	if state.depth >= max_relation_depth {
@@ -3055,6 +3208,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 
 	lim0 := c.rules.limit_seq
 	cyc0 := c.rules.cycle_seq
+	rseq0 := c.rules.rel_cycle_seq
 	dseq0 := c.def_cycle_seq
 	did_skip_we0 := state.did_skip_weak_and_excess
 	skip_we0 := state.skip_weak_and_excess
@@ -3109,7 +3263,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
 			if not_resolving {
 				allow_share := res == .true_ && !had_sig_cyc && !is_probe_sup
-					&& c.rules.cycle_seq == cyc0
+					&& c.rules.cycle_seq == cyc0 && c.rules.rel_cycle_seq == rseq0
 					&& c.resolving_members.count() == 0
 					&& c.resolving_declared_symbols.count() == 0
 					&& can_share_relation(state.depth, sd, td)
@@ -3139,6 +3293,7 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			&& state.depth <= 12 && (sd.flags & tf_cacheable_rel) != 0
 			&& (td.flags & tf_cacheable_rel) != 0
 			&& c.rel_write_count < max_relation_cache_entries && c.rules.cycle_seq == cyc0
+			&& c.rules.rel_cycle_seq == rseq0
 			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
 			not_resolving := c.resolving_members.count() == 0
 				|| !c.any_resolving_rel_member_slow(source, target, sd, td)
@@ -3146,8 +3301,8 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 				is_probe_sup := c.suppress_errors && !c.is_part_worker
 				allow_share_false := !had_sig_cyc && !is_probe_sup && !had_skipped_we
 					&& !had_cutoff && !state.hit_limit && state.override_count == 0
-					&& c.rules.cycle_seq == cyc0 && c.rules.limit_seq == lim0
-					&& c.def_cycle_seq == dseq0
+					&& c.rules.cycle_seq == cyc0 && c.rules.rel_cycle_seq == rseq0
+					&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0
 					&& c.resolving_members.count() == 0
 					&& c.resolving_declared_symbols.count() == 0
 					&& can_share_relation(state.depth, sd, td)
@@ -3159,8 +3314,8 @@ fn (mut c Checker) relate_types_slow(source mem.TypeId, target mem.TypeId, sd &T
 			&& !has_ov && state.override_count == 0
 			&& exp0 == 0 && us0 == 0
 			&& (sd.flags & tf_cacheable_rel) != 0 && (td.flags & tf_cacheable_rel) != 0
-			&& c.rules.cycle_seq == cyc0 && c.rules.limit_seq == lim0
-			&& c.def_cycle_seq == dseq0
+			&& c.rules.cycle_seq == cyc0 && c.rules.rel_cycle_seq == rseq0
+			&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0
 			&& state.relation_count < default_relation_budget - 4
 			&& (u32(source) | u32(target)) < u32(0x8000_0000) {
 			state.add_fail_key_slow(source, target, skip_we0)
@@ -4051,12 +4206,12 @@ fn (mut c Checker) relate_mapped_types_slow(source mem.TypeId, target mem.TypeId
 		}
 		if t_ex.type3 != mem.nil_type_id && (td.scalar0 & 4) == 0 && (td.scalar0 & 8) == 0
 			&& sd.kind != .mapped && sd.kind !in [
-				.type_parameter,
-				.substitution,
-				.indexed_access,
-				.conditional,
-				.index,
-			] && state.expand_depth < 16 {
+			.type_parameter,
+			.substitution,
+			.indexed_access,
+			.conditional,
+			.index,
+		] && state.expand_depth < 16 {
 			is_prim_arr_or_fresh := (sd.flags & (tf_primitive | tf_nullable)) != 0
 				|| sd.kind == .tuple || (sd.object_flags & of_fresh_literal) != 0
 				|| (sd.kind == .type_reference && c.is_array_type(source))
@@ -6084,10 +6239,17 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	} else {
 		unsafe { &SharedVarianceCoord(nil) }
 	}
-	if arg_len <= 7 && !isnil(vc) {
-		if sc := vc.get_cached(target_type) {
-			c.type_variances.set(u64(target_type), sc)
-			return sc
+	if !isnil(vc) {
+		if arg_len <= 7 {
+			if sc := vc.get_cached(target_type) {
+				c.type_variances.set(u64(target_type), sc)
+				return sc
+			}
+		} else {
+			if sc := vc.get_cached_wide(target_type) {
+				c.type_variances.set(u64(target_type), sc)
+				return sc
+			}
 		}
 	}
 	td := c.store.types.get_unchecked(u32(target_type))
@@ -6150,11 +6312,16 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 		return 0
 	}
 	mut claimed_var := false
-	if !c.in_variance_probe && !isnil(vc) && n <= 7 && c.sig_rel_depth == 0 {
+	if !c.in_variance_probe && !isnil(vc) && c.sig_rel_depth == 0 {
 		mut mvc := unsafe { vc }
 		claimed_var = mvc.try_begin(target_type, c.worker_id, c.cancel)
 		if !claimed_var {
-			if sc := vc.get_cached(target_type) {
+			sc_opt := if n <= 7 {
+				vc.get_cached(target_type)
+			} else {
+				vc.get_cached_wide(target_type)
+			}
+			if sc := sc_opt {
 				c.type_variances.set(u64(target_type), sc)
 				return sc
 			}
@@ -6309,9 +6476,13 @@ fn (mut c Checker) get_type_variances(target_type mem.TypeId, arg_len u32) u64 {
 	var_clean := !probe_sig_cycle && c.rules.cycle_seq == cseq0 && c.def_cycle_seq == dseq0
 		&& c.rules.limit_seq == lim0 && c.resolving_members.count() == 0
 		&& c.resolving_symbols.count() == 0 && c.resolving_type_nodes.count() == 0
-	if !isnil(vc) && n <= 7 && var_clean && prev_sig_depth == 0 {
+	if !isnil(vc) && var_clean && prev_sig_depth == 0 {
 		mut mvc := unsafe { vc }
-		mvc.publish(target_type, packed)
+		if n <= 7 {
+			mvc.publish(target_type, packed)
+		} else {
+			mvc.publish_wide(target_type, packed)
+		}
 	}
 	if claimed_var && !isnil(vc) {
 		mut mvc := unsafe { vc }
