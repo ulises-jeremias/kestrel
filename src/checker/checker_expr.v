@@ -13534,12 +13534,155 @@ fn (mut c Checker) get_property_of_union_ex(ty mem.TypeId, d_head &TypeData, ato
 	return res_p
 }
 
+@[inline]
+fn prop_vis_rank(p PropertyInfo) u8 {
+	if p.is_private() {
+		return u8(2)
+	}
+	if p.is_protected() {
+		return u8(1)
+	}
+	return u8(0)
+}
+
+@[noinline]
+fn (mut c Checker) apply_intersection_prop_vis(atom mem.AtomId, res_p PropertyInfo, best_vis_mp PropertyInfo, min_read_vis u8) PropertyInfo {
+	best_df := best_vis_mp.decl_file()
+	best_dn := c.store.prop_decl_node(best_vis_mp)
+	if best_df != res_p.decl_file() || best_dn != c.store.prop_decl_node(res_p) {
+		return c.store.make_prop(atom, res_p.symbol, res_p.prop_type,
+			c.store.prop_write_type(res_p), pack_prop_flags(res_p.is_optional(),
+				res_p.is_readonly(), res_p.is_method(), res_p.is_static(),
+				min_read_vis == 2, min_read_vis == 1, res_p.is_abstract()),
+			best_df, best_dn)
+	}
+	mut out := res_p
+	out.set_private(min_read_vis == 2)
+	out.set_protected(min_read_vis == 1)
+	return out
+}
+
+@[noinline]
+fn (mut c Checker) get_property_of_intersection_diff_slow(base_idx u32, n_i u32, atom mem.AtomId, eff_this_target mem.TypeId, depth int, start_i u32, init_res PropertyInfo, init_min_vis u8, init_best_vis PropertyInfo, init_vis_changed bool, diff_mp PropertyInfo) PropertyInfo {
+	mut res_p := init_res
+	mut min_read_vis := init_min_vis
+	mut best_vis_mp := init_best_vis
+	mut vis_changed := init_vis_changed
+	mut s_pt := [8]mem.TypeId{}
+	mut s_wt := [8]mem.TypeId{}
+	s_pt[0] = res_p.prop_type
+	s_wt[0] = c.store.prop_write_type(res_p)
+	mut pt_cnt := 1
+	mut wt_cnt := 1
+	mut h_pt := empty_view[mem.TypeId]()
+	mut h_wt := empty_view[mem.TypeId]()
+	cap_n := int(n_i)
+	for i := start_i; i < n_i; i++ {
+		mp := if i == start_i {
+			diff_mp
+		} else {
+			m := c.store.type_list_at(base_idx + i)
+			c.get_property_of_type_ex_depth(m, atom, eff_this_target, depth + 1) or { continue }
+		}
+		mvis := prop_vis_rank(mp)
+		if mvis < min_read_vis {
+			min_read_vis = mvis
+			best_vis_mp = mp
+			vis_changed = true
+		}
+		if h_pt.len == 0 {
+			mut seen_p := false
+			for pi in 0 .. pt_cnt {
+				if s_pt[pi] == mp.prop_type {
+					seen_p = true
+					break
+				}
+			}
+			if !seen_p {
+				if pt_cnt < 8 {
+					s_pt[pt_cnt] = mp.prop_type
+					pt_cnt++
+				} else {
+					h_pt = []mem.TypeId{cap: cap_n}
+					for pi in 0 .. 8 {
+						h_pt << s_pt[pi]
+					}
+					h_pt << mp.prop_type
+				}
+			}
+		} else if !arr_contains_type_id(h_pt, mp.prop_type) {
+			h_pt << mp.prop_type
+		}
+		mp_wt := c.store.prop_write_type(mp)
+		if h_wt.len == 0 {
+			mut seen_w := false
+			for wi in 0 .. wt_cnt {
+				if s_wt[wi] == mp_wt {
+					seen_w = true
+					break
+				}
+			}
+			if !seen_w {
+				if wt_cnt < 8 {
+					s_wt[wt_cnt] = mp_wt
+					wt_cnt++
+				} else {
+					h_wt = []mem.TypeId{cap: cap_n}
+					for wi in 0 .. 8 {
+						h_wt << s_wt[wi]
+					}
+					h_wt << mp_wt
+				}
+			}
+		} else if !arr_contains_type_id(h_wt, mp_wt) {
+			h_wt << mp_wt
+		}
+		res_p.set_optional(res_p.is_optional() && mp.is_optional())
+		res_p.set_readonly(res_p.is_readonly() || mp.is_readonly())
+	}
+	pt_u := if h_pt.len > 0 {
+		c.get_intersection_type(h_pt)
+	} else if pt_cnt == 1 {
+		s_pt[0]
+	} else if pt_cnt == 2 {
+		c.get_intersection_type_2(s_pt[0], s_pt[1])
+	} else {
+		c.get_intersection_type(ptr_view(unsafe { &s_pt[0] }, pt_cnt))
+	}
+	wt_u := if h_wt.len > 0 {
+		c.get_intersection_type(h_wt)
+	} else if wt_cnt == 1 {
+		s_wt[0]
+	} else if wt_cnt == 2 {
+		c.get_intersection_type_2(s_wt[0], s_wt[1])
+	} else {
+		c.get_intersection_type(ptr_view(unsafe { &s_wt[0] }, wt_cnt))
+	}
+	res_p = c.store.with_prop_types(res_p, pt_u, wt_u)
+	if vis_changed {
+		res_p = c.apply_intersection_prop_vis(atom, res_p, best_vis_mp, min_read_vis)
+	}
+	if h_pt.len > 0 {
+		unsafe {
+			h_pt.free()
+		}
+	}
+	if h_wt.len > 0 {
+		unsafe {
+			h_wt.free()
+		}
+	}
+	return res_p
+}
+
 @[noinline]
 fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeData, atom mem.AtomId, this_target mem.TypeId, depth int) ?PropertyInfo {
 	eff_this_target := if this_target != mem.nil_type_id { this_target } else { ty }
 	use_lazy_cache := this_target == mem.nil_type_id || this_target == ty
 	can_sh_cache := use_lazy_cache && c.in_progress_props.len == 0 && c.resolving_tr_props_len == 0
 	cache_key := (u64(u32(ty)) << 32) | u64(atom)
+	base_idx := d_head.scalar0
+	n_i := d_head.scalar1
 	if use_lazy_cache {
 		if cached := c.lazy_prop_map.get(cache_key) {
 			if cached == 0xffff_ffff {
@@ -13547,10 +13690,9 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 			}
 			return c.lazy_prop_from_cache_entry(atom, cached)
 		}
-		// Reuse TypeStore's concurrent `(TypeId, AtomId, bool)` cache for `scalar1 >= 3`
-		// intersections; TypeIds are globally disjoint across unions and intersections.
-		if can_sh_cache && c.store.shared && d_head.scalar1 >= 3 {
-			if sp := c.store.get_union_property_cached(ty, atom, false) {
+		if can_sh_cache && c.store.shared && n_i >= 3 {
+			hit, sp := c.store.get_intersection_property_cached(ty, u32(atom))
+			if hit {
 				c.lazy_props << sp
 				c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
 				return sp
@@ -13564,164 +13706,100 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 	lim0 := c.rules.limit_seq
 	dseq0 := c.def_cycle_seq
 	c.resolving_lazy_props.set(cache_key, 1)
-	n_i := int(d_head.scalar1)
 	mut found_any := false
 	mut res_p := PropertyInfo{}
-	mut s_pt := [8]mem.TypeId{}
-	mut s_wt := [8]mem.TypeId{}
-	mut pt_cnt := 0
-	mut wt_cnt := 0
-	mut h_pt := empty_view[mem.TypeId]()
-	mut h_wt := empty_view[mem.TypeId]()
 	mut min_read_vis := u8(255)
 	mut best_vis_mp := PropertyInfo{}
-	for i in 0 .. d_head.scalar1 {
-		m := c.store.type_list_at(d_head.scalar0 + i)
-		if mp := c.get_property_of_type_ex_depth(m, atom, eff_this_target, depth + 1) {
-			mvis := if mp.is_private() {
-				u8(2)
-			} else if mp.is_protected() {
-				u8(1)
-			} else {
-				u8(0)
+	mut vis_changed := false
+	if n_i == 2 {
+		m0 := c.store.type_list_at(base_idx)
+		m1 := c.store.type_list_at(base_idx + 1)
+		if p0 := c.get_property_of_type_ex_depth(m0, atom, eff_this_target, depth + 1) {
+			found_any = true
+			res_p = p0
+			if p1 := c.get_property_of_type_ex_depth(m1, atom, eff_this_target, depth + 1) {
+				pt0 := p0.prop_type
+				pt1 := p1.prop_type
+				if pt0 != pt1
+					|| ((p0.decl_file_and_flags | p1.decl_file_and_flags) & (u32(prop_flag_has_write) << 24)) != 0 {
+					wt0 := c.store.prop_write_type(p0)
+					wt1 := c.store.prop_write_type(p1)
+					if pt0 != pt1 || wt0 != wt1 {
+						pt_u := if pt0 == pt1 {
+							pt0
+						} else {
+							c.get_intersection_type_2(pt0, pt1)
+						}
+						wt_u := if wt0 == pt0 && wt1 == pt1 {
+							pt_u
+						} else if wt0 == wt1 {
+							wt0
+						} else {
+							c.get_intersection_type_2(wt0, wt1)
+						}
+						res_p = c.store.with_prop_types(res_p, pt_u, wt_u)
+					}
+				}
+				res_p.set_optional(res_p.is_optional() && p1.is_optional())
+				res_p.set_readonly(res_p.is_readonly() || p1.is_readonly())
+				v0 := prop_vis_rank(p0)
+				if v0 > 0 {
+					v1 := prop_vis_rank(p1)
+					if v1 < v0 {
+						res_p = c.apply_intersection_prop_vis(atom, res_p, p1, v1)
+					}
+				}
 			}
-			if mvis < min_read_vis {
-				min_read_vis = mvis
-				best_vis_mp = mp
+		} else if p1 := c.get_property_of_type_ex_depth(m1, atom, eff_this_target, depth + 1) {
+			found_any = true
+			res_p = p1
+		}
+	} else {
+		for i in 0 .. n_i {
+			m := c.store.type_list_at(base_idx + i)
+			mp := c.get_property_of_type_ex_depth(m, atom, eff_this_target, depth + 1) or {
+				continue
 			}
 			if !found_any {
 				found_any = true
 				res_p = mp
+				min_read_vis = prop_vis_rank(mp)
 			} else {
-				mp_wt := c.store.prop_write_type(mp)
-				if pt_cnt == 0 {
-					res_wt := c.store.prop_write_type(res_p)
-					if mp.prop_type != res_p.prop_type || mp_wt != res_wt {
-						s_pt[0] = res_p.prop_type
-						pt_cnt = 1
-						s_wt[0] = res_wt
-						wt_cnt = 1
-					}
+				if mp.prop_type != res_p.prop_type
+					|| (((mp.decl_file_and_flags | res_p.decl_file_and_flags) & (u32(prop_flag_has_write) << 24)) != 0
+						&& c.store.prop_write_type(mp) != c.store.prop_write_type(res_p)) {
+					res_p = c.get_property_of_intersection_diff_slow(base_idx, n_i, atom,
+						eff_this_target, depth, i, res_p, min_read_vis, best_vis_mp,
+						vis_changed, mp)
+					vis_changed = false
+					break
 				}
-				if pt_cnt > 0 {
-					if h_pt.len == 0 {
-						mut seen_p := false
-						for pi in 0 .. pt_cnt {
-							if s_pt[pi] == mp.prop_type {
-								seen_p = true
-								break
-							}
-						}
-						if !seen_p {
-							if pt_cnt < 8 {
-								s_pt[pt_cnt] = mp.prop_type
-								pt_cnt++
-							} else {
-								h_pt = []mem.TypeId{cap: n_i}
-								for pi in 0 .. 8 {
-									h_pt << s_pt[pi]
-								}
-								h_pt << mp.prop_type
-							}
-						}
-					} else if !arr_contains_type_id(h_pt, mp.prop_type) {
-						h_pt << mp.prop_type
-					}
-					if h_wt.len == 0 {
-						mut seen_w := false
-						for wi in 0 .. wt_cnt {
-							if s_wt[wi] == mp_wt {
-								seen_w = true
-								break
-							}
-						}
-						if !seen_w {
-							if wt_cnt < 8 {
-								s_wt[wt_cnt] = mp_wt
-								wt_cnt++
-							} else {
-								h_wt = []mem.TypeId{cap: n_i}
-								for wi in 0 .. 8 {
-									h_wt << s_wt[wi]
-								}
-								h_wt << mp_wt
-							}
-						}
-					} else if !arr_contains_type_id(h_wt, mp_wt) {
-						h_wt << mp_wt
-					}
+				mvis := prop_vis_rank(mp)
+				if mvis < min_read_vis {
+					min_read_vis = mvis
+					best_vis_mp = mp
+					vis_changed = true
 				}
 				res_p.set_optional(res_p.is_optional() && mp.is_optional())
 				res_p.set_readonly(res_p.is_readonly() || mp.is_readonly())
 			}
 		}
+		if vis_changed {
+			res_p = c.apply_intersection_prop_vis(atom, res_p, best_vis_mp, min_read_vis)
+		}
 	}
 	c.resolving_lazy_props.delete(cache_key)
 	if found_any {
-		if h_pt.len > 0 || pt_cnt > 1 || h_wt.len > 0 || wt_cnt > 1 {
-			pt_u := if h_pt.len > 0 {
-				c.get_intersection_type(h_pt)
-			} else if pt_cnt == 1 {
-				s_pt[0]
-			} else {
-				c.get_intersection_type(ptr_view(unsafe { &s_pt[0] }, pt_cnt))
-			}
-			wt_u := if h_wt.len > 0 {
-				c.get_intersection_type(h_wt)
-			} else if wt_cnt == 1 {
-				s_wt[0]
-			} else {
-				c.get_intersection_type(ptr_view(unsafe { &s_wt[0] }, wt_cnt))
-			}
-			res_p = c.store.with_prop_types(res_p, pt_u, wt_u)
-		}
-		if min_read_vis <= 2 {
-			best_df := best_vis_mp.decl_file()
-			best_dn := c.store.prop_decl_node(best_vis_mp)
-			if best_df != res_p.decl_file() || best_dn != c.store.prop_decl_node(res_p) {
-				res_p = c.store.make_prop(atom, res_p.symbol, res_p.prop_type,
-					c.store.prop_write_type(res_p), pack_prop_flags(res_p.is_optional(),
-						res_p.is_readonly(), res_p.is_method(), res_p.is_static(),
-						min_read_vis == 2, min_read_vis == 1, res_p.is_abstract()),
-					best_df, best_dn)
-			} else {
-				res_p.set_private(min_read_vis == 2)
-				res_p.set_protected(min_read_vis == 1)
-			}
-		}
-		if h_pt.len > 0 {
-			unsafe {
-				h_pt.free()
-			}
-		}
-		if h_wt.len > 0 {
-			unsafe {
-				h_wt.free()
-			}
-		}
 		if use_lazy_cache {
-			pub_p := if can_sh_cache && c.store.shared && d_head.scalar1 >= 3
+			if can_sh_cache && c.store.shared && n_i >= 3
 				&& c.resolving_members.count() == 0 && c.rules.cycle_seq == seq0
 				&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
-				c.store.set_union_property_cached(ty, atom, false, res_p)
-			} else {
-				res_p
+				c.store.set_intersection_property_cached(ty, u32(atom), res_p)
 			}
-			c.lazy_props << pub_p
+			c.lazy_props << res_p
 			c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
-			return pub_p
 		}
 		return res_p
-	}
-	if h_pt.len > 0 {
-		unsafe {
-			h_pt.free()
-		}
-	}
-	if h_wt.len > 0 {
-		unsafe {
-			h_wt.free()
-		}
 	}
 	if gop := c.get_global_object_property(atom) {
 		if c.global_object_ty != ty {
