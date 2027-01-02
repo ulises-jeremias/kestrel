@@ -120,7 +120,7 @@ fn thp_parse_page_reporting_blocks_huge(text string) bool {
 	}
 	for end > i
 		&& (text[end - 1] == ` ` || text[end - 1] == `\t` || text[end - 1] == `\n`
-		|| text[end - 1] == `\r`) {
+			|| text[end - 1] == `\r`) {
 		end--
 	}
 	if i >= end {
@@ -1957,6 +1957,39 @@ pub fn (mut c FastSharedPairCache) reserve_or_get_hashed(key u64, h u64, ctx voi
 	return c.reserve_or_get_spill(h, b_idx, key, ctx, create)
 }
 
+// reserve_nospill_hashed inserts a slot in the primary 5-way cache line only.
+// create is invoked exclusively by the CAS winner so duplicate races and full
+// buckets allocate zero slab entries and never spill into SharedPairMap.
+@[noinline]
+fn (mut c FastSharedPairCache) reserve_nospill_hashed(key u64, h u64, ctx voidptr, create fn (voidptr) u32) {
+	if _unlikely_(isnil(c.slots) || key == 0) {
+		return
+	}
+	b_idx := h & c.bucket_mask
+	s_ptr := unsafe { &c.slots[b_idx * 8] }
+	for p in 0 .. fspc_ways {
+		k_ptr := unsafe { s_ptr + p }
+		k := mem.atomic_load_rlx_u64(k_ptr)
+		if k == key {
+			return
+		}
+		if k == 0 {
+			if _likely_(mem.atomic_cas_acq_rel_u64(k_ptr, 0, key)) {
+				val := create(ctx)
+				if _unlikely_(val >= fspc_val_overflow) {
+					panic('FastSharedPairCache reserve_nospill overflow value')
+				}
+				write_fast_pair_slot_way(s_ptr, p, val)
+				return
+			}
+			k2 := mem.atomic_load_rlx_u64(k_ptr)
+			if k2 == key {
+				return
+			}
+		}
+	}
+}
+
 @[inline]
 fn (c &FastSharedPairCache) get_with_hash_or_slot(key u64, h u64, mut out_start_p &int) ?u32 {
 	if _unlikely_(isnil(c.slots) || key == 0) {
@@ -2383,6 +2416,130 @@ pub fn (mut st TypeStore) set_union_property_cached(union_ty mem.TypeId, name_at
 	return prop
 }
 
+// Shared-only lazy intersection property cache (1 MiB fixed, 5-way nospill).
+// Stores exact non-zero key (u64(u32(ty)) << 32) | u64(name_atom) -> PropId (u32)
+// in st.props (20B, immutable, res_big <= 26.8M entries << fspc_val_overflow,
+// index 0 reserved nil). Reusing st.props avoids a separate FlatSlab reserve and
+// per-entry ty/atom duplication (20B vs 28B packed4); release/acquire on the
+// FastSharedPairCache value slot publishes st.props[id] and st.prop_extras.
+const inter_prop_cache_slots = 65536
+
+struct StoreInterPropCtx {
+mut:
+	st   &TypeStore = unsafe { nil }
+	prop PropertyInfo
+}
+
+fn alloc_inter_prop_cb(raw voidptr) u32 {
+	mut ctx := unsafe { &StoreInterPropCtx(raw) }
+	return ctx.st.props.alloc_one(ctx.prop)
+}
+
+@[noinline]
+fn (mut st TypeStore) ensure_inter_prop_store() &FastSharedPairCache {
+	cur := unsafe {
+		&FastSharedPairCache(voidptr(mem.atomic_load_acq_u64(&u64(&st.inter_prop_store))))
+	}
+	if !isnil(cur) {
+		return cur
+	}
+	mut fresh := new_fast_shared_pair_cache_nospill(inter_prop_cache_slots)
+	if mem.atomic_cas_acq_rel_u64(unsafe { &u64(&st.inter_prop_store) }, 0,
+		u64(voidptr(fresh))) {
+		return fresh
+	}
+	fresh.free()
+	unsafe {
+		free(fresh)
+	}
+	return unsafe {
+		&FastSharedPairCache(voidptr(mem.atomic_load_acq_u64(&u64(&st.inter_prop_store))))
+	}
+}
+
+@[inline]
+pub fn (st &TypeStore) get_intersection_property_cached(ty mem.TypeId, name_atom u32) (bool, PropertyInfo) {
+	if !st.shared {
+		return false, PropertyInfo{}
+	}
+	ips := unsafe {
+		&FastSharedPairCache(voidptr(mem.atomic_load_acq_u64(&u64(&st.inter_prop_store))))
+	}
+	if _unlikely_(isnil(ips)) {
+		return false, PropertyInfo{}
+	}
+	key := (u64(u32(ty)) << 32) | u64(name_atom)
+	if _unlikely_(key == 0) {
+		return false, PropertyInfo{}
+	}
+	fh := fast_pair_hash(key)
+	if id := ips.get_with_hash(key, fh) {
+		if _likely_(id != 0) {
+			return true, unsafe { *st.props.get_unchecked(id) }
+		}
+	}
+	return false, PropertyInfo{}
+}
+
+pub fn (mut st TypeStore) set_intersection_property_cached(ty mem.TypeId, name_atom u32, prop PropertyInfo) {
+	if !st.shared {
+		return
+	}
+	key := (u64(u32(ty)) << 32) | u64(name_atom)
+	if _unlikely_(key == 0) {
+		return
+	}
+	mut ips := unsafe {
+		&FastSharedPairCache(voidptr(mem.atomic_load_acq_u64(&u64(&st.inter_prop_store))))
+	}
+	if _unlikely_(isnil(ips)) {
+		ips = st.ensure_inter_prop_store()
+	}
+	fh := fast_pair_hash(key)
+	mut ctx := StoreInterPropCtx{
+		st:   st
+		prop: prop
+	}
+	ips.reserve_nospill_hashed(key, fh, voidptr(&ctx), alloc_inter_prop_cb)
+}
+
+pub fn (st &TypeStore) inter_prop_store_allocated() bool {
+	if !st.shared {
+		return !isnil(st.inter_prop_store)
+	}
+	return !isnil(unsafe {
+		voidptr(mem.atomic_load_acq_u64(&u64(&st.inter_prop_store)))
+	})
+}
+
+pub fn (st &TypeStore) inter_prop_store_bytes() u64 {
+	ips := if st.shared {
+		unsafe {
+			&FastSharedPairCache(voidptr(mem.atomic_load_acq_u64(&u64(&st.inter_prop_store))))
+		}
+	} else {
+		st.inter_prop_store
+	}
+	if isnil(ips) {
+		return 0
+	}
+	return ips.alloc_bytes()
+}
+
+pub fn (st &TypeStore) inter_prop_store_count() u64 {
+	ips := if st.shared {
+		unsafe {
+			&FastSharedPairCache(voidptr(mem.atomic_load_acq_u64(&u64(&st.inter_prop_store))))
+		}
+	} else {
+		st.inter_prop_store
+	}
+	if isnil(ips) {
+		return 0
+	}
+	return ips.count()
+}
+
 @[inline]
 pub fn (st &TypeStore) union_members_view(ty mem.TypeId) []mem.TypeId {
 	if _unlikely_(ty == mem.nil_type_id) {
@@ -2796,6 +2953,7 @@ pub mut:
 	shared_anon_obj_cache         &FastSharedPairCache = unsafe { nil }
 	anon_obj_map                  mem.FlatMapU64[u32]
 	union_prop_store              &UnionPropStore      = unsafe { nil }
+	inter_prop_store              &FastSharedPairCache = unsafe { nil }
 	fn_types_by_sig               FlatSlab[u32]
 	sig_members_by_sig            FlatSlab[u64]
 	tp_var_bits                   FlatSlab[u64]
@@ -9724,6 +9882,13 @@ pub fn (mut st TypeStore) free() {
 		unsafe {
 			free(st.union_prop_store)
 			st.union_prop_store = nil
+		}
+	}
+	if !isnil(st.inter_prop_store) {
+		st.inter_prop_store.free()
+		unsafe {
+			free(st.inter_prop_store)
+			st.inter_prop_store = nil
 		}
 	}
 	if st.shared {
