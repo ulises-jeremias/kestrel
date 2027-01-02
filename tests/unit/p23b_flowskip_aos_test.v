@@ -115,11 +115,11 @@ fn test_p23b_flow_skip_entry_layout() {
 	assert sizeof(P23bAlignProbe) == 32
 	assert __offsetof(P23bAlignProbe, e) == 8
 	assert __offsetof(checker.FlowSkipEntry, reach_bloom) == 0
-	assert __offsetof(checker.FlowSkipEntry, node_bloom) == 8
-	assert __offsetof(checker.FlowSkipEntry, start_jump) == 16
-	assert __offsetof(checker.FlowSkipEntry, reach_opaque) == 20
-	assert __offsetof(checker.FlowSkipEntry, node_opaque) == 21
-	assert __offsetof(checker.FlowSkipEntry, pad) == 22
+	assert __offsetof(checker.FlowSkipEntry, reach_opaque) == 8
+	assert __offsetof(checker.FlowSkipEntry, node_opaque) == 9
+	assert __offsetof(checker.FlowSkipEntry, pad) == 10
+	assert __offsetof(checker.FlowSkipEntry, start_jump) == 12
+	assert __offsetof(checker.FlowSkipEntry, node_bloom) == 16
 }
 
 fn test_p23b_flow_skip_loops_closures_calls_and_labels_parity() {

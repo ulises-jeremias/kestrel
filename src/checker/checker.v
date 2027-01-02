@@ -244,12 +244,12 @@ mut:
 
 pub struct FlowSkipEntry {
 pub mut:
-	reach_bloom  u64
-	node_bloom   u64
-	start_jump   u32
-	reach_opaque u8
-	node_opaque  u8
-	pad          u16
+	reach_bloom  u64 // 0..7
+	reach_opaque u8  // 8
+	node_opaque  u8  // 9
+	pad          u16 // 10..11
+	start_jump   u32 // 12..15
+	node_bloom   u64 // 16..23
 }
 
 struct DiscTypeCacheEntry {
