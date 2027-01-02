@@ -9273,6 +9273,9 @@ fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_p
 		}
 	}
 	c.in_progress_props[ty] = props.clone()
+	mut ip_idx := mem.FlatMapU32{}
+	mut ip_idx_active := false
+	mut ip_indexed_len := 0
 	for dp in deferred_props {
 		prev_sf, prev_bf, prev_idx := c.enter_file(dp.file_id)
 		m := dp.node
@@ -9302,7 +9305,8 @@ fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_p
 					(mods & ast.mf_abstract) != 0), dp.file_id, m)
 			prop_idx_active = c.replace_stub_or_upsert_property_info(mut props, mut prop_idx,
 				prop_idx_active, dp_pi, false)
-			c.upsert_in_progress_prop(ty, dp_pi, false)
+			ip_idx_active, ip_indexed_len = c.upsert_in_progress_prop_indexed(ty, dp_pi,
+				false, mut ip_idx, ip_idx_active, ip_indexed_len)
 		}
 		c.restore_file(prev_sf, prev_bf, prev_idx)
 	}
@@ -9327,16 +9331,21 @@ fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_p
 				m)
 			prop_idx_active = c.replace_stub_or_upsert_property_info(mut props, mut prop_idx,
 				prop_idx_active, dm_pi, true)
-			c.upsert_in_progress_prop(ty, dm_pi, true)
+			ip_idx_active, ip_indexed_len = c.upsert_in_progress_prop_indexed(ty, dm_pi,
+				true, mut ip_idx, ip_idx_active, ip_indexed_len)
 		}
 		c.restore_file(prev_sf, prev_bf, prev_idx)
+	}
+	if ip_idx_active {
+		ip_idx.free()
 	}
 	return prop_idx_active
 }
 
 @[noinline]
-fn (mut c Checker) resolve_iface_phase1_members(sym_decls []SymbolDecl, canonical_tps []mem.TypeId, rev_iface_sigs bool, mut props []PropertyInfo, mut prop_idx mem.FlatMapU32, prop_idx_active_in bool, mut calls []mem.SignatureId, mut ctors []mem.SignatureId, mut indices []IndexInfo, mut deferred_props []SymbolDecl, mut deferred_methods []SymbolDecl) bool {
+fn (mut c Checker) resolve_iface_phase1_members(sym_decls []SymbolDecl, canonical_tps []mem.TypeId, rev_iface_sigs bool, mut props []PropertyInfo, mut prop_idx mem.FlatMapU32, prop_idx_active_in bool, mut calls []mem.SignatureId, mut ctors []mem.SignatureId, mut indices []IndexInfo, mut deferred_props []SymbolDecl, mut deferred_methods []SymbolDecl) (bool, bool) {
 	mut prop_idx_active := prop_idx_active_in
+	mut has_rev_sig := false
 	for di, d in sym_decls {
 		prev_sf, prev_bf, prev_idx := c.enter_file(d.file_id)
 		mut decl_tp_mapper := nil_mapper_id
@@ -9376,6 +9385,7 @@ fn (mut c Checker) resolve_iface_phase1_members(sym_decls []SymbolDecl, canonica
 			}
 			mk := c.sf.kind(m)
 			if rev_iface_sigs && mk in [.method_signature, .call_signature, .construct_signature] {
+				has_rev_sig = true
 				continue
 			}
 			if mk == .method_declaration && bodyless_inst_methods.len > 0
@@ -9587,7 +9597,7 @@ fn (mut c Checker) resolve_iface_phase1_members(sym_decls []SymbolDecl, canonica
 			bodyless_inst_methods.free()
 		}
 	}
-	return prop_idx_active
+	return prop_idx_active, has_rev_sig
 }
 
 struct JsSynthProp {
@@ -10143,10 +10153,11 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 	}
 	rev_iface_sigs := (sym.flags & binder.sym_interface) != 0
 		&& (sym.flags & binder.sym_class) == 0 && sym_decls.len > 1
-	prop_idx_active = c.resolve_iface_phase1_members(sym_decls, canonical_tps, rev_iface_sigs,
-		mut props, mut prop_idx, prop_idx_active, mut calls, mut ctors, mut indices,
-		mut deferred_props, mut deferred_methods)
-	if rev_iface_sigs {
+	mut has_rev_sig := false
+	prop_idx_active, has_rev_sig = c.resolve_iface_phase1_members(sym_decls, canonical_tps,
+		rev_iface_sigs, mut props, mut prop_idx, prop_idx_active, mut calls, mut ctors,
+		mut indices, mut deferred_props, mut deferred_methods)
+	if rev_iface_sigs && has_rev_sig {
 		prop_idx_active = c.resolve_iface_rev_sigs_slow(sym_decls, canonical_tps, mut props,
 			mut prop_idx, prop_idx_active, mut calls, mut ctors)
 	}
@@ -10318,6 +10329,93 @@ fn (mut c Checker) create_stub_fn_type(fn_node mem.NodeId) mem.TypeId {
 	sig := c.get_signature_from_declaration_worker(fn_node, empty_view[SignatureParam](),
 		c.store.any_type, true)
 	return c.create_function_type_from_sig(sig)
+}
+
+fn (mut c Checker) upsert_in_progress_prop_indexed(ty mem.TypeId, p PropertyInfo, merge_methods bool, mut ip_idx mem.FlatMapU32, ip_idx_active_in bool, ip_indexed_len_in int) (bool, int) {
+	mut ip := c.in_progress_props[ty] or { return ip_idx_active_in, ip_indexed_len_in }
+	mut ip_idx_active := ip_idx_active_in
+	mut ip_indexed_len := ip_indexed_len_in
+	if !ip_idx_active && ip.len > 8 {
+		cap_m := if ip.len * 2 < 64 { 64 } else { ip.len * 2 }
+		ip_idx = mem.new_flat_map_u32(cap_m)
+		ip_idx_active = true
+		for i, ep in ip {
+			if ep.name_atom != mem.empty_atom_id && !ip_idx.contains(u32(ep.name_atom)) {
+				ip_idx.set(u32(ep.name_atom), u32(i))
+			}
+		}
+		ip_indexed_len = ip.len
+	} else if ip_idx_active && ip.len > ip_indexed_len {
+		for i := ip_indexed_len; i < ip.len; i++ {
+			ep := ip[i]
+			if ep.name_atom != mem.empty_atom_id && !ip_idx.contains(u32(ep.name_atom)) {
+				ip_idx.set(u32(ep.name_atom), u32(i))
+			}
+		}
+		ip_indexed_len = ip.len
+	}
+	p_dn := c.store.prop_decl_node(p)
+	if ip_idx_active && p.name_atom != mem.empty_atom_id {
+		if existing_i := ip_idx.get(u32(p.name_atom)) {
+			i := int(existing_i)
+			if i < ip.len && ip[i].name_atom == p.name_atom {
+				if p_dn != mem.nil_node_id && ip[i].decl_file() == p.decl_file()
+					&& c.store.prop_decl_node(ip[i]) == p_dn {
+					ip[i] = p
+					return ip_idx_active, ip_indexed_len
+				}
+				if merge_methods && ip[i].is_method() && p.is_method() {
+					sigs := c.get_call_signatures_of_type(ip[i].prop_type)
+					new_sigs := c.get_call_signatures_of_type(p.prop_type)
+					mty := c.merge_method_signatures(sigs, new_sigs)
+					if mty != mem.nil_type_id {
+						mut ip2 := c.in_progress_props[ty] or {
+							return ip_idx_active, ip_indexed_len
+						}
+						if i < ip2.len {
+							ip2[i] = c.store.with_prop_types(ip2[i], mty, mty)
+						}
+					}
+					return ip_idx_active, ip_indexed_len
+				}
+				if !ip[i].is_method() && !p.is_method()
+					&& ip[i].is_readonly() != p.is_readonly() {
+					ip[i].set_readonly(false)
+					if p.is_readonly() && c.is_get_accessor_prop_decl(p) {
+						ip[i].set_private(p.is_private())
+						ip[i].set_protected(p.is_protected())
+					}
+					mut pt := ip[i].prop_type
+					if pt == c.store.any_type && p.prop_type != c.store.any_type {
+						pt = p.prop_type
+					}
+					p_wt := c.store.prop_write_type(p)
+					wt := if p_wt != mem.nil_type_id { p_wt } else { pt }
+					ip[i] = c.store.with_prop_types(ip[i], pt, wt)
+					return ip_idx_active, ip_indexed_len
+				}
+				ip[i] = p
+				return ip_idx_active, ip_indexed_len
+			}
+		}
+		ip_idx.set(u32(p.name_atom), u32(ip.len))
+		ip << p
+		ip_indexed_len = ip.len
+		c.in_progress_props[ty] = ip
+		return ip_idx_active, ip_indexed_len
+	}
+	if p.name_atom != mem.empty_atom_id && p_dn != mem.nil_node_id {
+		for i in 0 .. ip.len {
+			if ip[i].name_atom == p.name_atom && ip[i].decl_file() == p.decl_file()
+				&& c.store.prop_decl_node(ip[i]) == p_dn {
+				ip[i] = p
+				return ip_idx_active, ip_indexed_len
+			}
+		}
+	}
+	c.upsert_property_info_mode(mut ip, p, merge_methods)
+	c.in_progress_props[ty] = ip
+	return ip_idx_active, ip_indexed_len
 }
 
 fn (mut c Checker) upsert_in_progress_prop(ty mem.TypeId, p PropertyInfo, merge_methods bool) {
@@ -11541,8 +11639,9 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 	can_fw_dts := can_share_dts && (c.sf.end(decl) - c.sf.pos(decl)) >= 256
 	can_fw_src := can_share_sig_decl && !has_no_body
 		&& c.sf.tree.type_of(decl) == mem.nil_node_id && (c.sf.end(decl) - c.sf.pos(decl)) >= 256
-	if (can_fw_dts || can_fw_src) && (!can_fw_src || (!c.suppress_errors && c.resolving_declared_symbols.count() == 0))
-		&& !c.in_variance_probe && c.resolving_members.count() == 0
+	if (can_fw_dts || can_fw_src)
+		&& (!can_fw_src || (!c.suppress_errors && c.resolving_declared_symbols.count() == 0 && c.resolving_members.count() == 0))
+		&& !c.in_variance_probe
 		&& !isnil(c.shared_sym_types) && c.shared_sym_types.tags[0] != 0 && c.worker_id >= 0
 		&& c.worker_id < 64 && u32(c.sf.file_id) < 65536 && u32(decl) < 0x400000 {
 		sig_fw_ptr = unsafe { &FactsInWork(voidptr(c.shared_sym_types.tags[0])) }
