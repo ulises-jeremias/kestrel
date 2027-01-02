@@ -110,8 +110,28 @@ pub fn flush_caller_tcache() bool {
 	return false
 }
 
+// compact_arena_cap_for_opt_narenas returns the compact arena cap when jemalloc's
+// configured opt.narenas exceeds 8 (e.g., unbounded 4*ncpus builds), or 0 when
+// opt.narenas is already bounded (<= 8) so jemalloc's native arena chooser runs
+// without stranding arena.opt_narenas or forcing arena.0 contention.
+pub fn compact_arena_cap_for_opt_narenas(opt_narenas u32) u32 {
+	if opt_narenas > 8 {
+		return u32(8)
+	}
+	return u32(0)
+}
+
+// compact_arena_slot maps a round-robin thread index onto [0, cap) for any cap > 0.
+@[inline]
+pub fn compact_arena_slot(idx u64, cap u32) u32 {
+	if cap == 0 {
+		return u32(0)
+	}
+	return u32(idx % u64(cap))
+}
+
 // pin_compact_arena binds each worker thread once to one of the first 8 jemalloc
-// arenas (0..7) when narenas > 8 and MALLOC_CONF is unset, cutting per-arena slab
+// arenas (0..7) when opt.narenas > 8 and MALLOC_CONF is unset, cutting per-arena slab
 // and dirty-page fragmentation without serializing worker threads onto 4 arenas.
 @[noinline]
 pub fn pin_compact_arena() {
@@ -129,7 +149,7 @@ pub fn pin_compact_arena() {
 		}
 		mc := unsafe { JeMallctlFn(fptr) }
 		idx := atomic_fetch_add_rlx_u64(&st.arena_rr, 1)
-		mut next_arena := u32(idx & u64(st.compact_cap - 1))
+		mut next_arena := compact_arena_slot(idx, st.compact_cap)
 		mut old_arena := u32(0)
 		mut sz := uint(sizeof(old_arena))
 		unsafe {
@@ -176,11 +196,13 @@ fn init() {
 		fptr := resolve_je_mallctl()
 		if !isnil(fptr) {
 			mc := unsafe { JeMallctlFn(fptr) }
-			mut narenas := u32(0)
-			mut nsz := uint(sizeof(narenas))
-			if unsafe { mc(c'arenas.narenas', &narenas, &nsz, nil, 0) } == 0 && narenas > 8 {
+			mut opt_narenas := u32(0)
+			mut nsz := uint(sizeof(opt_narenas))
+			// Query opt.narenas rather than arenas.narenas because jemalloc 5.4 reports
+			// arenas.narenas == opt.narenas + 1 (arena.0 bootstrap + auto arenas 1..N).
+			if unsafe { mc(c'opt.narenas', &opt_narenas, &nsz, nil, 0) } == 0 {
 				mut st := unsafe { je_ctl_state }
-				st.compact_cap = 8
+				st.compact_cap = compact_arena_cap_for_opt_narenas(opt_narenas)
 			}
 			mut cur_d := i64(0)
 			mut cur_m := i64(0)
