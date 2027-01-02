@@ -635,8 +635,6 @@ fn (mut ctx InferenceContext) add_candidate_slow(idx int, cand mem.TypeId, contr
 			}
 			mut a := ctx.ensure_arena_ptr()
 			inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates, mut a, cand)
-		} else if _unlikely_(ctx.memo_recording) {
-			ctx.memo_ext_hit = true
 		}
 	} else {
 		mut arr := unsafe { &ctx.inferences[idx].candidates }
@@ -650,8 +648,6 @@ fn (mut ctx InferenceContext) add_candidate_slow(idx int, cand mem.TypeId, contr
 			}
 			mut a := ctx.ensure_arena_ptr()
 			inf_arena_push_type_id(mut ctx.inferences[idx].candidates, mut a, cand)
-		} else if _unlikely_(ctx.memo_recording) {
-			ctx.memo_ext_hit = true
 		}
 	}
 }
@@ -670,9 +666,6 @@ fn (mut ctx InferenceContext) add_candidate(idx int, cand mem.TypeId, contra boo
 			return
 		}
 		if inf.candidates.len == 1 && unsafe { (&mem.TypeId(inf.candidates.data))[0] } == cand {
-			if _unlikely_(ctx.memo_recording) {
-				ctx.memo_ext_hit = true
-			}
 			return
 		}
 	}
@@ -692,8 +685,6 @@ fn (mut ctx InferenceContext) add_fallback_candidate_slow(idx int, cand mem.Type
 		}
 		mut a := ctx.ensure_arena_ptr()
 		inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates, mut a, cand)
-	} else if _unlikely_(ctx.memo_recording) {
-		ctx.memo_ext_hit = true
 	}
 }
 
@@ -713,9 +704,6 @@ fn (mut ctx InferenceContext) add_fallback_candidate(idx int, cand mem.TypeId) {
 		}
 		if inf.fallback_candidates.len == 1
 			&& unsafe { (&mem.TypeId(inf.fallback_candidates.data))[0] } == cand {
-			if _unlikely_(ctx.memo_recording) {
-				ctx.memo_ext_hit = true
-			}
 			return
 		}
 		ctx.add_fallback_candidate_slow(idx, cand)
@@ -3464,8 +3452,6 @@ fn (mut ctx InferenceContext) wim_replay_deltas(m &WorkerInferMemo, delta_start 
 							inf_arena_push_type_id(mut ctx.inferences[idx].candidates,
 								mut a, d.ty)
 						}
-					} else if _unlikely_(ctx.memo_recording) {
-						ctx.memo_ext_hit = true
 					}
 				}
 				1 {
@@ -3480,8 +3466,6 @@ fn (mut ctx InferenceContext) wim_replay_deltas(m &WorkerInferMemo, delta_start 
 							inf_arena_push_type_id(mut ctx.inferences[idx].contra_candidates,
 								mut a, d.ty)
 						}
-					} else if _unlikely_(ctx.memo_recording) {
-						ctx.memo_ext_hit = true
 					}
 				}
 				else {
@@ -3496,8 +3480,6 @@ fn (mut ctx InferenceContext) wim_replay_deltas(m &WorkerInferMemo, delta_start 
 							inf_arena_push_type_id(mut ctx.inferences[idx].fallback_candidates,
 								mut a, d.ty)
 						}
-					} else if _unlikely_(ctx.memo_recording) {
-						ctx.memo_ext_hit = true
 					}
 				}
 			}
@@ -4487,6 +4469,8 @@ fn (mut c Checker) infer_types_memo_try_general(mut m WorkerInferMemo, mut ctx I
 					}
 					if s0.delta_len != 0 {
 						ctx.wim_replay_deltas(m, s0.delta_start, s0.delta_len)
+					} else {
+						ctx.memo_param_hit = true
 					}
 					return true
 				}
@@ -4503,6 +4487,8 @@ fn (mut c Checker) infer_types_memo_try_general(mut m WorkerInferMemo, mut ctx I
 					}
 					if s1.delta_len != 0 {
 						ctx.wim_replay_deltas(m, s1.delta_start, s1.delta_len)
+					} else {
+						ctx.memo_param_hit = true
 					}
 					return true
 				}
@@ -5109,7 +5095,7 @@ fn (mut c Checker) infer_types_body(mut ctx InferenceContext, source mem.TypeId,
 		if !c.ctx_has_type_param_nonprim(mut ctx, target, td) {
 			return
 		}
-		if _unlikely_(!ctx.memo_recording && !ctx.sw_recording && !ctx.sw_active && depth <= 4
+		if _unlikely_(!ctx.memo_recording && !ctx.sw_recording && !ctx.sw_active && depth == 0
 			&& ctx.inferences.len >= 1 && ctx.inferences.len <= 12
 			&& (td.flags & (tf_object | tf_union | tf_intersection | tf_conditional | tf_indexed_access)) != 0) {
 			if c.infer_types_memo_try(mut ctx, source, target, sd, td, contravariant,
