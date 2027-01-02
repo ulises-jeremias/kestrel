@@ -40,7 +40,7 @@ struct InferVisitedSlot {
 mut:
 	key u64
 	gen u32
-	tag u8
+	tag u32
 }
 
 pub struct InferenceContext {
@@ -53,8 +53,8 @@ pub mut:
 	erased_mapper         MapperId
 	blocked               bool
 	skip_identical        bool
-	visited_pos           mem.FlatMapU64[u8]
-	visited_neg           mem.FlatMapU64[u8]
+	visited_pos           mem.FlatMapU64[u32]
+	visited_neg           mem.FlatMapU64[u32]
 	visited_pos_open      []InferVisitedSlot
 	visited_neg_open      []InferVisitedSlot
 	visited_pos_open_gen  u32
@@ -65,8 +65,8 @@ pub mut:
 	visited_neg_few       u64
 	visited_pos_keys      [6]u64
 	visited_neg_keys      [6]u64
-	visited_pos_tags      [6]u8
-	visited_neg_tags      [6]u8
+	visited_pos_tags      [6]u32
+	visited_neg_tags      [6]u32
 	visited_pos_small_len u8
 	visited_neg_small_len u8
 	has_tp_cache          mem.FlatMapU64[u8]
@@ -87,8 +87,8 @@ pub mut:
 	memo_gen              u32
 	memo_delta_gen        u32
 	memo_steps            u32
-	memo_walk_seq         u8
-	memo_cur_tag          u8
+	memo_walk_seq         u32
+	memo_cur_tag          u32
 	memo_recording        bool
 	memo_ext_hit          bool
 	memo_param_hit        bool
@@ -1044,7 +1044,9 @@ pub fn (mut c Checker) create_inference_context_ptr(type_params []mem.TypeId) &I
 		is_managed:     true
 		memo_gen:       1
 		memo_delta_gen: 1
-		memo_walk_seq:  255
+		// Overflow contexts still share WorkerInferMemo and SecondWalk (zero per-ctx memo allocs);
+		// start at 1 so deep chains past inf_ctx_pool[6] record instead of staying disabled at max sentinel.
+		memo_walk_seq:  1
 		tp_bloom_mask:  compute_tp_bloom_mask(type_params)
 		tp_sig:         compute_tp_sig(type_params)
 	}
@@ -4301,7 +4303,7 @@ fn (mut c Checker) infer_types_memo_miss_no_prior(mut m WorkerInferMemo, mut ctx
 		}
 	}
 
-	if ctx.memo_recording || ctx.sw_recording || ctx.memo_walk_seq >= 254 {
+	if ctx.memo_recording || ctx.sw_recording || ctx.memo_walk_seq >= u32(0xffff_fffe) {
 		return false
 	}
 
@@ -4517,7 +4519,7 @@ fn (mut c Checker) infer_types_memo_try_general(mut m WorkerInferMemo, mut ctx I
 		}
 	}
 
-	if ctx.memo_recording || ctx.sw_recording || ctx.memo_walk_seq >= 254 {
+	if ctx.memo_recording || ctx.sw_recording || ctx.memo_walk_seq >= u32(0xffff_fffe) {
 		return false
 	}
 
@@ -5161,7 +5163,7 @@ fn (mut c Checker) infer_types_dispatch(mut ctx InferenceContext, source mem.Typ
 		return
 	}
 	vkey := (u64(source) << 32) | u64(target)
-	write_tag := if ctx.memo_cur_tag != 0 { ctx.memo_cur_tag } else { u8(255) }
+	write_tag := if ctx.memo_cur_tag != 0 { ctx.memo_cur_tag } else { u32(0xffff_ffff) }
 	if !c.infer_types_check_and_mark_visited(mut ctx, vkey, contravariant, write_tag) {
 		if _unlikely_(ctx.sw_recording && !ctx.memo_ext_hit) {
 			c.sw_note_same_walk_repeat(mut ctx, source, target, contravariant)
@@ -5211,7 +5213,7 @@ fn (mut c Checker) infer_types_dispatch(mut ctx InferenceContext, source mem.Typ
 }
 
 @[direct_array_access; noinline]
-fn (mut ctx InferenceContext) flat_visited_spill_insert_slow(mut open []InferVisitedSlot, gen u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
+fn (mut ctx InferenceContext) flat_visited_spill_insert_slow(mut open []InferVisitedSlot, gen u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u32], vkey u64, write_tag u32, bit u64, mut bloom &u64) bool {
 	if unsafe { *open_cnt } != u16(0xffff) {
 		for i in 0 .. open.len {
 			e := open[i]
@@ -5295,7 +5297,7 @@ fn (mut c Checker) grow_open_visited_slots_slow(mut open []InferVisitedSlot, gen
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) init_open_visited_slots_slow(is_managed bool, mut buf_idx &i8, mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, small_keys &u64, small_tags &u8, mut small_len &u8) {
+fn (mut c Checker) init_open_visited_slots_slow(is_managed bool, mut buf_idx &i8, mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, small_keys &u64, small_tags &u32, mut small_len &u8) {
 	if open.len == 0 {
 		mut used_pool := false
 		if is_managed && c.relations.len > 0 {
@@ -5369,7 +5371,7 @@ fn (mut c Checker) init_open_visited_slots_slow(is_managed bool, mut buf_idx &i8
 }
 
 @[direct_array_access; noinline]
-fn (mut ctx InferenceContext) open_visited_insert_slow(mut c Checker, mut buf_idx &i8, mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u8], small_keys &u64, small_tags &u8, mut small_len &u8, vkey u64, write_tag u8, bit u64, mut bloom &u64) bool {
+fn (mut ctx InferenceContext) open_visited_insert_slow(mut c Checker, mut buf_idx &i8, mut open []InferVisitedSlot, mut open_gen &u32, mut open_cnt &u16, mut flat &mem.FlatMapU64[u32], small_keys &u64, small_tags &u32, mut small_len &u8, vkey u64, write_tag u32, bit u64, mut bloom &u64) bool {
 	if _unlikely_(unsafe { *small_len } != 255) {
 		c.init_open_visited_slots_slow(ctx.is_managed, mut buf_idx, mut open, mut open_gen,
 			mut open_cnt, small_keys, small_tags, mut small_len)
@@ -5435,7 +5437,7 @@ fn (mut ctx InferenceContext) open_visited_insert_slow(mut c Checker, mut buf_id
 }
 
 @[direct_array_access; inline]
-fn (mut ctx InferenceContext) spill_visited_and_insert_slow(mut c Checker, contravariant bool, vkey u64, write_tag u8, bit u64) bool {
+fn (mut ctx InferenceContext) spill_visited_and_insert_slow(mut c Checker, contravariant bool, vkey u64, write_tag u32, bit u64) bool {
 	if contravariant {
 		return ctx.open_visited_insert_slow(mut c, mut &ctx.visited_neg_buf_idx, mut ctx.visited_neg_open,
 			mut &ctx.visited_neg_open_gen, mut &ctx.visited_neg_open_cnt, mut &ctx.visited_neg,
@@ -5449,7 +5451,7 @@ fn (mut ctx InferenceContext) spill_visited_and_insert_slow(mut c Checker, contr
 }
 
 @[direct_array_access; noinline]
-fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, vkey u64, contravariant bool, write_tag u8) bool {
+fn (mut c Checker) infer_types_check_and_mark_visited(mut ctx InferenceContext, vkey u64, contravariant bool, write_tag u32) bool {
 	bit := u64(1) << (u32(fast_mix64(vkey)) & 63)
 	if contravariant {
 		n := ctx.visited_neg_small_len
