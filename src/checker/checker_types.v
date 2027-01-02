@@ -19282,7 +19282,7 @@ fn (mut c Checker) instantiate_object_props_only_worker(ty mem.TypeId, rm &Resol
 	}
 	mut inst_obj := mem.nil_type_id
 	mut created_anon := true
-	if !hit_resolving && c.store.shared {
+	if !hit_resolving {
 		p_ptr := if p_len == 0 {
 			unsafe { &PropertyInfo(nil) }
 		} else {
@@ -19515,7 +19515,7 @@ fn (mut c Checker) instantiate_object_members_worker(ty mem.TypeId, rm &Resolved
 	}
 	mut inst_obj := mem.nil_type_id
 	mut created_anon := true
-	if !hit_resolving && c.store.shared {
+	if !hit_resolving {
 		unsafe {
 			p_ptr := if p_len == 0 {
 				&PropertyInfo(nil)
@@ -20765,18 +20765,35 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 		return sig_id
 	}
 	if sources_mask != ~u64(0) {
-		sm_cached := c.store.get_sig_tp_mask_shared(sig_id)
-		if sm_cached != 0 && (sm_cached & sources_mask) == 0 {
-			if !isnil(c.sig_inst_l1) {
-				inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
-			}
-			return sig_id
-		}
 		ring := unsafe { c.worker_ring() }
 		if !isnil(ring) {
 			idx := ((u64(u32(sig_id)) * u64(0x9e37_79b9_7f4a_7c15)) >> 51) & sig_tp_mask_cache_mask
 			slot := unsafe { &ring.sig_tp_mask_slots[idx] }
-			if slot.flag == 1 && slot.ty == u32(sig_id) && (slot.mask & sources_mask) == 0 {
+			if slot.flag == 1 && slot.ty == u32(sig_id) {
+				if (slot.mask & sources_mask) == 0 {
+					if !isnil(c.sig_inst_l1) {
+						inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
+					}
+					return sig_id
+				}
+			} else {
+				sm_cached := c.store.get_sig_tp_mask_shared(sig_id)
+				if sm_cached != 0 {
+					mut wslot := unsafe { &ring.sig_tp_mask_slots[idx] }
+					wslot.ty = u32(sig_id)
+					wslot.flag = 1
+					wslot.mask = sm_cached
+					if (sm_cached & sources_mask) == 0 {
+						if !isnil(c.sig_inst_l1) {
+							inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
+						}
+						return sig_id
+					}
+				}
+			}
+		} else {
+			sm_cached := c.store.get_sig_tp_mask_shared(sig_id)
+			if sm_cached != 0 && (sm_cached & sources_mask) == 0 {
 				if !isnil(c.sig_inst_l1) {
 					inst_l1_put(c.sig_inst_l1, c.sig_inst_l1_mask, skey, u32(sig_id))
 				}
@@ -20808,7 +20825,6 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 		return final_cached
 	}
 	if c.store.shared {
-		c.store.shared_sig_inst_cache.prefetch_read(skey)
 		if shared_cached := c.store.shared_sig_inst_cache.get(skey) {
 			ring := unsafe { c.worker_ring() }
 			if !isnil(ring) {
@@ -24570,22 +24586,42 @@ fn (mut c Checker) get_regular_type_of_object_literal(ty mem.TypeId) mem.TypeId 
 			}
 			mid := c.store.get_members_id(ty)
 			eff_flags := (d.object_flags & ~of_fresh_literal) | of_members_resolved
-			if c.store.shared && !isnil(c.store.shared_anon_obj_cache) && mid != 0 {
+			if mid != 0 {
 				key := (u64(mid) << 32) | u64(eff_flags)
-				mut ctx := StoreAnonObjCtx{
-					st:        c.store
-					mid:       mid
-					eff_flags: eff_flags
-				}
-				tid := mem.TypeId(c.store.shared_anon_obj_cache.reserve_or_get_hashed(key,
-					fast_pair_hash(key), voidptr(&ctx), create_anon_obj_cb))
-				if ctx.created {
+				if c.store.shared {
+					if !isnil(c.store.shared_anon_obj_cache) {
+						mut ctx := StoreAnonObjCtx{
+							st:        c.store
+							mid:       mid
+							eff_flags: eff_flags
+						}
+						tid := mem.TypeId(c.store.shared_anon_obj_cache.reserve_or_get_hashed(key,
+							fast_pair_hash(key), voidptr(&ctx), create_anon_obj_cb))
+						if ctx.created {
+							orig_bits := c.store.get_tp_var_bits(ty)
+							if orig_bits != 0 {
+								c.store.set_tp_var_bits(tid, orig_bits)
+							}
+						}
+						return tid
+					}
+				} else {
+					if existing := c.store.anon_obj_map.get(key) {
+						return mem.TypeId(existing)
+					}
+					tid := c.store.alloc_raw_type(TypeData{
+						flags:        tf_object
+						object_flags: eff_flags
+						kind:         .object
+					})
+					c.store.alias_members(tid, mid)
 					orig_bits := c.store.get_tp_var_bits(ty)
 					if orig_bits != 0 {
 						c.store.set_tp_var_bits(tid, orig_bits)
 					}
+					c.store.anon_obj_map.set(key, u32(tid))
+					return tid
 				}
-				return tid
 			}
 			tid := c.store.alloc_raw_type(TypeData{
 				flags:        tf_object
@@ -25063,7 +25099,7 @@ fn (mut c Checker) create_anonymous_object_type(props []PropertyInfo, calls []me
 	}
 	mut tid := mem.nil_type_id
 	mut created_anon := true
-	if can_dedup_flags && c.store.shared {
+	if can_dedup_flags {
 		p_ptr := if props.len > 0 { unsafe { &props[0] } } else { unsafe { &PropertyInfo(nil) } }
 		c_ptr := if calls.len > 0 {
 			unsafe { &calls[0] }

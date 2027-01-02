@@ -2794,6 +2794,7 @@ pub mut:
 	shared_resolved_sym_cache     &FastSharedPairCache = unsafe { nil }
 	shared_dts_node_types         &FastSharedPairCache = unsafe { nil }
 	shared_anon_obj_cache         &FastSharedPairCache = unsafe { nil }
+	anon_obj_map                  mem.FlatMapU64[u32]
 	union_prop_store              &UnionPropStore      = unsafe { nil }
 	fn_types_by_sig               FlatSlab[u32]
 	sig_members_by_sig            FlatSlab[u64]
@@ -3591,6 +3592,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 @[noinline]
 fn init_type_store_local_caches(mut st TypeStore) {
 	st.resolved_sym_cache = mem.new_flat_map_u64[u32](1024)
+	st.anon_obj_map = mem.new_flat_map_u64[u32](1024)
 	st.str_lit_map = mem.new_flat_map_u32(64)
 	st.fresh_str_lit_map = mem.new_flat_map_u32(64)
 	st.num_lit_map = mem.new_swiss_map_u64[mem.TypeId](64)
@@ -5925,17 +5927,33 @@ pub fn (mut st TypeStore) get_or_create_anon_obj_raw(eff_flags ObjectFlags, prop
 		st.find_or_alloc_members_raw(props_ptr, u32(props_len), calls_ptr, u32(calls_len),
 			ctors_ptr, u32(ctors_len), idx_ptr, u32(idx_len))
 	}
-	if st.shared && !isnil(st.shared_anon_obj_cache) && mid != 0 {
+	if mid != 0 {
 		key := (u64(mid) << 32) | u64(eff_flags)
-		fh := fast_pair_hash(key)
-		mut ctx := StoreAnonObjCtx{
-			st:        st
-			mid:       mid
-			eff_flags: eff_flags
+		if st.shared {
+			if !isnil(st.shared_anon_obj_cache) {
+				fh := fast_pair_hash(key)
+				mut ctx := StoreAnonObjCtx{
+					st:        st
+					mid:       mid
+					eff_flags: eff_flags
+				}
+				tid := mem.TypeId(st.shared_anon_obj_cache.reserve_or_get_hashed(key, fh,
+					voidptr(&ctx), create_anon_obj_cb))
+				return tid, ctx.created
+			}
+		} else {
+			if existing := st.anon_obj_map.get(key) {
+				return mem.TypeId(existing), false
+			}
+			tid := st.alloc_raw_type(TypeData{
+				flags:        tf_object
+				object_flags: eff_flags
+				kind:         .object
+			})
+			_ = st.set_members_id_if_empty(tid, mid)
+			st.anon_obj_map.set(key, u32(tid))
+			return tid, true
 		}
-		tid := mem.TypeId(st.shared_anon_obj_cache.reserve_or_get_hashed(key, fh, voidptr(&ctx),
-			create_anon_obj_cb))
-		return tid, ctx.created
 	}
 	tid := st.alloc_raw_type(TypeData{
 		flags:        tf_object
@@ -9341,32 +9359,39 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.shared_str_lit_map) {
 			st.shared_str_lit_map.reclaim_retired()
 		}
-		if !isnil(st.shared_fresh_str_lit_map) {
-			st.shared_fresh_str_lit_map.reclaim_retired()
+		mut fresh_str_map := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_fresh_str_lit_map))))
+		if !isnil(fresh_str_map) {
+			fresh_str_map.reclaim_retired()
 		}
 		if !isnil(st.shared_num_lit_map) {
 			st.shared_num_lit_map.reclaim_retired()
 		}
-		if !isnil(st.shared_fresh_num_lit_map) {
-			st.shared_fresh_num_lit_map.reclaim_retired()
+		mut fresh_num_map := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_fresh_num_lit_map))))
+		if !isnil(fresh_num_map) {
+			fresh_num_map.reclaim_retired()
 		}
-		if !isnil(st.shared_bigint_lit_map) {
-			st.shared_bigint_lit_map.reclaim_retired()
+		mut bigint_lit_map := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_bigint_lit_map))))
+		if !isnil(bigint_lit_map) {
+			bigint_lit_map.reclaim_retired()
 		}
-		if !isnil(st.shared_index_map) {
-			st.shared_index_map.reclaim_retired()
+		mut index_map := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_index_map))))
+		if !isnil(index_map) {
+			index_map.reclaim_retired()
 		}
 		if !isnil(st.shared_indexed_access) {
 			st.shared_indexed_access.reclaim_retired()
 		}
-		if !isnil(st.shared_indexed_access_ex) {
-			st.shared_indexed_access_ex.reclaim_retired()
+		mut indexed_access_ex := &mem.SharedHandleSet(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_indexed_access_ex))))
+		if !isnil(indexed_access_ex) {
+			indexed_access_ex.reclaim_retired()
 		}
-		if !isnil(st.shared_string_map) {
-			st.shared_string_map.reclaim_retired()
+		mut string_map := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_string_map))))
+		if !isnil(string_map) {
+			string_map.reclaim_retired()
 		}
-		if !isnil(st.shared_substitution_map) {
-			st.shared_substitution_map.reclaim_retired()
+		mut substitution_map := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_substitution_map))))
+		if !isnil(substitution_map) {
+			substitution_map.reclaim_retired()
 		}
 		if !isnil(st.shared_type_ref_set) {
 			st.shared_type_ref_set.reclaim_retired()
@@ -9395,8 +9420,9 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.shared_cond_set) {
 			st.shared_cond_set.reclaim_retired()
 		}
-		if !isnil(st.shared_sig_pred_map) {
-			st.shared_sig_pred_map.reclaim_retired()
+		mut sig_pred_map := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_sig_pred_map))))
+		if !isnil(sig_pred_map) {
+			sig_pred_map.reclaim_retired()
 		}
 		if !isnil(st.shared_sig_mat_map) {
 			st.shared_sig_mat_map.reclaim_retired()
@@ -9407,11 +9433,13 @@ pub fn (mut st TypeStore) reclaim_retired() {
 		if !isnil(st.shared_this_types) {
 			st.shared_this_types.reclaim_retired()
 		}
-		if !isnil(st.shared_fn_type_by_sig) {
-			st.shared_fn_type_by_sig.reclaim_retired()
+		mut fn_type_by_sig := &mem.SharedPairMap(voidptr(mem.atomic_load_acq_u64(&u64(&st.shared_fn_type_by_sig))))
+		if !isnil(fn_type_by_sig) {
+			fn_type_by_sig.reclaim_retired()
 		}
-		if !isnil(st.union_prop_store) {
-			st.union_prop_store.reclaim_retired()
+		mut ups := &UnionPropStore(voidptr(mem.atomic_load_acq_u64(&u64(&st.union_prop_store))))
+		if !isnil(ups) {
+			ups.reclaim_retired()
 		}
 		if !isnil(st.fast_members_cache) {
 			st.fast_members_cache.reclaim_retired()
@@ -9763,6 +9791,7 @@ pub fn (mut st TypeStore) free() {
 		}
 	} else {
 		st.resolved_sym_cache.free()
+		st.anon_obj_map.free()
 		st.str_lit_map.free()
 		st.fresh_str_lit_map.free()
 		st.num_lit_map.free()
