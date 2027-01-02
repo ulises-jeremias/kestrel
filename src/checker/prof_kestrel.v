@@ -14,6 +14,19 @@ $if kestrel_prof ? {
 	const prof_attr_cap = 2048
 	const prof_attr_mask = prof_attr_cap - 1
 	const prof_cross_cap = 4096
+	const prof_slow_facts_cap = 64
+
+	struct ProfSlowFact {
+	mut:
+		fact     u64
+		wait_ns  u64
+		loops    u64
+		owner_w  int
+		won      bool
+		priv_end bool
+		circle   bool
+		timeout  bool
+	}
 
 	struct ProfInstSeenSlot {
 	mut:
@@ -97,13 +110,31 @@ $if kestrel_prof ? {
 		worker_end_ns                 u64
 		worker_files_checked          u64
 		worker_files_ns               u64
+		stolen_work_ns                u64
 		steal_stmts_ok                u64
+		steal_byte_ok                 u64
 		steal_class_ok                u64
 		steal_block_ok                u64
 		steal_deferred_ok             u64
 		steal_misses                  u64
 		park_sleep_calls              u64
 		park_wait_ns                  u64
+		park_idle_calls               u64
+		park_idle_sleep_calls         u64
+		park_idle_ns                  u64
+		park_idle_sleep_ns            u64
+		facts_wait_calls              u64
+		facts_wait_spin_hits          u64
+		facts_wait_ns                 u64
+		facts_wait_loops              u64
+		facts_wait_circles            u64
+		facts_wait_timeouts           u64
+		facts_wait_tag_calls          [5]u64
+		facts_wait_tag_ns             [5]u64
+		slow_facts                    [prof_slow_facts_cap]ProfSlowFact
+		slow_facts_len                int
+		top_file_idx                  int
+		top_file_ns                   u64
 		recheck_files_cnt             u64
 		recheck_ns                    u64
 		inst_kind_calls               [24]u64
@@ -428,13 +459,30 @@ $if kestrel_prof ? {
 			tot.infer_repeat_pairs += w.infer_repeat_pairs
 			tot.infer_ns += w.infer_ns
 			tot.worker_files_checked += w.worker_files_checked
+			tot.worker_files_ns += w.worker_files_ns
+			tot.stolen_work_ns += w.stolen_work_ns
 			tot.steal_stmts_ok += w.steal_stmts_ok
+			tot.steal_byte_ok += w.steal_byte_ok
 			tot.steal_class_ok += w.steal_class_ok
 			tot.steal_block_ok += w.steal_block_ok
 			tot.steal_deferred_ok += w.steal_deferred_ok
 			tot.steal_misses += w.steal_misses
 			tot.park_sleep_calls += w.park_sleep_calls
 			tot.park_wait_ns += w.park_wait_ns
+			tot.park_idle_calls += w.park_idle_calls
+			tot.park_idle_sleep_calls += w.park_idle_sleep_calls
+			tot.park_idle_ns += w.park_idle_ns
+			tot.park_idle_sleep_ns += w.park_idle_sleep_ns
+			tot.facts_wait_calls += w.facts_wait_calls
+			tot.facts_wait_spin_hits += w.facts_wait_spin_hits
+			tot.facts_wait_ns += w.facts_wait_ns
+			tot.facts_wait_loops += w.facts_wait_loops
+			tot.facts_wait_circles += w.facts_wait_circles
+			tot.facts_wait_timeouts += w.facts_wait_timeouts
+			for ti in 0 .. 5 {
+				tot.facts_wait_tag_calls[ti] += w.facts_wait_tag_calls[ti]
+				tot.facts_wait_tag_ns[ti] += w.facts_wait_tag_ns[ti]
+			}
 			tot.recheck_files_cnt += w.recheck_files_cnt
 			tot.recheck_ns += w.recheck_ns
 			tot.inst_fast_tr_1to3_cnt += w.inst_fast_tr_1to3_cnt
@@ -500,15 +548,100 @@ $if kestrel_prof ? {
 		eprintln('  rel: calls=${tot.rel_calls}(${f64(tot.rel_ns) / 1e6:.2f}ms) trivial=${tot.rel_trivial_hits} cache_t=${tot.rel_cache_true_hits} cache_f=${tot.rel_cache_false_hits} miss=${tot.rel_uncached_misses} pure_repeat=${tot.rel_pure_repeat_misses} err_elab=${tot.rel_error_elabs}')
 		eprintln('  infer: calls=${tot.infer_calls}(${f64(tot.infer_ns) / 1e6:.2f}ms) memo_hit=${tot.infer_memo_hits} memo_miss=${tot.infer_memo_misses} repeat_p=${tot.infer_repeat_pairs} commit_e=${tot.infer_memo_commit_empty_ok}/${tot.infer_memo_commit_empty_calls} commit_p=${tot.infer_memo_commit_prior_ok}/${tot.infer_memo_commit_prior_calls} skips=${tot.infer_memo_commit_skips}')
 		avg_w_ms := if active_w > 0 { f64(sum_w_ns) / f64(active_w) / 1e6 } else { 0.0 }
-		eprintln('  sched: steal=(s:${tot.steal_stmts_ok},c:${tot.steal_class_ok},b:${tot.steal_block_ok},d:${tot.steal_deferred_ok},miss:${tot.steal_misses}) park=${tot.park_sleep_calls}(${f64(tot.park_wait_ns) / 1e6:.2f}ms) recheck=${tot.recheck_files_cnt}(${f64(tot.recheck_ns) / 1e6:.2f}ms) worker_ms=(min:${f64(min_w_ns) / 1e6:.2f},avg:${avg_w_ms:.2f},max:${f64(max_w_ns) / 1e6:.2f},tail_gap:${f64(max_w_ns - min_w_ns) / 1e6:.2f})')
+		tot_active_ns := if sum_w_ns > tot.park_idle_ns + tot.park_wait_ns + tot.facts_wait_ns {
+			sum_w_ns - tot.park_idle_ns - tot.park_wait_ns - tot.facts_wait_ns
+		} else {
+			u64(0)
+		}
+		tot_park_spin_ns := if tot.park_idle_ns > tot.park_idle_sleep_ns {
+			tot.park_idle_ns - tot.park_idle_sleep_ns
+		} else {
+			u64(0)
+		}
+		eprintln('  sched: steal=(s:${tot.steal_stmts_ok},byte:${tot.steal_byte_ok},c:${tot.steal_class_ok},b:${tot.steal_block_ok},d:${tot.steal_deferred_ok},miss:${tot.steal_misses}) join_wait=${tot.park_sleep_calls}(${f64(tot.park_wait_ns) / 1e6:.2f}ms) park_idle=${tot.park_idle_calls}(sleep:${tot.park_idle_sleep_calls},${f64(tot.park_idle_ns) / 1e6:.2f}ms,cond:${f64(tot.park_idle_sleep_ns) / 1e6:.2f}ms,spin:${f64(tot_park_spin_ns) / 1e6:.2f}ms) facts_wait=${tot.facts_wait_calls}(spin:${tot.facts_wait_spin_hits},loops:${tot.facts_wait_loops},circ:${tot.facts_wait_circles},to:${tot.facts_wait_timeouts},${f64(tot.facts_wait_ns) / 1e6:.2f}ms) active=${f64(tot_active_ns) / 1e6:.2f}ms files=${f64(tot.worker_files_ns) / 1e6:.2f}ms stolen=${f64(tot.stolen_work_ns) / 1e6:.2f}ms recheck=${tot.recheck_files_cnt}(${f64(tot.recheck_ns) / 1e6:.2f}ms) worker_ms=(min:${f64(min_w_ns) / 1e6:.2f},avg:${avg_w_ms:.2f},max:${f64(max_w_ns) / 1e6:.2f},tail_gap:${f64(max_w_ns - min_w_ns) / 1e6:.2f})')
+		if tot.facts_wait_calls > 0 {
+			ft_names := ['sym', 'rm', 'ta', 'ret', 'sig']
+			eprintln('  facts_wait_tags: ${ft_names[0]}=${tot.facts_wait_tag_calls[0]}(${f64(tot.facts_wait_tag_ns[0]) / 1e6:.2f}ms) ${ft_names[1]}=${tot.facts_wait_tag_calls[1]}(${f64(tot.facts_wait_tag_ns[1]) / 1e6:.2f}ms) ${ft_names[2]}=${tot.facts_wait_tag_calls[2]}(${f64(tot.facts_wait_tag_ns[2]) / 1e6:.2f}ms) ${ft_names[3]}=${tot.facts_wait_tag_calls[3]}(${f64(tot.facts_wait_tag_ns[3]) / 1e6:.2f}ms) ${ft_names[4]}=${tot.facts_wait_tag_calls[4]}(${f64(tot.facts_wait_tag_ns[4]) / 1e6:.2f}ms)')
+		}
 		if active_w > 1 {
 			for wi in 0 .. prof_max_workers {
 				w := &st.workers[wi]
 				if w.worker_end_ns > w.worker_start_ns {
-					w_ms := f64(w.worker_end_ns - w.worker_start_ns) / 1e6
+					w_dur := w.worker_end_ns - w.worker_start_ns
+					w_ms := f64(w_dur) / 1e6
 					end_rel := f64(w.worker_end_ns - st.session_start_ns) / 1e6
-					eprintln('    w${wi}: files=${w.worker_files_checked} span=${w_ms:.2f}ms end_at=${end_rel:.2f}ms steal=${w.steal_stmts_ok + w.steal_class_ok + w.steal_block_ok + w.steal_deferred_ok} park=${w.park_sleep_calls}')
+					w_act_ns := if w_dur > w.park_idle_ns + w.park_wait_ns + w.facts_wait_ns {
+						w_dur - w.park_idle_ns - w.park_wait_ns - w.facts_wait_ns
+					} else {
+						u64(0)
+					}
+					w_steals := w.steal_stmts_ok + w.steal_byte_ok + w.steal_class_ok + w.steal_block_ok + w.steal_deferred_ok
+					top_fname := if w.top_file_ns > 0 && !isnil(env) && w.top_file_idx >= 0
+						&& w.top_file_idx < env.files.len && !isnil(env.files[w.top_file_idx]) {
+						env.files[w.top_file_idx].file_name
+					} else {
+						''
+					}
+					eprintln('    w${wi}: files=${w.worker_files_checked} span=${w_ms:.2f}ms end_at=${end_rel:.2f}ms active=${f64(w_act_ns) / 1e6:.2f}ms files_ms=${f64(w.worker_files_ns) / 1e6:.2f}ms stolen_ms=${f64(w.stolen_work_ns) / 1e6:.2f}ms park_idle=${f64(w.park_idle_ns) / 1e6:.2f}ms(c:${w.park_idle_calls},sl:${w.park_idle_sleep_calls}) join_wait=${f64(w.park_wait_ns) / 1e6:.2f}ms(c:${w.park_sleep_calls}) facts_wait=${f64(w.facts_wait_ns) / 1e6:.2f}ms(c:${w.facts_wait_calls},l:${w.facts_wait_loops}) steal=${w_steals} top_file=${f64(w.top_file_ns) / 1e6:.2f}ms(${top_fname})')
 				}
+			}
+			// Dump top slow FactsInWork waits (>= 5ms), sorted by wait_ns desc.
+			mut sfs := []ProfSlowFact{}
+			mut sf_waiters := []int{}
+			for wi in 0 .. prof_max_workers {
+				w := &st.workers[wi]
+				for si in 0 .. w.slow_facts_len {
+					sfs << w.slow_facts[si]
+					sf_waiters << wi
+				}
+			}
+			for i := 0; i < sfs.len && i < 24; i++ {
+				mut best := i
+				for j := i + 1; j < sfs.len; j++ {
+					if sfs[j].wait_ns > sfs[best].wait_ns {
+						best = j
+					}
+				}
+				if best != i {
+					tf := sfs[i]
+					sfs[i] = sfs[best]
+					sfs[best] = tf
+					tw := sf_waiters[i]
+					sf_waiters[i] = sf_waiters[best]
+					sf_waiters[best] = tw
+				}
+				sf := sfs[i]
+				tag := fact_tag_idx(sf.fact)
+				ft_names := ['sym', 'rm', 'ta', 'ret', 'sig']
+				mut desc := ''
+				if (tag == 0 || tag == 2) && !isnil(env) {
+					sym_id := GlobalSymbolId(sf.fact & 0xffffffff)
+					sname := env.symbol_name(sym_id)
+					mut dname := ''
+					if decl := env.symbol_decl_first(sym_id) {
+						if u32(decl.file_id) != 0 && int(decl.file_id) <= env.files.len
+							&& !isnil(env.files[int(decl.file_id) - 1]) {
+							dname = env.files[int(decl.file_id) - 1].file_name
+						}
+					}
+					desc = 'sym=${sname} (${dname})'
+				} else if tag == 1 {
+					desc = 'ty=${sf.fact & 0xffffffff}'
+				} else if (tag == 3 || tag == 4) && !isnil(env) {
+					fid := if tag == 3 {
+						int((sf.fact >> 22) & 0x7fff)
+					} else {
+						int((sf.fact >> 22) & 0xffff)
+					}
+					nid := u32(sf.fact & 0x3fffff)
+					dname := if fid > 0 && fid <= env.files.len && !isnil(env.files[fid - 1]) {
+						env.files[fid - 1].file_name
+					} else {
+						'<unknown>'
+					}
+					desc = 'fid=${fid} node=${nid} (${dname})'
+				}
+				eprintln('  slow_fact[${i}]: tag=${ft_names[tag]} wait=${f64(sf.wait_ns) / 1e6:.2f}ms waiter=w${sf_waiters[i]} owner=w${sf.owner_w} loops=${sf.loops} won=${sf.won} priv=${sf.priv_end} circ=${sf.circle} to=${sf.timeout} ${desc}')
 			}
 		}
 		mut merged_attr := map[u64]ProfAttrSlot{}

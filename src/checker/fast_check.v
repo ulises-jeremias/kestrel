@@ -506,14 +506,49 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 	if w < 0 || w >= facts_max_workers {
 		return false
 	}
+	mut prof_fw_t0 := u64(0)
+	$if kestrel_prof ? {
+		prof_fw_t0 = prof_now_ns()
+	}
+	_ = prof_fw_t0
 	place_ptr := f.place_ptr_slot(slot_idx)
+	mut prof_owner_w := -1
+	$if kestrel_prof ? {
+		now0 := mem.atomic_load_acq_u64(place_ptr)
+		if (now0 & facts_fact_mask) == fact {
+			prof_owner_w = int((now0 & facts_thread_mask) >> 40) - 1
+		}
+	}
+	_ = prof_owner_w
 	for _ in 0 .. 32 {
 		now := mem.atomic_load_acq_u64(place_ptr)
 		if (now & facts_fact_mask) != fact {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(w) {
+					dt := prof_now_ns() - prof_fw_t0
+					tag := fact_tag_idx(fact)
+					pw.facts_wait_calls++
+					pw.facts_wait_spin_hits++
+					pw.facts_wait_ns += dt
+					pw.facts_wait_tag_calls[tag]++
+					pw.facts_wait_tag_ns[tag] += dt
+				}
+			}
 			return !f.is_private(fact)
 				&& mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
 		}
 		if !isnil(cancel) && cancel.is_cancelled() {
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(w) {
+					dt := prof_now_ns() - prof_fw_t0
+					tag := fact_tag_idx(fact)
+					pw.facts_wait_calls++
+					pw.facts_wait_spin_hits++
+					pw.facts_wait_ns += dt
+					pw.facts_wait_tag_calls[tag]++
+					pw.facts_wait_tag_ns[tag] += dt
+				}
+			}
 			return false
 		}
 		mem.cpu_pause()
@@ -558,6 +593,36 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 	C.pthread_mutex_unlock(&shard.mu)
 	is_priv_after := f.is_private(fact)
 	won := !is_priv_after && mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me)
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(w) {
+			dt := prof_now_ns() - prof_fw_t0
+			tag := fact_tag_idx(fact)
+			pw.facts_wait_calls++
+			pw.facts_wait_ns += dt
+			pw.facts_wait_loops += loops
+			if hit_circle {
+				pw.facts_wait_circles++
+			}
+			if hit_timeout {
+				pw.facts_wait_timeouts++
+			}
+			pw.facts_wait_tag_calls[tag]++
+			pw.facts_wait_tag_ns[tag] += dt
+			if dt >= 5_000_000 && pw.slow_facts_len < prof_slow_facts_cap {
+				pw.slow_facts[pw.slow_facts_len] = ProfSlowFact{
+					fact:     fact
+					wait_ns:  dt
+					loops:    loops
+					owner_w:  prof_owner_w
+					won:      won
+					priv_end: is_priv_after
+					circle:   hit_circle
+					timeout:  hit_timeout
+				}
+				pw.slow_facts_len++
+			}
+		}
+	}
 	if !isnil(f.trace) {
 		f.trace_wait_done(fact, start_ms, loops, hit_circle, hit_timeout, won, is_priv_after)
 	}
@@ -566,6 +631,14 @@ fn (mut f FactsInWork) wait(fact u64, me u64, slot_idx u64, cancel &mem.CancelTo
 
 pub fn (mut f FactsInWork) begin(fact u64, me u64, cancel &mem.CancelToken) bool {
 	if me == 0 || fact == 0 || (fact & ~facts_fact_mask) != 0 {
+		return false
+	}
+	// Skip FactsInWork waiting for type aliases (tag 2) and declaration signatures (tag 4):
+	// matching ts-rattle's facts_in_work.rs (which only coordinates sym and ret), keeping rm
+	// for t3-web stampede protection while breaking 2-hop sig/ta convoys (e.g. t3-mobile
+	// useNavigation.d.ts:293, t3-web fileRoute.d.ts:1262 priv=true, excalidraw AppClassProperties).
+	tag := fact_tag_idx(fact)
+	if tag == 2 || tag == 4 {
 		return false
 	}
 	if !isnil(f.trace) {
@@ -582,7 +655,7 @@ pub fn (mut f FactsInWork) begin(fact u64, me u64, cancel &mem.CancelToken) bool
 	if mem.atomic_cas_acq_rel_u64(place_ptr, 0, fact | me) {
 		if !isnil(f.trace) {
 			mem.atomic_fetch_add_rlx_u64(&f.trace.begin_won, 1)
-			mem.atomic_fetch_add_rlx_u64(&f.trace.tag_won[fact_tag_idx(fact)], 1)
+			mem.atomic_fetch_add_rlx_u64(&f.trace.tag_won[tag], 1)
 		}
 		return true
 	}
@@ -1082,6 +1155,37 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 		}
 	}
 
+	mut min_fid := u32(0xffffffff)
+	mut max_fid := u32(0)
+	for sf in env.files {
+		fid := u32(sf.file_id)
+		if fid < min_fid {
+			min_fid = fid
+		}
+		if fid > max_fid {
+			max_fid = fid
+		}
+	}
+	fid_span := if min_fid <= max_fid { u64(max_fid) - u64(min_fid) + 1 } else { u64(0) }
+	use_fid_arr := fid_span > 0 && fid_span <= u64(n) * 4 + 1024
+	mut fid_to_idx := if use_fid_arr {
+		[]int{len: int(fid_span), init: -1}
+	} else {
+		[]int{}
+	}
+	if use_fid_arr {
+		for i, sf in env.files {
+			fid_to_idx[u32(sf.file_id) - min_fid] = i
+		}
+	}
+	defer {
+		if use_fid_arr {
+			unsafe {
+				fid_to_idx.free()
+			}
+		}
+	}
+
 	// Fast top-down check for large SCC-planned queues (>=2000 active files): avoid
 	// allocating/populating per-file imports[][] and importers[][] adjacency lists that
 	// top-down SCC scheduling immediately discards.
@@ -1171,13 +1275,27 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 								continue
 							}
 						} else {
-							t_idx := env.file_index(pair.dst)
+							t_idx := if use_fid_arr && dst >= min_fid && dst <= max_fid {
+								fid_to_idx[dst - min_fid]
+							} else if !use_fid_arr {
+								env.file_index(pair.dst)
+							} else {
+								-1
+							}
 							if t_idx < 0 || !is_heavy[t_idx] {
 								continue
 							}
 						}
-						from_fid := mem.FileId(u32(pair.key >> 32))
-						f_idx := env.file_index(from_fid)
+						from_fid_u := u32(pair.key >> 32)
+						f_idx := if use_fid_arr {
+							if from_fid_u >= min_fid && from_fid_u <= max_fid {
+								fid_to_idx[from_fid_u - min_fid]
+							} else {
+								-1
+							}
+						} else {
+							env.file_index(mem.FileId(from_fid_u))
+						}
 						if f_idx >= 0 && !skipped[f_idx] && !is_heavy[f_idx]
 							&& !marked_one_hop[f_idx]
 							&& !env.files[f_idx].is_declaration_file {
@@ -1220,7 +1338,16 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 							if target_fid == mem.nil_file_id {
 								continue
 							}
-							t_idx := env.file_index(target_fid)
+							target_fid_u := u32(target_fid)
+							t_idx := if use_fid_arr {
+								if target_fid_u >= min_fid && target_fid_u <= max_fid {
+									fid_to_idx[target_fid_u - min_fid]
+								} else {
+									-1
+								}
+							} else {
+								env.file_index(target_fid)
+							}
 							if t_idx >= 0 && t_idx != i && is_heavy[t_idx] {
 								one_hop << i
 								break
@@ -1285,7 +1412,16 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 						has_heavy_imp = true
 					}
 					target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
-					t_idx := env.file_index(target_fid)
+					target_fid_u := u32(target_fid)
+					t_idx := if use_fid_arr {
+						if target_fid_u >= min_fid && target_fid_u <= max_fid {
+							fid_to_idx[target_fid_u - min_fid]
+						} else {
+							-1
+						}
+					} else {
+						env.file_index(target_fid)
+					}
 					if t_idx >= 0 && t_idx != i && !skipped[t_idx]
 						&& seen_imp_stamp[t_idx] != stamp {
 						seen_imp_stamp[t_idx] = stamp
@@ -1354,7 +1490,16 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 						continue
 					}
 					target_fid := env.resolve_import_node(at_sf.file_id, imp_node, mod_spec)
-					t_idx := env.file_index(target_fid)
+					target_fid_u := u32(target_fid)
+					t_idx := if use_fid_arr {
+						if target_fid_u >= min_fid && target_fid_u <= max_fid {
+							fid_to_idx[target_fid_u - min_fid]
+						} else {
+							-1
+						}
+					} else {
+						env.file_index(target_fid)
+					}
 					if t_idx < 0 || t_idx == at || !skipped[t_idx] || seen_stamp[t_idx] == stamp {
 						continue
 					}
@@ -1720,9 +1865,11 @@ fn (mut q FileQueue) pop_one_locked() int {
 	}
 	mut chosen := -1
 	// Straggler-first selection (matching ts-rattle file_queue.rs:103-112):
-	// skip when using top-down SCC release order (preserves AST/BoundFile HWM on
-	// large low-generic repos like vscode) or small queues below straggler_first_min_files.
-	if !q.top_down && q.by_weight.len >= straggler_first_min_files
+	// skip when using top-down SCC release order until the tail (< threads * 8 remaining)
+	// to preserve AST/BoundFile HWM on large low-generic repos like vscode, and skip small
+	// queues below straggler_first_min_files.
+	allow_straggler := !q.top_down || (q.remaining > 0 && q.remaining < int(q.threads) * 8)
+	if allow_straggler && q.by_weight.len >= straggler_first_min_files
 		&& q.by_weight.len > int(q.threads) * 2 {
 		for q.weight_cursor < q.by_weight.len && q.taken[q.by_weight[q.weight_cursor]] {
 			q.weight_cursor++
@@ -2285,6 +2432,16 @@ fn (t &FilePartTracker) has_stealable_work_fast() bool {
 
 @[noinline]
 pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToken) (bool, u64) {
+	return t.park_or_exit_worker(last_seq, cancel, -1)
+}
+
+@[noinline]
+pub fn (mut t FilePartTracker) park_or_exit_worker(last_seq u64, cancel &mem.CancelToken, worker_id int) (bool, u64) {
+	mut prof_pi_t0 := u64(0)
+	$if kestrel_prof ? {
+		prof_pi_t0 = prof_now_ns()
+	}
+	_ = prof_pi_t0
 	if mem.atomic_load_acq_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 		return false, last_seq
 	}
@@ -2295,6 +2452,14 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 		|| mem.atomic_load_acq_u64(&t.active_deferred_jobs) > 0 {
 		for sp in 0 .. 128 {
 			if t.has_stealable_work_fast() {
+				$if kestrel_prof ? {
+					if worker_id >= 0 {
+						if mut pw := prof_worker(worker_id) {
+							pw.park_idle_calls++
+							pw.park_idle_ns += prof_now_ns() - prof_pi_t0
+						}
+					}
+				}
 				return true, mem.atomic_load_acq_u64(&t.publish_seq)
 			}
 			if (sp & 31) == 31 {
@@ -2308,6 +2473,14 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 	for {
 		if mem.atomic_load_acq_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 			C.pthread_mutex_unlock(&t.pub_mu)
+			$if kestrel_prof ? {
+				if worker_id >= 0 {
+					if mut pw := prof_worker(worker_id) {
+						pw.park_idle_calls++
+						pw.park_idle_ns += prof_now_ns() - prof_pi_t0
+					}
+				}
+			}
 			return false, last_seq
 		}
 		mem.atomic_add_acq_rel_u64(&t.parked_helpers, 1)
@@ -2315,6 +2488,14 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 		if cur_seq != last_seq || t.has_stealable_work_fast() {
 			mem.atomic_sub_acq_rel_u64(&t.parked_helpers, 1)
 			C.pthread_mutex_unlock(&t.pub_mu)
+			$if kestrel_prof ? {
+				if worker_id >= 0 {
+					if mut pw := prof_worker(worker_id) {
+						pw.park_idle_calls++
+						pw.park_idle_ns += prof_now_ns() - prof_pi_t0
+					}
+				}
+			}
 			return true, cur_seq
 		}
 		rem_awake := mem.atomic_sub_acq_rel_u64(&t.awake_workers, 1)
@@ -2323,8 +2504,21 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 			mem.atomic_store_rel_u64(&t.all_done, 1)
 			C.pthread_cond_broadcast(&t.pub_cond)
 			C.pthread_mutex_unlock(&t.pub_mu)
+			$if kestrel_prof ? {
+				if worker_id >= 0 {
+					if mut pw := prof_worker(worker_id) {
+						pw.park_idle_calls++
+						pw.park_idle_ns += prof_now_ns() - prof_pi_t0
+					}
+				}
+			}
 			return false, cur_seq
 		}
+		mut prof_sl_t0 := u64(0)
+		$if kestrel_prof ? {
+			prof_sl_t0 = prof_now_ns()
+		}
+		_ = prof_sl_t0
 		if !isnil(cancel) {
 			mut ts := C.timespec{}
 			C.clock_gettime(C.CLOCK_REALTIME, &ts)
@@ -2339,15 +2533,39 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 		} else {
 			C.pthread_cond_wait(&t.pub_cond, &t.pub_mu)
 		}
+		$if kestrel_prof ? {
+			if worker_id >= 0 {
+				if mut pw := prof_worker(worker_id) {
+					pw.park_idle_sleep_calls++
+					pw.park_idle_sleep_ns += prof_now_ns() - prof_sl_t0
+				}
+			}
+		}
 		mem.atomic_add_acq_rel_u64(&t.awake_workers, 1)
 		mem.atomic_sub_acq_rel_u64(&t.parked_helpers, 1)
 		if mem.atomic_load_acq_u64(&t.all_done) != 0 || (!isnil(cancel) && cancel.is_cancelled()) {
 			C.pthread_mutex_unlock(&t.pub_mu)
+			$if kestrel_prof ? {
+				if worker_id >= 0 {
+					if mut pw := prof_worker(worker_id) {
+						pw.park_idle_calls++
+						pw.park_idle_ns += prof_now_ns() - prof_pi_t0
+					}
+				}
+			}
 			return false, cur_seq
 		}
 		new_seq := mem.atomic_load_acq_u64(&t.publish_seq)
 		if new_seq != cur_seq || t.has_stealable_work_fast() {
 			C.pthread_mutex_unlock(&t.pub_mu)
+			$if kestrel_prof ? {
+				if worker_id >= 0 {
+					if mut pw := prof_worker(worker_id) {
+						pw.park_idle_calls++
+						pw.park_idle_ns += prof_now_ns() - prof_pi_t0
+					}
+				}
+			}
 			return true, new_seq
 		}
 	}
@@ -3095,11 +3313,22 @@ pub fn (mut t FilePartTracker) end_file_with_diags(worker_id int) (i32, []diag.D
 			}
 		}
 		if mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
+			mut prof_pk_t0 := u64(0)
+			$if kestrel_prof ? {
+				prof_pk_t0 = prof_now_ns()
+			}
 			C.pthread_mutex_lock(&s.done_mu)
 			for mem.atomic_load_acq_u64(&s.active_helpers_atomic) > 0 {
 				C.pthread_cond_wait(&s.done_cond, &s.done_mu)
 			}
 			C.pthread_mutex_unlock(&s.done_mu)
+			$if kestrel_prof ? {
+				if mut pw := prof_worker(worker_id) {
+					pw.park_sleep_calls++
+					pw.park_wait_ns += prof_now_ns() - prof_pk_t0
+				}
+			}
+			_ = prof_pk_t0
 		}
 	}
 	s.mu.lock()
@@ -4157,9 +4386,7 @@ fn new_scc_plan_registry() &SccPlanRegistry {
 	}
 	$if gcboehm ? {
 		// Keep entries GC-scanned under Boehm so stored `plan` pointers remain rooted.
-		r.gc_entries = []SccPlanRegEntry{len: init_cap, init: SccPlanRegEntry{
-			plan: unsafe { nil }
-		}}
+		r.gc_entries = []SccPlanRegEntry{len: init_cap}
 	} $else {
 		r.entries = mem.alloc_noscan_array[SccPlanRegEntry](init_cap)
 	}
@@ -4206,9 +4433,7 @@ pub fn register_scc_release_plan(env &ProgramEnv, plan &SccReleasePlan) {
 		}
 		old_cap := reg.gc_entries.len
 		new_cap := old_cap * 2
-		mut next_entries := []SccPlanRegEntry{len: new_cap, init: SccPlanRegEntry{
-			plan: unsafe { nil }
-		}}
+		mut next_entries := []SccPlanRegEntry{len: new_cap}
 		for i in 0 .. old_cap {
 			next_entries[i] = reg.gc_entries[i]
 		}
@@ -5090,7 +5315,7 @@ fn run_solo_recheck_helper(worker_id int, s &SoloRecheckShared) {
 			}
 			mem.ebr_exit_scope()
 		} else {
-			should_cont, next_seq := tr.park_or_exit(seen_pub_seq, s.cancel)
+			should_cont, next_seq := tr.park_or_exit_worker(seen_pub_seq, s.cancel, worker_id)
 			seen_pub_seq = next_seq
 			if !should_cont {
 				break
@@ -5518,6 +5743,11 @@ fn emit_fast_check_mem_trace(env &ProgramEnv, store &TypeStore, rels [5]Relation
 fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, worker_id int) {
 	mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 	mem.ebr_enter_scope()
+	mut prof_sw_t0 := u64(0)
+	$if kestrel_prof ? {
+		prof_sw_t0 = prof_now_ns()
+	}
+	_ = prof_sw_t0
 	match w.kind {
 		.stmts {
 			$if kestrel_prof ? {
@@ -5552,6 +5782,11 @@ fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, work
 			c.check_deferred_nodes_stolen(mut w.deferred_job, s.tracker)
 		}
 	}
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(worker_id) {
+			pw.stolen_work_ns += prof_now_ns() - prof_sw_t0
+		}
+	}
 	mem.ebr_exit_scope()
 }
 
@@ -5559,12 +5794,20 @@ fn run_stolen_work(mut c Checker, mut w StolenWork, mut s FastWorkerShared, work
 fn run_stolen_byte_part(mut c Checker, part StolenPart, mut s FastWorkerShared, worker_id int) {
 	mem.atomic_fetch_add_rlx_u64(&s.parts_helped, 1)
 	mem.ebr_enter_scope()
+	mut prof_sw_t0 := u64(0)
 	$if kestrel_prof ? {
+		prof_sw_t0 = prof_now_ns()
 		if mut pw := prof_worker(worker_id) {
-			pw.steal_stmts_ok++
+			pw.steal_byte_ok++
 		}
 	}
+	_ = prof_sw_t0
 	c.check_source_file_stolen_part(part, s.tracker)
+	$if kestrel_prof ? {
+		if mut pw := prof_worker(worker_id) {
+			pw.stolen_work_ns += prof_now_ns() - prof_sw_t0
+		}
+	}
 	mem.ebr_exit_scope()
 }
 
@@ -5578,6 +5821,9 @@ fn fast_worker_init_checker(mut s FastWorkerShared, worker_id int, many_workers 
 	if s.env.files.len >= 1500 && !many_workers {
 		c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](4096)
 		c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](2048)
+	} else if s.env.symbols.len > 400_000 {
+		c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](4096)
+		c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](512)
 	} else {
 		c.instantiation_cache = mem.new_swiss_map_u64[mem.TypeId](1024)
 		c.sig_inst_cache = mem.new_swiss_map_u64[mem.SignatureId](512)
@@ -5602,7 +5848,7 @@ fn fast_worker_free_checker(mut s FastWorkerShared, c &Checker, worker_id int) {
 		mem.atomic_fetch_add_rlx_u64(&s.w_flow_caches, u64(mc.flow_ref_cache.count() + mc.flow_assign_cache.count() + mc.flow_state_entries.len))
 		mem.atomic_fetch_add_rlx_u64(&s.w_other_caches, u64(mc.resolved_call_sigs.count() + mc.expanded_alias_cache.count() + mc.base_constraint_cache.count() + mc.evaluated_mapped_types.count() + mc.has_tp_cache.count() + mc.outer_tp_cache.count() + mc.object_has_tp_cache.count() + mc.object_free_tp_cache.count()))
 	}
-	if !s.skip_teardown || (s.queue.threads > 1 && s.env.files.len >= 1000) {
+	if !s.skip_teardown {
 		mc.free()
 		$if !gcboehm ? {
 			unsafe {
@@ -5680,8 +5926,13 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 				diags := fast_worker_check_file(mut c, fidx, worker_id, tr)
 				$if kestrel_prof ? {
 					if mut pw := prof_worker(worker_id) {
+						fdt := prof_now_ns() - prof_f_t0
 						pw.worker_files_checked++
-						pw.worker_files_ns += prof_now_ns() - prof_f_t0
+						pw.worker_files_ns += fdt
+						if fdt > pw.top_file_ns {
+							pw.top_file_ns = fdt
+							pw.top_file_idx = fidx
+						}
 					}
 				}
 				_ = prof_f_t0
@@ -5722,7 +5973,7 @@ fn fast_worker_loop(worker_id int, mut s FastWorkerShared) {
 						pw.steal_misses++
 					}
 				}
-				should_cont, next_seq := s.tracker.park_or_exit(seen_pub_seq, s.cancel)
+				should_cont, next_seq := s.tracker.park_or_exit_worker(seen_pub_seq, s.cancel, worker_id)
 				seen_pub_seq = next_seq
 				if !should_cont {
 					break
