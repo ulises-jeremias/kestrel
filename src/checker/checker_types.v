@@ -2107,7 +2107,16 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 			did_publish = c.shared_sym_types.load_slot(c.shared_sym_types.resolved_types,
 				sym_id) != 0
 		}
-		fw_ptr.end(u64(sym_id), !did_publish)
+		if did_publish {
+			fw_ptr.end(u64(sym_id), false)
+		} else if !hit_limit && c.rules.limit_seq == lim0 && ty != c.store.error_type
+			&& ty != c.store.resolving_type && ty != c.store.any_type
+			&& (c.in_variance_probe || !can_publish_in_rm || c.rules.cycle_seq != seq0
+				|| c.def_cycle_seq != dseq0) {
+			fw_ptr.end_transient(u64(sym_id))
+		} else {
+			fw_ptr.end(u64(sym_id), true)
+		}
 	}
 	poisoned_type_node_any := ty == c.store.any_type && c.def_cycle_seq != dseq0
 		&& c.resolving_type_nodes.count() > 0
@@ -7410,9 +7419,15 @@ pub fn (mut c Checker) get_template_literal_type(parts []mem.TypeId) mem.TypeId 
 			}
 		}
 		if has_open {
+			unsafe {
+				next.free()
+			}
 			break
 		}
-		strs = next.clone()
+		unsafe {
+			strs.free()
+			strs = next
+		}
 	}
 	if !has_open {
 		mut lit_types := []mem.TypeId{cap: strs.len}
@@ -8781,7 +8796,7 @@ fn (c &Checker) union_cmp_struct_top(a mem.TypeId, b mem.TypeId) int {
 	}
 	mut steps := 0
 	res := c.union_cmp_struct_slow_counted(lo_id, hi_id, 0, mut &steps)
-	if steps > 1 && can_slot {
+	if steps > 64 && can_slot {
 		ta := c.store.get(lo_id)
 		can_cache := ta.kind in [.union, .intersection, .tuple, .conditional, .object]
 			|| (ta.kind == .type_reference && ta.scalar1 >= 1)
