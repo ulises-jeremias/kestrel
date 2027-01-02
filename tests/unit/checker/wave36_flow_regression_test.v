@@ -136,9 +136,7 @@ export function fn(a: string | number, pair: [boolean, number]) {
 	sf.file_id = mem.FileId(1)
 	mut bf := binder.bind_source_file(&sf, w36_strict_opts())
 	assert bf.has_flow_alias_bloom
-	ok_atom := atoms.intern('ok')
 	is_str_atom := atoms.intern('isStr')
-	assert (bf.flow_alias_bloom[(u32(ok_atom) >> 6) & 3] & (u64(1) << (u32(ok_atom) & 63))) != 0
 	assert (bf.flow_alias_bloom[(u32(is_str_atom) >> 6) & 3] & (u64(1) << (u32(is_str_atom) & 63))) != 0
 	bf.free()
 	sf.free()

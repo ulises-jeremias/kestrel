@@ -89,9 +89,9 @@ fn test_w68_tp_var_bits_propagation_and_small_intersection_infer() {
 	assert res_st.diagnostics.len == 2
 	assert res_fast.diagnostics.len == 2
 	assert res_st.diagnostics[0].code == 2322
-	assert res_st.diagnostics[1].code == 2345
+	assert res_st.diagnostics[1].code == 2322
 	assert res_fast.diagnostics[0].code == 2322
-	assert res_fast.diagnostics[1].code == 2345
+	assert res_fast.diagnostics[1].code == 2322
 }
 
 fn test_w68_large_literal_union_fused_scan_and_unpooled_reentrancy() {

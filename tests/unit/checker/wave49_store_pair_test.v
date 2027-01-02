@@ -4,21 +4,21 @@ import src.checker
 import src.mem
 
 fn test_w49_fast_shared_pair_cache_nospill_4way_and_drop() {
-	mut cache := checker.new_fast_shared_pair_cache_nospill(4) // 1 bucket of 4 slots, spill disabled
-	for i in 0 .. 4 {
+	mut cache := checker.new_fast_shared_pair_cache_nospill(4) // 1 bucket of fspc_ways=5 slots, spill disabled
+	for i in 0 .. 5 {
 		k := u64(i + 10)
 		assert cache.insert_or_get(k, u32(100 + i)) == u32(100 + i)
 	}
-	for i in 0 .. 4 {
+	for i in 0 .. 5 {
 		k := u64(i + 10)
 		assert cache.get(k) or { panic('missing key ${i}') } == u32(100 + i)
 		// Duplicate insert must return original winner
 		assert cache.insert_or_get(k, u32(999)) == u32(100 + i)
 	}
-	// 5th key in single-bucket nospill returns candidate without evicting existing entries
+	// 6th key in single-bucket nospill returns candidate without evicting existing entries
 	assert cache.insert_or_get(u64(9999), u32(777)) == u32(777)
 	assert cache.get(u64(9999)) == none
-	assert cache.count() == 4
+	assert cache.count() == 5
 	cache.free()
 }
 
