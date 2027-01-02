@@ -6921,9 +6921,6 @@ fn (mut st TypeStore) ensure_simple_mapper_l1(lane u32) ?&SimpleMapperL1Slot {
 	}
 	if isnil(p) {
 		p = mem.alloc_noscan_array[SimpleMapperL1Slot](simple_mapper_l1_slots)
-		unsafe {
-			C.memset(p, 0, u64(simple_mapper_l1_slots) * sizeof(SimpleMapperL1Slot))
-		}
 		if st.shared {
 			if !mem.atomic_cas_acq_rel_u64(unsafe { &u64(&st.simple_mapper_l1[lane]) },
 				0, u64(voidptr(p))) {
@@ -6999,9 +6996,6 @@ fn (mut st TypeStore) ensure_array_mapper_l1_local() &ArrayMapperL1Slot {
 	mut p := st.array_mapper_l1
 	if isnil(p) {
 		p = mem.alloc_noscan_array[ArrayMapperL1Slot](array_mapper_l1_slots)
-		unsafe {
-			C.memset(p, 0, u64(array_mapper_l1_slots) * sizeof(ArrayMapperL1Slot))
-		}
 		st.array_mapper_l1 = p
 	}
 	return p
@@ -7478,13 +7472,168 @@ pub fn (mut st TypeStore) create_type_mapper(sources []mem.TypeId, targets []mem
 	return st.create_type_mapper_many(sources, targets, n)
 }
 
+@[direct_array_access]
+fn collect_flat_mapper_pairs(st &TypeStore, m MapperId, srcs &mem.TypeId, tgts &mem.TypeId, mut out_len &int, mut seen_mask &u64, depth int) bool {
+	if m == nil_mapper_id {
+		return true
+	}
+	if depth >= 8 {
+		return false
+	}
+	md := st.mappers.get_unchecked(u32(m))
+	match md.kind() {
+		.simple {
+			s := md.source()
+			t := md.target()
+			if s == t {
+				return true
+			}
+			bit := tp_mask_bit(s)
+			if (*seen_mask & bit) != 0 {
+				for j in 0 .. *out_len {
+					if unsafe { srcs[j] } == s {
+						return true
+					}
+				}
+			}
+			if *out_len >= 8 {
+				return false
+			}
+			unsafe {
+				mut sp := &mem.TypeId(voidptr(srcs))
+				mut tp := &mem.TypeId(voidptr(tgts))
+				sp[*out_len] = s
+				tp[*out_len] = t
+				*out_len = *out_len + 1
+				*seen_mask = *seen_mask | bit
+			}
+			return true
+		}
+		.array {
+			ln := md.list_len()
+			st_idx := md.list_start()
+			if st_idx == 0 || ln == 0 {
+				return true
+			}
+			if ln > 64 {
+				return false
+			}
+			p_ptr := st.mapper_pairs.view_ptr(st_idx, ln)
+			if isnil(p_ptr) {
+				return false
+			}
+			mut local_id_mask := u64(0)
+			for i in 0 .. ln {
+				pair := unsafe { p_ptr[i] }
+				s := pair.source
+				t := pair.target
+				bit := tp_mask_bit(s)
+				if s == t {
+					local_id_mask |= bit
+					continue
+				}
+				// Guard against an identity pair earlier in the same .array shadowing a later pair.
+				if (local_id_mask & bit) != 0 {
+					for k in 0 .. i {
+						prev := unsafe { p_ptr[k] }
+						if prev.source == s && prev.target == s {
+							return false
+						}
+					}
+				}
+				if (*seen_mask & bit) != 0 {
+					mut dup := false
+					for j in 0 .. *out_len {
+						if unsafe { srcs[j] } == s {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						continue
+					}
+				}
+				if *out_len >= 8 {
+					return false
+				}
+				unsafe {
+					mut sp := &mem.TypeId(voidptr(srcs))
+					mut tp := &mem.TypeId(voidptr(tgts))
+					sp[*out_len] = s
+					tp[*out_len] = t
+					*out_len = *out_len + 1
+					*seen_mask = *seen_mask | bit
+				}
+			}
+			return true
+		}
+		.merged {
+			return collect_flat_mapper_pairs(st, md.mapper1(), srcs, tgts, mut out_len,
+				mut seen_mask, depth + 1)
+				&& collect_flat_mapper_pairs(st, md.mapper2(), srcs, tgts, mut out_len,
+					mut seen_mask, depth + 1)
+		}
+		.function {
+			return false
+		}
+	}
+}
+
+@[direct_array_access; noinline]
+fn (mut st TypeStore) try_flatten_combined_mapper(m1 MapperId, m2 MapperId) (MapperId, bool) {
+	mut srcs := [8]mem.TypeId{}
+	mut tgts := [8]mem.TypeId{}
+	mut out_len := 0
+	mut seen_mask := u64(0)
+	if !collect_flat_mapper_pairs(st, m1, unsafe { &srcs[0] }, unsafe { &tgts[0] },
+		mut &out_len, mut &seen_mask, 0) {
+		return nil_mapper_id, false
+	}
+	n1 := out_len
+	if !collect_flat_mapper_pairs(st, m2, unsafe { &srcs[0] }, unsafe { &tgts[0] },
+		mut &out_len, mut &seen_mask, 0) {
+		return nil_mapper_id, false
+	}
+	if out_len == 0 {
+		return nil_mapper_id, true
+	}
+	if out_len == n1 {
+		md1 := st.mappers.get_unchecked(u32(m1))
+		if md1.kind() == .simple && n1 == 1 {
+			return m1, true
+		}
+		if md1.kind() == .array && int(md1.list_len()) == n1 {
+			return m1, true
+		}
+	}
+	if n1 == 0 {
+		md2 := st.mappers.get_unchecked(u32(m2))
+		if md2.kind() == .simple && out_len == 1 {
+			return m2, true
+		}
+		if md2.kind() == .array && int(md2.list_len()) == out_len {
+			return m2, true
+		}
+	}
+	if out_len == 1 {
+		return st.create_simple_type_mapper(srcs[0], tgts[0]), true
+	}
+	return st.create_type_mapper(ptr_view(unsafe { &srcs[0] }, out_len),
+		ptr_view(unsafe { &tgts[0] }, out_len)), true
+}
+
 @[noinline]
 fn (mut st TypeStore) combine_type_mappers_local(m1 MapperId, m2 MapperId, key u64) MapperId {
 	if existing := st.merged_mapper_map.get(key) {
 		return existing
 	}
-	mid := MapperId(st.mappers.alloc_one(make_mapper_data(.merged, u32(m1), u32(m2),
-		st.mapper_sources_mask(m1) | st.mapper_sources_mask(m2))))
+	flat, ok := st.try_flatten_combined_mapper(m1, m2)
+	mid := if ok {
+		flat
+	} else {
+		MapperId(st.mappers.alloc_one(make_mapper_data(.merged, u32(m1), u32(m2),
+			st.mapper_sources_mask(m1) | st.mapper_sources_mask(m2))))
+	}
 	st.merged_mapper_map.set(key, mid)
 	return mid
 }
@@ -7493,6 +7642,13 @@ fn (mut st TypeStore) combine_type_mappers_local(m1 MapperId, m2 MapperId, key u
 fn (mut st TypeStore) combine_type_mappers_slow(m1 MapperId, m2 MapperId, key u64, fh u64) MapperId {
 	if !st.shared {
 		return st.combine_type_mappers_local(m1, m2, key)
+	}
+	flat, ok := st.try_flatten_combined_mapper(m1, m2)
+	if ok {
+		if !isnil(st.fast_merged_mapper) {
+			return MapperId(st.fast_merged_mapper.insert_or_get_hashed(key, fh, u32(flat)))
+		}
+		return flat
 	}
 	if !isnil(st.fast_merged_mapper) {
 		st.fast_merged_mapper.prefetch_write_hashed(fh)
