@@ -144,37 +144,31 @@ fn (mut c Checker) get_resolved_symbol_with_meaning(node mem.NodeId, leaf_meanin
 		}
 	}
 	mtag := meaning_cache_tag(leaf_meaning, ns_meaning)
+	if mtag == 1 && c.file_idx == c.checking_file_idx && c.st_cur_sym_file == c.checking_file_idx
+		&& voidptr(c.st_cur_sym_sf) == voidptr(c.sf) {
+		dnid := st_node_dense_idx(c.sf, node)
+		if dnid > 0 && dnid < c.st_cur_sym_len {
+			cached := unsafe { c.st_cur_sym[dnid] }
+			if _unlikely_(!c.store.shared) {
+				if cached != 0 {
+					return GlobalSymbolId(cached - 1)
+				}
+			} else if (cached >> 24) == unsafe { c.st_cur_sym[0] } {
+				return GlobalSymbolId((cached & shared_cur_sym_val_mask) - 1)
+			}
+		}
+	}
 	rkey := if mtag != 0 && u32(c.sf.file_id) < 65536 && u32(node) < 0x1000_0000 {
 		(u64(u32(c.sf.file_id)) << 32) | (u64(u32(node)) << 4) | mtag
 	} else {
 		u64(0)
 	}
 	if _unlikely_(!c.store.shared) {
-		if mtag == 1 && c.file_idx == c.checking_file_idx && c.st_cur_sym_file == c.checking_file_idx
-			&& voidptr(c.st_cur_sym_sf) == voidptr(c.sf) {
-			dnid := st_node_dense_idx(c.sf, node)
-			if dnid > 0 && dnid < c.st_cur_sym_len {
-				cached := unsafe { c.st_cur_sym[dnid] }
-				if cached != 0 {
-					return GlobalSymbolId(cached - 1)
-				}
-			}
-		}
 		return c.resolve_symbol_with_meaning_nonshared(node, leaf_meaning, ns_meaning,
 			rkey, mtag)
 	}
 	if mtag == 1 && c.file_idx == c.checking_file_idx && c.checking_file_idx >= 0
 		&& !c.sf.is_declaration_file {
-		if c.st_cur_sym_file == c.checking_file_idx && voidptr(c.st_cur_sym_sf) == voidptr(c.sf) {
-			dnid := st_node_dense_idx(c.sf, node)
-			if dnid > 0 && dnid < c.st_cur_sym_len {
-				cached := unsafe { c.st_cur_sym[dnid] }
-				gen := unsafe { c.st_cur_sym[0] }
-				if (cached >> 24) == gen {
-					return GlobalSymbolId((cached & shared_cur_sym_val_mask) - 1)
-				}
-			}
-		}
 		return c.resolve_symbol_cur_shared(node, leaf_meaning, ns_meaning, rkey)
 	}
 	if rkey != 0 {
@@ -4512,7 +4506,7 @@ fn (mut c Checker) collect_module_export_props(sym_id GlobalSymbolId, mut props 
 // ============================================================================
 
 fn (mut c Checker) sig_safe_for_shared_dts_depth(sig_id mem.SignatureId, depth int) bool {
-	mut budget := 256
+	mut budget := 1024
 	return c.sig_safe_for_shared_dts_budget(sig_id, depth, mut &budget)
 }
 
@@ -4564,7 +4558,7 @@ fn (mut c Checker) sig_safe_for_shared_dts_budget(sig_id mem.SignatureId, depth 
 }
 
 fn (mut c Checker) type_safe_for_shared_dts_depth(ty mem.TypeId, depth int) bool {
-	mut budget := 256
+	mut budget := 1024
 	return c.type_safe_for_shared_dts_budget(ty, depth, mut &budget)
 }
 
@@ -4699,7 +4693,7 @@ fn (mut c Checker) type_safe_for_shared_dts_budget(ty mem.TypeId, depth int, mut
 }
 
 fn (mut c Checker) sig_matches_worker_for_shared_dts_depth(sig_id mem.SignatureId, depth int) bool {
-	mut budget := 256
+	mut budget := 1024
 	return c.sig_matches_worker_for_shared_dts_budget(sig_id, depth, mut &budget)
 }
 
@@ -4754,7 +4748,7 @@ fn (mut c Checker) sig_matches_worker_for_shared_dts_budget(sig_id mem.Signature
 }
 
 fn (mut c Checker) type_matches_worker_for_shared_dts_depth(ty mem.TypeId, depth int) bool {
-	mut budget := 256
+	mut budget := 1024
 	return c.type_matches_worker_for_shared_dts_budget(ty, depth, mut &budget)
 }
 
@@ -10966,6 +10960,23 @@ pub fn (mut c Checker) get_index_type(ty mem.TypeId, index_flags IndexFlags) mem
 	}
 	if d.kind == .mapped && c.type_contains_type_parameter(ty) {
 		return c.get_index_type_cached(ty, index_flags)
+	}
+	if d.kind == .interface {
+		if rm := c.store.get_members(ty) {
+			if rm.props_len > 4 {
+				// Bit 31 separates evaluated keyof memo entries from deferred index-type entries.
+				mkey := (u64(ty) << 32) | u64(index_flags) | (u64(1) << 31)
+				if cached := c.index_type_l1.get(mkey) {
+					return cached
+				}
+				res := c.get_index_type_unmemoized(ty, f, index_flags)
+				if res != mem.nil_type_id && res != c.store.error_type
+					&& res != c.store.resolving_type {
+					c.index_type_l1.set(mkey, res)
+				}
+				return res
+			}
+		}
 	}
 	should_memo := (f & (tf_union | tf_intersection)) != 0
 		|| (d.kind == .mapped && c.store.type_extra_of(d).type3 != mem.nil_type_id)
@@ -22707,10 +22718,25 @@ fn (mut c Checker) evaluate_pick_or_omit_type(obj_ty mem.TypeId, keys_ty mem.Typ
 				ptr_view(unsafe { &args_o[0] }, 1))
 		}
 	}
+	use_key_set := key_atoms.len > 8 && int(rm.props_len) > 8
+	mut key_set := if use_key_set {
+		mem.new_flat_map_u32(key_atoms.len)
+	} else {
+		mem.FlatMapU32{}
+	}
+	if use_key_set {
+		for ka in key_atoms {
+			key_set.set(u32(ka), 1)
+		}
+	}
 	mut props := []PropertyInfo{cap: if is_pick { key_atoms.len } else { int(rm.props_len) }}
 	for pi in 0 .. rm.props_len {
 		p := c.store.prop_at(rm.props_start + pi)
-		mut in_keys := slice_has_atom_id(key_atoms, p.name_atom)
+		mut in_keys := if use_key_set {
+			key_set.contains(u32(p.name_atom))
+		} else {
+			slice_has_atom_id(key_atoms, p.name_atom)
+		}
 		if !in_keys && (has_string_key || has_number_key || has_symbol_key) {
 			aname := c.atom_text(p.name_atom)
 			is_sym_prop := aname.len >= 3
@@ -22789,6 +22815,9 @@ fn (mut c Checker) evaluate_pick_or_omit_type(obj_ty mem.TypeId, keys_ty mem.Typ
 	}
 	res_po := c.create_anonymous_object_type(props, empty_view[mem.SignatureId](), empty_view[mem.SignatureId](),
 		indices, of_anonymous)
+	if use_key_set {
+		key_set.free()
+	}
 	unsafe {
 		key_atoms.free()
 		props.free()
