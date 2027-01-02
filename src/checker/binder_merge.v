@@ -268,6 +268,7 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 	sym_cap := total_syms + 4096
 	sym_bytes := uint(sym_cap) * uint(sizeof(CompactGlobalSymbol))
 	sym_ptr := unsafe { &CompactGlobalSymbol(mem.alloc_noscan_raw(sym_bytes)) }
+	cpus := effective_fast_cpus()
 	$if linux {
 		if should_populate_sym_arena(u64(sym_bytes)) {
 			s_addr := (u64(sym_ptr) + 4095) & ~u64(4095)
@@ -319,21 +320,14 @@ pub fn build_program_env(files []&ast.SourceFileData, bound_files []&binder.Boun
 		owned_atoms:               owned_atoms_ptr
 	}
 
-	mut pair_i := 0
-	for k, dst_fid in resolved_imports {
-		env.resolved_import_nodes.set(k, dst_fid)
-		if !isnil(res_pairs) {
-			unsafe {
-				res_pairs[pair_i] = ImportPair{
-					key: k
-					dst: dst_fid
-				}
-			}
-			pair_i++
-		}
+	overlap_res := res_n >= 4096 && merge_worker_count_for_env(cpus, files.len, flat_len) > 1
+	if !overlap_res {
+		populate_resolved_imports_worker(&env.resolved_import_nodes, env.resolved_import_pairs,
+			&resolved_imports)
 	}
 
-	env.merge_all_files()
+	res_src := if overlap_res { &resolved_imports } else { unsafe { &map[u64]mem.FileId(nil) } }
+	env.merge_all_files_with_res(res_src)
 	env.register_builtin_globals()
 	gcap := if env.globals.len < 64 { 64 } else { env.globals.len * 2 }
 	env.globals_fast = mem.new_flat_map_u32(gcap)
@@ -1160,8 +1154,89 @@ fn populate_edge_map_workers(m &mem.FlatMapU64[GlobalSymbolId], w_outs &MergeWor
 	}
 }
 
+fn populate_resolved_imports_worker(dst_nodes &mem.FlatMapU64[mem.FileId], dst_pairs &ImportPair, src_map &map[u64]mem.FileId) {
+	if isnil(src_map) {
+		return
+	}
+	mut mp := unsafe { dst_nodes }
+	mut pair_i := 0
+	for k, dst_fid in unsafe { *src_map } {
+		mp.set(k, dst_fid)
+		if !isnil(dst_pairs) {
+			unsafe {
+				dst_pairs[pair_i] = ImportPair{
+					key: k
+					dst: dst_fid
+				}
+			}
+			pair_i++
+		}
+	}
+}
+
+struct BareAugCandidate {
+	file_id   mem.FileId
+	name_node mem.NodeId
+	aug_node  mem.NodeId
+	mod_name  string
+}
+
+fn (env &ProgramEnv) collect_aug_hints() ([]BareAugCandidate, int) {
+	mut bare := []BareAugCandidate{}
+	mut rel_cnt := 0
+	for f_idx in 0 .. env.bound_files.len {
+		bf := env.bound_files[f_idx]
+		if bf.module_augmentations.len == 0 {
+			continue
+		}
+		sf := env.files[f_idx]
+		for aug_node in bf.module_augmentations {
+			name_node := sf.tree.name_of(aug_node)
+			if name_node == mem.nil_node_id {
+				continue
+			}
+			mod_name := strip_quotes(sf.tree.text_of(name_node))
+			if mod_name.len == 0 {
+				continue
+			}
+			if mod_name[0] == `.` || mod_name[0] == `/` {
+				rel_cnt++
+				continue
+			}
+			if is_global_aug_node(sf, aug_node)
+				|| (sf.kind(name_node) == .identifier && sf.tree.identifier_text(name_node) == 'global') {
+				continue
+			}
+			bare << BareAugCandidate{
+				file_id:   sf.file_id
+				name_node: name_node
+				aug_node:  aug_node
+				mod_name:  mod_name
+			}
+		}
+	}
+	return bare, rel_cnt
+}
+
+fn (mut env ProgramEnv) aux_resolved_and_bare_worker(res_src &map[u64]mem.FileId, bare_cands []BareAugCandidate) {
+	if !isnil(res_src) {
+		populate_resolved_imports_worker(&env.resolved_import_nodes, env.resolved_import_pairs,
+			res_src)
+	}
+	if bare_cands.len > 0 {
+		// Single thread avoids contending with the 6 parallel symbol-merge workers;
+		// joining aux_ths right before pass2_aug hides the scan behind merge + map_pop + pass1.
+		env.precompute_bare_spec_to_fid_from_cands(bare_cands, 1)
+	}
+}
+
 @[direct_array_access; noinline]
 fn (mut env ProgramEnv) merge_all_files() {
+	env.merge_all_files_with_res(unsafe { &map[u64]mem.FileId(nil) })
+}
+
+@[direct_array_access; noinline]
+fn (mut env ProgramEnv) merge_all_files_with_res(res_src &map[u64]mem.FileId) {
 	mut seen_global_nodes := mem.new_flat_map_u64[u8](32)
 	mut merged_global_augs := mem.new_flat_map_u64[u8](16)
 	glob_kw_atom := env.intern_atom('global')
@@ -1173,6 +1248,8 @@ fn (mut env ProgramEnv) merge_all_files() {
 	mut needs_pass1 := unsafe { &u8(nil) }
 	mut total_members := 0
 	mut total_exports := 0
+	mut aux_ths := []thread{}
+	mut bare_cands := []BareAugCandidate{}
 	if n_files > 0 && env.unmanaged_symbols {
 		merge_order := unsafe { &int(mem.alloc_noscan_raw(uint(n_files) * uint(sizeof(int)))) }
 		mut t0_cnt := 0
@@ -1258,6 +1335,16 @@ fn (mut env ProgramEnv) merge_all_files() {
 			is_cjs := m_kind == .commonjs || (int(m_kind) >= int(tsmod.ModuleKind.node16)
 				&& int(m_kind) <= int(tsmod.ModuleKind.nodenext))
 			if use_parallel && n_workers > 1 {
+				mut rel_aug_cnt := 0
+				if n_files >= 512 {
+					bare_cands, rel_aug_cnt = env.collect_aug_hints()
+				}
+				if !isnil(res_src) || bare_cands.len > 0 {
+					aux_ths << spawn env.aux_resolved_and_bare_worker(res_src, bare_cands)
+				}
+				if rel_aug_cnt >= 2 && n_files >= 512 {
+					aux_ths << spawn env.ensure_file_by_path()
+				}
 				mut ths := []thread{cap: n_workers - 1}
 				for wi in 0 .. n_workers - 1 {
 					ths << spawn env.merge_symbols_worker(merge_order, huge_len, heavy_len,
@@ -1272,6 +1359,10 @@ fn (mut env ProgramEnv) merge_all_files() {
 					ths.free()
 				}
 			} else {
+				if !isnil(res_src) {
+					populate_resolved_imports_worker(&env.resolved_import_nodes, env.resolved_import_pairs,
+						res_src)
+				}
 				env.merge_symbols_worker(merge_order, huge_len, heavy_len, 1, needs_pass1,
 					is_cjs, unsafe { &w_outs[0] })
 			}
@@ -1312,6 +1403,13 @@ fn (mut env ProgramEnv) merge_all_files() {
 		}
 		mem.free_noscan(w_outs)
 		mem.free_noscan(merge_order)
+		if !did_parallel_sym_merge && !isnil(res_src) {
+			populate_resolved_imports_worker(&env.resolved_import_nodes, env.resolved_import_pairs,
+				res_src)
+		}
+	} else if !isnil(res_src) {
+		populate_resolved_imports_worker(&env.resolved_import_nodes, env.resolved_import_pairs,
+			res_src)
 	}
 	// Pass 1: allocate any remaining symbols if needed, populate members/exports if fallback,
 	// and merge top-level script globals + ambient modules.
@@ -1349,6 +1447,13 @@ fn (mut env ProgramEnv) merge_all_files() {
 		is_script := !bf.is_effective_external_module(&env.options)
 		env.merge_file_ambients_and_globals(f_idx, is_script, mut seen_global_nodes,
 			mut merged_global_augs, glob_kw_atom, glob_internal_atom)
+	}
+	for th in aux_ths {
+		th.wait()
+	}
+	unsafe {
+		aux_ths.free()
+		bare_cands.free()
 	}
 
 	// Pass 2: Merge module augmentations (`declare module "x" { ... }` inside external modules)
@@ -1973,6 +2078,37 @@ fn (mut env ProgramEnv) merge_file_ambients_and_globals(f_idx int, is_script boo
 
 @[direct_array_access; noinline]
 fn (mut env ProgramEnv) merge_module_augmentations_pass2(aug_file_indices []int, mut merged_global_augs mem.FlatMapU64[u8]) {
+	mut unres_rel_cnt := 0
+	if stdatomic.load_u64(&env.file_by_path_ready) == 0 && env.files.len >= 512 {
+		for f_idx in aug_file_indices {
+			bf := env.bound_files[f_idx]
+			sf := env.files[f_idx]
+			for aug_node in bf.module_augmentations {
+				name_node := sf.tree.name_of(aug_node)
+				if name_node == mem.nil_node_id {
+					continue
+				}
+				mod_name := strip_quotes(sf.tree.text_of(name_node))
+				if !(mod_name.starts_with('.') || mod_name.starts_with('/')) {
+					continue
+				}
+				if env.resolved_import_nodes.contains((u64(sf.file_id) << 32) | u64(name_node))
+					|| env.resolved_import_nodes.contains((u64(sf.file_id) << 32) | u64(aug_node)) {
+					continue
+				}
+				unres_rel_cnt++
+				if unres_rel_cnt >= 2 {
+					break
+				}
+			}
+			if unres_rel_cnt >= 2 {
+				break
+			}
+		}
+		if unres_rel_cnt >= 2 {
+			env.ensure_file_by_path()
+		}
+	}
 	mut rel_fast_cnt := 0
 	for f_idx in aug_file_indices {
 		bf := env.bound_files[f_idx]
@@ -3750,7 +3886,7 @@ fn (env_in &ProgramEnv) ensure_file_by_path() {
 	mut env := unsafe { env_in }
 	env.file_by_path_mu.@lock()
 	if stdatomic.load_u64(&env.file_by_path_ready) == 0 {
-		env.file_by_path_hash = mem.new_flat_map_u64[u32](env.files.len * 4 + 16)
+		env.file_by_path_hash = mem.new_flat_map_u64[u32](env.files.len * 2 + 16)
 		for f_idx, sf in env.files {
 			if sf.path != '' {
 				env.insert_file_path_hash(sf.path, f_idx)
@@ -3905,6 +4041,17 @@ pub fn (env &ProgramEnv) resolve_module_specifier(from_file mem.FileId, spec str
 	if clean == '' {
 		return mem.nil_file_id
 	}
+	is_path_spec := clean.starts_with('./') || clean.starts_with('../') || clean.starts_with('/')
+	if !is_path_spec && stdatomic.load_u64(unsafe { &env.file_by_path_ready }) == 0
+		&& !clean.contains('\\') && !clean.contains('/./') && !clean.contains('/../')
+		&& !clean.contains('//') {
+		for sf in env.files {
+			if sf.path == clean || sf.file_name == clean {
+				return sf.file_id
+			}
+		}
+		return mem.nil_file_id
+	}
 	env.ensure_file_by_path()
 	// Check explicit resolved_imports key (if keyed by import node elsewhere, caller can query resolve_import_node)
 	from_sf := env.source_file(from_file)
@@ -4044,80 +4191,221 @@ fn texts_may_contain_bare_spec(texts []string, need_ptr &string, need_cnt int, l
 }
 
 @[direct_array_access]
-fn (env &ProgramEnv) scan_bare_spec_range(start_pi int, end_pi int, need_ptr &string, need_cnt int, len_mask u64, has_long bool, c0_mask &u64, c1_mask &u64, out_slots &BareSpecMatchSlot) {
+fn extract_import_raw_spec(sf &ast.SourceFileData, imp_node mem.NodeId) string {
+	ik := sf.kind(imp_node)
+	if ik == .string_literal || ik == .no_substitution_template_literal {
+		return sf.tree.literal_text(imp_node)
+	}
+	ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+	if ms != mem.nil_node_id {
+		return sf.tree.literal_text(ms)
+	}
+	if ik == .import_equals_declaration {
+		mref := sf.tree.get_node_field_row(imp_node, &ast.slot_module_reference)
+		if sf.kind(mref) == .external_module_reference {
+			expr := sf.tree.expression_of(mref)
+			if expr != mem.nil_node_id {
+				return sf.tree.literal_text(expr)
+			}
+		}
+	}
+	return ''
+}
+
+@[direct_array_access]
+fn (env &ProgramEnv) lookup_import_node_target(sf &ast.SourceFileData, imp_node mem.NodeId) mem.FileId {
+	from_file := sf.file_id
+	if fid := env.resolved_import_nodes.get((u64(from_file) << 32) | u64(imp_node)) {
+		return fid
+	}
+	ik := sf.kind(imp_node)
+	if ik != .string_literal {
+		ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+		if ms != mem.nil_node_id {
+			if fid := env.resolved_import_nodes.get((u64(from_file) << 32) | u64(ms)) {
+				return fid
+			}
+		}
+	} else {
+		par := sf.tree.parent(imp_node)
+		if par != mem.nil_node_id {
+			if fid := env.resolved_import_nodes.get((u64(from_file) << 32) | u64(par)) {
+				return fid
+			}
+		}
+	}
+	return mem.nil_file_id
+}
+
+@[direct_array_access]
+fn (env &ProgramEnv) scan_bare_spec_files_range(start_fi int, end_fi int, need_ptr &string, need_cnt int, len_mask u64, has_long bool, c0_mask &u64, c1_mask &u64, out_slots &BareSpecMatchSlot) {
 	if need_cnt == 0 {
 		return
 	}
-	pairs := env.resolved_import_pairs
 	mut remaining := need_cnt
-	mut last_src_fid := mem.nil_file_id
-	mut last_src_sf := unsafe { &ast.SourceFileData(nil) }
-	mut last_src_skip := false
-	mut last_src_texts_checked := false
-	mut last_src_pairs := 0
-	for pi in start_pi .. end_pi {
-		pair := unsafe { pairs[pi] }
-		k := pair.key
-		src_fid := mem.FileId(k >> 32)
-		mut sf := last_src_sf
-		if src_fid != last_src_fid {
-			last_src_fid = src_fid
-			sf = env.source_file(src_fid)
-			last_src_sf = sf
-			last_src_pairs = 0
-			last_src_texts_checked = false
-			last_src_skip = isnil(sf) || sf.tree_freed || isnil(sf.tree.pool.words.data)
-				|| sf.tree.texts.len <= 1
-		}
-		if last_src_skip {
+	for f_idx in start_fi .. end_fi {
+		sf := env.files[f_idx]
+		if sf.imports.len == 0 || sf.tree_freed || isnil(sf.tree.pool.words.data)
+			|| sf.tree.texts.len <= 1 {
 			continue
 		}
-		if !last_src_texts_checked && sf.tree.texts.len <= 128
-			&& (sf.imports.len >= 3 || last_src_pairs >= 1) {
-			last_src_texts_checked = true
+		if sf.tree.texts.len <= 128 {
 			if !texts_may_contain_bare_spec(sf.tree.texts, need_ptr, need_cnt, len_mask,
 				has_long, c0_mask, c1_mask, out_slots) {
-				last_src_skip = true
 				continue
 			}
 		}
-		last_src_pairs++
-		nid := mem.NodeId(u32(k))
-		if nid == mem.nil_node_id || int(nid) >= sf.tree.pool.words.len {
-			continue
-		}
-		raw_spec := if sf.kind(nid) == .string_literal {
-			sf.tree.literal_text(nid)
-		} else {
-			ms := sf.tree.get_node_field_row(nid, &ast.slot_module_specifier)
-			if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
-		}
-		ni := match_raw_bare_spec(raw_spec, need_ptr, need_cnt, len_mask, has_long,
-			c0_mask, c1_mask, out_slots, need_cnt > 1)
-		if ni < 0 {
-			continue
-		}
-		if need_cnt == 1 {
-			unsafe {
-				out_slots[0] = BareSpecMatchSlot{
-					pair_idx: pi
-					dst_fid:  pair.dst
+		for imp_node in sf.imports {
+			raw_spec := extract_import_raw_spec(sf, imp_node)
+			ni := match_raw_bare_spec(raw_spec, need_ptr, need_cnt, len_mask, has_long,
+				c0_mask, c1_mask, out_slots, need_cnt > 1)
+			if ni < 0 {
+				continue
+			}
+			dst_fid := env.lookup_import_node_target(sf, imp_node)
+			if dst_fid == mem.nil_file_id {
+				continue
+			}
+			if need_cnt == 1 {
+				unsafe {
+					out_slots[0] = BareSpecMatchSlot{
+						pair_idx: f_idx
+						dst_fid:  dst_fid
+					}
+				}
+				return
+			}
+			if unsafe { out_slots[ni].pair_idx } < 0 {
+				unsafe {
+					out_slots[ni] = BareSpecMatchSlot{
+						pair_idx: f_idx
+						dst_fid:  dst_fid
+					}
+				}
+				remaining--
+				if remaining == 0 {
+					return
 				}
 			}
-			break
 		}
-		if unsafe { out_slots[ni].pair_idx } < 0 {
-			unsafe {
-				out_slots[ni] = BareSpecMatchSlot{
-					pair_idx: pi
-					dst_fid:  pair.dst
-				}
-			}
-			remaining--
-			if remaining == 0 {
+	}
+}
+
+@[noinline]
+fn (mut env ProgramEnv) precompute_bare_spec_to_fid_from_cands(cands []BareAugCandidate, max_nw int) {
+	if env.bare_spec_ready {
+		return
+	}
+	env.bare_spec_ready = true
+	if env.files.len == 0 {
+		return
+	}
+	mut need_strs := []string{}
+	mut len_mask := u64(0)
+	mut has_long := false
+	mut c0_mask := [4]u64{}
+	mut c1_mask := [4]u64{}
+	for c in cands {
+		if env.resolved_import_nodes.contains((u64(c.file_id) << 32) | u64(c.name_node))
+			|| env.resolved_import_nodes.contains((u64(c.file_id) << 32) | u64(c.aug_node)) {
+			continue
+		}
+		mod_name := c.mod_name
+		mut seen := false
+		for ns in need_strs {
+			if ns == mod_name {
+				seen = true
 				break
 			}
 		}
+		if !seen {
+			need_strs << mod_name.clone()
+			if mod_name.len < 64 {
+				len_mask |= u64(1) << u64(mod_name.len)
+			} else {
+				has_long = true
+			}
+			c0 := u8(mod_name[0])
+			c0_mask[c0 >> 6] |= u64(1) << (c0 & 63)
+			c1 := u8(mod_name[mod_name.len - 1])
+			c1_mask[c1 >> 6] |= u64(1) << (c1 & 63)
+		}
+	}
+	if need_strs.len == 0 {
+		unsafe {
+			need_strs.free()
+		}
+		return
+	}
+	env.populate_bare_spec_map_from_need(mut need_strs, len_mask, has_long, &c0_mask[0],
+		&c1_mask[0], max_nw)
+}
+
+@[noinline]
+fn (mut env ProgramEnv) populate_bare_spec_map_from_need(mut need_strs []string, len_mask u64, has_long bool, c0p &u64, c1p &u64, max_nw int) {
+	need_cnt := need_strs.len
+	n := env.files.len
+	if need_cnt == 0 || n == 0 {
+		unsafe {
+			need_strs.free()
+		}
+		return
+	}
+	mut nw := max_nw
+	if nw > n {
+		nw = 1
+	}
+	total_slots := nw * need_cnt
+	slots := mem.alloc_noscan_array[BareSpecMatchSlot](total_slots)
+	for si in 0 .. total_slots {
+		unsafe {
+			slots[si].pair_idx = -1
+		}
+	}
+	need_ptr := unsafe { &string(need_strs.data) }
+	if nw <= 1 {
+		env.scan_bare_spec_files_range(0, n, need_ptr, need_cnt, len_mask, has_long,
+			c0p, c1p, slots)
+	} else {
+		chunk := (n + nw - 1) / nw
+		mut ths := []thread{cap: nw - 1}
+		for wi in 0 .. nw - 1 {
+			s_fi := wi * chunk
+			e_fi := if s_fi + chunk > n { n } else { s_fi + chunk }
+			out_ptr := unsafe { &slots[wi * need_cnt] }
+			ths << spawn env.scan_bare_spec_files_range(s_fi, e_fi, need_ptr, need_cnt,
+				len_mask, has_long, c0p, c1p, out_ptr)
+		}
+		last_s := (nw - 1) * chunk
+		if last_s < n {
+			last_out := unsafe { &slots[(nw - 1) * need_cnt] }
+			env.scan_bare_spec_files_range(last_s, n, need_ptr, need_cnt, len_mask,
+				has_long, c0p, c1p, last_out)
+		}
+		for th in ths {
+			th.wait()
+		}
+		unsafe {
+			ths.free()
+		}
+	}
+	for ni in 0 .. need_cnt {
+		mut best_pi := -1
+		mut best_fid := mem.nil_file_id
+		for wi in 0 .. nw {
+			m := unsafe { slots[wi * need_cnt + ni] }
+			if m.pair_idx >= 0 && (best_pi < 0 || m.pair_idx < best_pi) {
+				best_pi = m.pair_idx
+				best_fid = m.dst_fid
+			}
+		}
+		if best_pi >= 0 {
+			env.bare_spec_to_fid[need_strs[ni].clone()] = best_fid
+		}
+	}
+	mem.free_noscan(slots)
+	unsafe {
+		need_strs.free()
 	}
 }
 
@@ -4127,7 +4415,7 @@ fn (mut env ProgramEnv) ensure_bare_spec_to_fid_for_augs(aug_file_indices []int)
 		return
 	}
 	env.bare_spec_ready = true
-	if env.resolved_import_pairs_len == 0 || isnil(env.resolved_import_pairs) {
+	if env.files.len == 0 {
 		return
 	}
 	mut need_strs := []string{}
@@ -4176,79 +4464,23 @@ fn (mut env ProgramEnv) ensure_bare_spec_to_fid_for_augs(aug_file_indices []int)
 			}
 		}
 	}
-	need_cnt := need_strs.len
-	if need_cnt == 0 {
+	if need_strs.len == 0 {
 		unsafe {
 			need_strs.free()
 		}
 		return
 	}
-	n := env.resolved_import_pairs_len
+	n := env.files.len
 	cpus := effective_fast_cpus()
-	mut nw := if n >= 16384 && cpus > 1 {
+	nw := if n >= 2048 && cpus > 1 {
 		if cpus > 6 { 6 } else { cpus }
-	} else if n >= 4096 && cpus > 1 {
+	} else if n >= 512 && cpus > 1 {
 		if cpus > 4 { 4 } else { cpus }
 	} else {
 		1
 	}
-	if nw > n {
-		nw = 1
-	}
-	total_slots := nw * need_cnt
-	slots := mem.alloc_noscan_array[BareSpecMatchSlot](total_slots)
-	for si in 0 .. total_slots {
-		unsafe {
-			slots[si].pair_idx = -1
-		}
-	}
-	c0p := unsafe { &c0_mask[0] }
-	c1p := unsafe { &c1_mask[0] }
-	need_ptr := unsafe { &string(need_strs.data) }
-	if nw <= 1 {
-		env.scan_bare_spec_range(0, n, need_ptr, need_cnt, len_mask, has_long, c0p, c1p,
-			slots)
-	} else {
-		chunk := (n + nw - 1) / nw
-		mut ths := []thread{cap: nw - 1}
-		for wi in 0 .. nw - 1 {
-			s_pi := wi * chunk
-			e_pi := if s_pi + chunk > n { n } else { s_pi + chunk }
-			out_ptr := unsafe { &slots[wi * need_cnt] }
-			ths << spawn env.scan_bare_spec_range(s_pi, e_pi, need_ptr, need_cnt, len_mask,
-				has_long, c0p, c1p, out_ptr)
-		}
-		last_s := (nw - 1) * chunk
-		if last_s < n {
-			last_out := unsafe { &slots[(nw - 1) * need_cnt] }
-			env.scan_bare_spec_range(last_s, n, need_ptr, need_cnt, len_mask, has_long,
-				c0p, c1p, last_out)
-		}
-		for th in ths {
-			th.wait()
-		}
-		unsafe {
-			ths.free()
-		}
-	}
-	for ni in 0 .. need_cnt {
-		mut best_pi := -1
-		mut best_fid := mem.nil_file_id
-		for wi in 0 .. nw {
-			m := unsafe { slots[wi * need_cnt + ni] }
-			if m.pair_idx >= 0 && (best_pi < 0 || m.pair_idx < best_pi) {
-				best_pi = m.pair_idx
-				best_fid = m.dst_fid
-			}
-		}
-		if best_pi >= 0 {
-			env.bare_spec_to_fid[need_strs[ni].clone()] = best_fid
-		}
-	}
-	mem.free_noscan(slots)
-	unsafe {
-		need_strs.free()
-	}
+	env.populate_bare_spec_map_from_need(mut need_strs, len_mask, has_long, &c0_mask[0],
+		&c1_mask[0], nw)
 }
 
 fn (env &ProgramEnv) ensure_resolved_import_specs() {

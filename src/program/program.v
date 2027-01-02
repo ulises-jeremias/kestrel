@@ -5262,7 +5262,10 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 		env = checker.build_program_env(p.files, p.bound_files, p.options, p.resolved_imports)
 		t_e1 := time.sys_mono_now()
 		t_env_ns = t_e1 - t_e0
-		if no_emit_only {
+		// On skip_teardown one-shot CLI --noEmit runs, skip freeing post-merge maps and
+		// per-file diagnostic/directive arrays (~3ms serial walk on vscode/sentry for +5..8 MiB RSS);
+		// keep source-text release below so large texts are still reclaimed.
+		if no_emit_only && !p.skip_teardown {
 			if p.resolved_imports.len > 0 {
 				unsafe {
 					p.resolved_imports.free()
@@ -5288,7 +5291,7 @@ pub fn (mut p Program) check_and_emit(emit_enabled bool) []diag.Diagnostic {
 				}
 			}
 		}
-		if no_emit_only {
+		if no_emit_only && !p.skip_teardown {
 			for i, mut bf in p.bound_files {
 				if !isnil(bf) {
 					bf.free_post_merge_tables()
