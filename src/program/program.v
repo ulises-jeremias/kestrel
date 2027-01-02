@@ -1943,7 +1943,7 @@ pub fn create_program(opts ProgramOptions) &Program {
 		&& prog.options.no_emit.is_true() && !is_inc && isnil(opts.file_cache)
 	mut workers := parse_worker_count_for_program(detect_physical_cpu_count(), initial_queue.len,
 		prog.options.single_threaded.is_true(), trace_res, drop_no_check_slabs
-		|| prog.options.list_files_only.is_true(), prog.options.fast.is_true())
+			|| prog.options.list_files_only.is_true(), prog.options.fast.is_true())
 	if w_env := os.getenv_opt('KESTREL_PARSE_WORKERS') {
 		w_val := w_env.int()
 		if w_val >= 1 {
