@@ -3978,6 +3978,71 @@ mut:
 	dst_fid  mem.FileId
 }
 
+@[direct_array_access; inline]
+fn match_raw_bare_spec(raw string, need_ptr &string, need_cnt int, len_mask u64, has_long bool, c0_mask &u64, c1_mask &u64, out_slots &BareSpecMatchSlot, check_unmatched bool) int {
+	rlen := raw.len
+	if rlen == 0 {
+		return -1
+	}
+	mut off := 0
+	mut clen := rlen
+	unsafe {
+		b0 := raw.str[0]
+		be := raw.str[rlen - 1]
+		if rlen >= 2 && ((b0 == `"` && be == `"`) || (b0 == `'` && be == `'`)) {
+			off = 1
+			clen = rlen - 2
+		}
+		if clen == 0 {
+			return -1
+		}
+		if clen < 64 {
+			if ((len_mask >> u64(clen)) & 1) == 0 {
+				return -1
+			}
+		} else if !has_long {
+			return -1
+		}
+		c0 := raw.str[off]
+		if (c0_mask[c0 >> 6] & (u64(1) << (c0 & 63))) == 0 {
+			return -1
+		}
+		c1 := raw.str[off + clen - 1]
+		if (c1_mask[c1 >> 6] & (u64(1) << (c1 & 63))) == 0 {
+			return -1
+		}
+		p := raw.str + off
+		if need_cnt == 1 {
+			s0 := need_ptr[0]
+			if clen == s0.len && C.memcmp(p, s0.str, uint(clen)) == 0 {
+				return 0
+			}
+			return -1
+		}
+		for ni in 0 .. need_cnt {
+			if check_unmatched && out_slots[ni].pair_idx >= 0 {
+				continue
+			}
+			ns := need_ptr[ni]
+			if clen == ns.len && C.memcmp(p, ns.str, uint(clen)) == 0 {
+				return ni
+			}
+		}
+	}
+	return -1
+}
+
+@[direct_array_access]
+fn texts_may_contain_bare_spec(texts []string, need_ptr &string, need_cnt int, len_mask u64, has_long bool, c0_mask &u64, c1_mask &u64, out_slots &BareSpecMatchSlot) bool {
+	for ti := 1; ti < texts.len; ti++ {
+		if match_raw_bare_spec(texts[ti], need_ptr, need_cnt, len_mask, has_long, c0_mask,
+			c1_mask, out_slots, need_cnt > 1) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 @[direct_array_access]
 fn (env &ProgramEnv) scan_bare_spec_range(start_pi int, end_pi int, need_ptr &string, need_cnt int, len_mask u64, has_long bool, c0_mask &u64, c1_mask &u64, out_slots &BareSpecMatchSlot) {
 	if need_cnt == 0 {
@@ -3987,21 +4052,38 @@ fn (env &ProgramEnv) scan_bare_spec_range(start_pi int, end_pi int, need_ptr &st
 	mut remaining := need_cnt
 	mut last_src_fid := mem.nil_file_id
 	mut last_src_sf := unsafe { &ast.SourceFileData(nil) }
-	s0 := unsafe { need_ptr[0] }
+	mut last_src_skip := false
+	mut last_src_texts_checked := false
+	mut last_src_pairs := 0
 	for pi in start_pi .. end_pi {
 		pair := unsafe { pairs[pi] }
 		k := pair.key
 		src_fid := mem.FileId(k >> 32)
-		nid := mem.NodeId(u32(k))
-		sf := if src_fid == last_src_fid {
-			last_src_sf
-		} else {
+		mut sf := last_src_sf
+		if src_fid != last_src_fid {
 			last_src_fid = src_fid
-			last_src_sf = env.source_file(src_fid)
-			last_src_sf
+			sf = env.source_file(src_fid)
+			last_src_sf = sf
+			last_src_pairs = 0
+			last_src_texts_checked = false
+			last_src_skip = isnil(sf) || sf.tree_freed || isnil(sf.tree.pool.words.data)
+				|| sf.tree.texts.len <= 1
 		}
-		if isnil(sf) || sf.tree_freed || isnil(sf.tree.pool.words.data) || nid == mem.nil_node_id
-			|| int(nid) >= sf.tree.pool.words.len {
+		if last_src_skip {
+			continue
+		}
+		if !last_src_texts_checked && sf.tree.texts.len <= 128
+			&& (sf.imports.len >= 3 || last_src_pairs >= 1) {
+			last_src_texts_checked = true
+			if !texts_may_contain_bare_spec(sf.tree.texts, need_ptr, need_cnt, len_mask,
+				has_long, c0_mask, c1_mask, out_slots) {
+				last_src_skip = true
+				continue
+			}
+		}
+		last_src_pairs++
+		nid := mem.NodeId(u32(k))
+		if nid == mem.nil_node_id || int(nid) >= sf.tree.pool.words.len {
 			continue
 		}
 		raw_spec := if sf.kind(nid) == .string_literal {
@@ -4010,52 +4092,28 @@ fn (env &ProgramEnv) scan_bare_spec_range(start_pi int, end_pi int, need_ptr &st
 			ms := sf.tree.get_node_field_row(nid, &ast.slot_module_specifier)
 			if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
 		}
-		clean := strip_quotes(raw_spec)
-		clen := clean.len
-		if clen == 0 {
-			continue
-		}
-		if clen < 64 {
-			if ((len_mask >> u64(clen)) & 1) == 0 {
-				continue
-			}
-		} else if !has_long {
-			continue
-		}
-		c0 := unsafe { clean.str[0] }
-		if (unsafe { c0_mask[c0 >> 6] } & (u64(1) << (c0 & 63))) == 0 {
-			continue
-		}
-		c1 := unsafe { clean.str[clen - 1] }
-		if (unsafe { c1_mask[c1 >> 6] } & (u64(1) << (c1 & 63))) == 0 {
+		ni := match_raw_bare_spec(raw_spec, need_ptr, need_cnt, len_mask, has_long,
+			c0_mask, c1_mask, out_slots, need_cnt > 1)
+		if ni < 0 {
 			continue
 		}
 		if need_cnt == 1 {
-			if clen == s0.len && clean == s0 {
-				unsafe {
-					out_slots[0] = BareSpecMatchSlot{
-						pair_idx: pi
-						dst_fid:  pair.dst
-					}
-				}
-				break
-			}
-		} else {
-			for ni in 0 .. need_cnt {
-				ns := unsafe { need_ptr[ni] }
-				if clen == ns.len && clean == ns {
-					if unsafe { out_slots[ni].pair_idx } < 0 {
-						unsafe {
-							out_slots[ni] = BareSpecMatchSlot{
-								pair_idx: pi
-								dst_fid:  pair.dst
-							}
-						}
-						remaining--
-					}
-					break
+			unsafe {
+				out_slots[0] = BareSpecMatchSlot{
+					pair_idx: pi
+					dst_fid:  pair.dst
 				}
 			}
+			break
+		}
+		if unsafe { out_slots[ni].pair_idx } < 0 {
+			unsafe {
+				out_slots[ni] = BareSpecMatchSlot{
+					pair_idx: pi
+					dst_fid:  pair.dst
+				}
+			}
+			remaining--
 			if remaining == 0 {
 				break
 			}
@@ -4128,7 +4186,7 @@ fn (mut env ProgramEnv) ensure_bare_spec_to_fid_for_augs(aug_file_indices []int)
 	n := env.resolved_import_pairs_len
 	cpus := effective_fast_cpus()
 	mut nw := if n >= 16384 && cpus > 1 {
-		if cpus > 8 { 8 } else { cpus }
+		if cpus > 6 { 6 } else { cpus }
 	} else if n >= 4096 && cpus > 1 {
 		if cpus > 4 { 4 } else { cpus }
 	} else {

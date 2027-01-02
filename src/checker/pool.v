@@ -285,7 +285,14 @@ fn linux_physical_core_count() ?int {
 	return none
 }
 
-pub fn effective_fast_cpus() int {
+struct EffectiveFastCpusCache {
+mut:
+	value u64 // 0 = uninitialized, otherwise cached 1..16 CPU count
+}
+
+const effective_fast_cpus_cache = &EffectiveFastCpusCache{}
+
+fn compute_effective_fast_cpus() int {
 	nr := runtime.nr_cpus()
 	mut cpus := if nr > 16 {
 		16
@@ -308,6 +315,17 @@ pub fn effective_fast_cpus() int {
 		}
 	}
 	return if cpus < 1 { 1 } else { cpus }
+}
+
+pub fn effective_fast_cpus() int {
+	mut cache := unsafe { effective_fast_cpus_cache }
+	cached := mem.atomic_load_acq_u64(&cache.value)
+	if cached != 0 {
+		return int(cached)
+	}
+	cpus := compute_effective_fast_cpus()
+	mem.atomic_store_rel_u64(&cache.value, u64(cpus))
+	return cpus
 }
 
 pub fn compute_fast_worker_count_ex(active_files int, non_lib_files int, total_nodes u64, largest_file int, eff_cpus int) int {
