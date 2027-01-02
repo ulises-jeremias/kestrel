@@ -1,6 +1,6 @@
 module main
 
-import mem
+import src.mem
 import os
 
 fn test_p27_wpc_compact_arena_cap_uses_opt_narenas() {
