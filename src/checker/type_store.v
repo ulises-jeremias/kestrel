@@ -228,6 +228,18 @@ pub fn thp_guard_allows_hugepage(req_bytes u64) bool {
 	}
 }
 
+// thp_advise_shared_caches applies guarded MADV_HUGEPAGE strictly on the largest
+// 2 MiB-aligned interior of `shared_caches_base` (100%-touched FSPC arena) without
+// forcing MAP_NORESERVE, altering cache alignment, or stalling when buddyinfo < 64 MiB.
+pub fn thp_advise_shared_caches(ptr voidptr, bytes u64) bool {
+	$if linux && !freestanding && !syscalls {
+		if !isnil(ptr) && bytes >= mem.thp_page_bytes && thp_guard_allows_hugepage(bytes) {
+			return mem.madvise_hugepage_aligned2m(ptr, bytes)
+		}
+	}
+	return false
+}
+
 struct SlabLane {
 mut:
 	cur u32
@@ -3651,6 +3663,7 @@ fn init_type_store_shared_caches(mut st TypeStore, size_hint int, is_small bool,
 				cache_base = raw
 				st.shared_caches_base = raw
 				st.shared_caches_bytes = total_cache_bytes
+				_ = thp_advise_shared_caches(raw, total_cache_bytes)
 			}
 		}
 	}
