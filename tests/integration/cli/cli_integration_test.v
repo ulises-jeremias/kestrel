@@ -177,7 +177,7 @@ export const el = Badge({ label: msg });
 	assert os.exists(fs.combine_paths(dist, 'main.d.ts'))
 	assert os.exists(fs.combine_paths(dist, 'comp.js'))
 	assert os.exists(fs.combine_paths(dist, 'comp.d.ts'))
-	assert os.exists(fs.combine_paths(dist, 'tsconfig.tsbuildinfo'))
+	assert os.exists(fs.combine_paths(tmp, 'tsconfig.tsbuildinfo'))
 
 	// Verify exact bench/suite/run.py --extendedDiagnostics line format
 	required_int_labels := ['Files:', 'Lines:', 'Identifiers:', 'Symbols:', 'Types:', 'Instantiations:',
