@@ -146,6 +146,10 @@ const wim_max_keys_u32 = 131072
 const wim_max_deltas_per_walk = 48
 const wim_max_prior_cands = 24
 const wim_min_steps = u32(3)
+// Gate long_targets marking at 16 infer_types steps (matching tsrs infermemo.rs MIN_STEPS=16):
+// marking at 3 steps saturated the 16 Kbit Bloom filter to 48.6% fill (41.2% false positives)
+// on t3-server ST and churned 6x-20x extra short targets on t3-web/sentry/vscode.
+const wim_lt_min_steps = u32(16)
 const wim_visited_pool_cap = 32
 const wim_visited_init_slots = 128
 const wim_unrelated_slots = 1024
@@ -4584,7 +4588,7 @@ fn (mut c Checker) infer_types_memo_try(mut ctx InferenceContext, source mem.Typ
 		}
 		steps0 := ctx.memo_steps
 		c.infer_types_after_memo(mut ctx, source, target, sd, td, contravariant, depth)
-		if ctx.memo_steps - steps0 >= wim_min_steps {
+		if ctx.memo_steps - steps0 >= wim_lt_min_steps {
 			wim_long_target_set(mut m, target)
 		}
 		return true
@@ -12975,6 +12979,24 @@ fn (mut c Checker) get_contextual_element_type(arr_ctx_in mem.TypeId, idx int) m
 		return c.store.type_list_at(d.scalar0)
 	}
 	return mem.nil_type_id
+}
+
+pub fn wim_long_target_check_for_test() bool {
+	if wim_lt_min_steps != u32(16) || wim_lt_min_steps < wim_min_steps {
+		return false
+	}
+	mut m := WorkerInferMemo{}
+	t1 := mem.TypeId(101)
+	t2 := mem.TypeId(202)
+	if wim_long_target_has(&m, t1) || wim_long_target_has(&m, t2) {
+		return false
+	}
+	wim_long_target_set(mut m, t1)
+	if !wim_long_target_has(&m, t1) || wim_long_target_has(&m, t2) {
+		return false
+	}
+	wim_long_target_set(mut m, t2)
+	return wim_long_target_has(&m, t1) && wim_long_target_has(&m, t2)
 }
 
 pub fn wim_key_parity_check_for_test() bool {
