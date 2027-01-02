@@ -448,7 +448,11 @@ pub fn new_relation_cache_sized(is_shared bool, cap_pow2 int) RelationCache {
 	}
 	return RelationCache{
 		shared:       is_shared
-		shared_map:   if is_shared { new_fast_shared_pair_cache(eff_cap) } else { unsafe { nil } }
+		shared_map:   if is_shared && isnil(ov_map) {
+			new_fast_shared_pair_cache(eff_cap)
+		} else {
+			unsafe { nil }
+		}
 		overflow_map: ov_map
 		var_coord:    vc
 	}

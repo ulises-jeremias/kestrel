@@ -92,7 +92,8 @@ fn test_w65_relation_cache_sizing_and_variances_in_work_coord() {
 	rc_big.free()
 
 	mut rc_sub := checker.new_relation_cache_sized(true, 512)
-	assert rc_sub.shared_map.alloc_bytes() == u64(16384) * 16
+	assert isnil(rc_sub.shared_map)
+	assert rc_sub.overflow_map.alloc_bytes() == u64(65536) * 16
 	rc_sub.init_l1(512)
 	rc_sub.set(mem.TypeId(101), mem.TypeId(202), .true_)
 	assert rc_sub.get(mem.TypeId(101), mem.TypeId(202)) == .true_
