@@ -745,11 +745,11 @@ fn classify_supported_ext_mode(exts []string) u8 {
 }
 
 @[direct_array_access; inline]
-fn symlink_list_contains(symlinks []string, target string) bool {
+fn symlink_list_contains(symlinks []string, target string, sorted bool) bool {
 	if symlinks.len == 0 {
 		return false
 	}
-	if symlinks.len <= 8 {
+	if !sorted || symlinks.len <= 8 {
 		for s in symlinks {
 			if s == target {
 				return true
@@ -774,6 +774,14 @@ fn symlink_list_contains(symlinks []string, target string) bool {
 	return false
 }
 
+pub type UnsortedEntriesFn = fn (voidptr, string) fs.AccessibleEntries
+
+pub struct DirEntriesHook {
+pub:
+	ctx          voidptr
+	get_unsorted UnsortedEntriesFn = unsafe { nil }
+}
+
 struct GlobDirTask {
 	path          string
 	abs_path      string
@@ -793,15 +801,22 @@ fn glob_canon_shard_idx(canon string) int {
 
 struct GlobParallelState {
 	host               fs.VFS
+	entries_hook       DirEntriesHook
 	file_matcher       SpecMatcher
 	dir_matcher        SpecMatcher
 	extensions         []string
 	fast_ext_mode      u8
 	use_case_sensitive bool
 	bucket_count       int
-	tasks              []GlobDirTask
+	nw                 int
 mut:
-	next_task      u64
+	mu             sync.Mutex
+	wake_sem       &sync.Semaphore = unsafe { nil }
+	shared_tasks   []GlobDirTask
+	active         int
+	idle_waiters   int
+	done           bool
+	need_work      u32
 	visited_mus    [16]sync.Mutex
 	visited_shards [16]map[string]bool
 	out_buckets    [][][]string
@@ -809,6 +824,7 @@ mut:
 
 struct GlobVisitor {
 	host               fs.VFS
+	entries_hook       DirEntriesHook
 	file_matcher       SpecMatcher
 	dir_matcher        SpecMatcher
 	extensions         []string
@@ -819,6 +835,20 @@ mut:
 	parallel_state &GlobParallelState = unsafe { nil }
 	visited        map[string]bool
 	results        [][]string
+}
+
+@[inline]
+fn (v &GlobVisitor) fetch_entries(abs_path string) fs.AccessibleEntries {
+	if v.entries_hook.get_unsorted != unsafe { nil } {
+		return v.entries_hook.get_unsorted(v.entries_hook.ctx, abs_path)
+	}
+	mut mut_host := unsafe { v.host }
+	return mut_host.get_accessible_entries(abs_path)
+}
+
+@[inline]
+fn (v &GlobVisitor) symlinks_are_sorted() bool {
+	return v.entries_hook.get_unsorted == unsafe { nil }
 }
 
 @[direct_array_access]
@@ -851,8 +881,7 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		v.visited[canon] = true
 	}
 
-	mut mut_host := unsafe { v.host }
-	entries := mut_host.get_accessible_entries(abs_path)
+	entries := v.fetch_entries(abs_path)
 	if entries.files.len == 0 && entries.directories.len == 0 {
 		return
 	}
@@ -926,6 +955,7 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		fs.ensure_trailing_directory_separator(real_path)
 	}
 	has_symlinks := entries.symlinks.len > 0
+	sym_sorted := v.symlinks_are_sorted()
 	for dir in entries.directories {
 		mut next_masks := GlobMaskSet{}
 		mut excluded := false
@@ -963,7 +993,7 @@ fn (mut v GlobVisitor) visit_fast(path string, abs_path string, depth int, resol
 		}
 		child_path := path_prefix + dir
 		child_abs := if same_path_abs { child_path } else { abs_prefix + dir }
-		child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir) {
+		child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir, sym_sorted) {
 			''
 		} else if same_abs_real {
 			child_abs
@@ -982,13 +1012,29 @@ fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resol
 	} else {
 		fs.get_canonical_file_name(real_path, false)
 	}
-	if v.visited[canon] {
-		return
+	if !isnil(v.parallel_state) {
+		si := glob_canon_shard_idx(canon)
+		mut already := false
+		unsafe {
+			v.parallel_state.visited_mus[si].lock()
+			if v.parallel_state.visited_shards[si][canon] {
+				already = true
+			} else {
+				v.parallel_state.visited_shards[si][canon] = true
+			}
+			v.parallel_state.visited_mus[si].unlock()
+		}
+		if already {
+			return
+		}
+	} else {
+		if v.visited[canon] {
+			return
+		}
+		v.visited[canon] = true
 	}
-	v.visited[canon] = true
 
-	mut mut_host := unsafe { v.host }
-	entries := mut_host.get_accessible_entries(abs_path)
+	entries := v.fetch_entries(abs_path)
 	if entries.files.len == 0 && entries.directories.len == 0 {
 		return
 	}
@@ -1054,6 +1100,7 @@ fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resol
 		fs.ensure_trailing_directory_separator(real_path)
 	}
 	has_symlinks := entries.symlinks.len > 0
+	sym_sorted := v.symlinks_are_sorted()
 	for dir in entries.directories {
 		mut next_masks := GlobMaskSet{}
 		mut excluded := false
@@ -1091,7 +1138,7 @@ fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resol
 		}
 		child_path := path_prefix + dir
 		child_abs := if same_path_abs { child_path } else { abs_prefix + dir }
-		child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir) {
+		child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir, sym_sorted) {
 			''
 		} else if same_abs_real {
 			child_abs
@@ -1107,9 +1154,11 @@ fn (mut v GlobVisitor) visit_fast_expand_one(path string, abs_path string, resol
 	}
 }
 
+@[direct_array_access]
 fn run_glob_worker(mut pstate GlobParallelState, wi int) {
 	mut wv := GlobVisitor{
 		host:               pstate.host
+		entries_hook:       pstate.entries_hook
 		file_matcher:       pstate.file_matcher
 		dir_matcher:        pstate.dir_matcher
 		extensions:         pstate.extensions
@@ -1119,14 +1168,97 @@ fn run_glob_worker(mut pstate GlobParallelState, wi int) {
 		parallel_state:     unsafe { &pstate }
 		results:            [][]string{len: pstate.bucket_count, init: []string{cap: 64}}
 	}
-	n := u64(pstate.tasks.len)
+	nw_cap := pstate.nw * 4
+	mut stack := []GlobDirTask{cap: 64}
+	mut is_active := false
 	for {
-		idx := stdatomic.fetch_add_u64(&pstate.next_task, 1)
-		if idx >= n {
-			break
+		mut task := GlobDirTask{}
+		if stack.len > 0 {
+			task = stack.pop()
+		} else {
+			mut should_wait := false
+			pstate.mu.lock()
+			if is_active {
+				pstate.active--
+				is_active = false
+			}
+			if pstate.done {
+				pstate.mu.unlock()
+				break
+			}
+			if pstate.shared_tasks.len > 0 {
+				task = pstate.shared_tasks.pop()
+				pstate.active++
+				is_active = true
+				stdatomic.store_u32(&pstate.need_work, if pstate.shared_tasks.len < nw_cap {
+					u32(1)
+				} else {
+					u32(0)
+				})
+			} else if pstate.active == 0 {
+				pstate.done = true
+				w := pstate.idle_waiters
+				pstate.idle_waiters = 0
+				stdatomic.store_u32(&pstate.need_work, 0)
+				pstate.mu.unlock()
+				for _ in 0 .. w {
+					pstate.wake_sem.post()
+				}
+				break
+			} else {
+				stdatomic.store_u32(&pstate.need_work, 1)
+				pstate.idle_waiters++
+				should_wait = true
+			}
+			pstate.mu.unlock()
+			if should_wait {
+				pstate.wake_sem.wait()
+				continue
+			}
 		}
-		t := &pstate.tasks[idx]
-		wv.visit_fast(t.path, t.abs_path, unlimited_depth, t.resolved_real, &t.masks)
+		wv.visit_fast_expand_one(task.path, task.abs_path, task.resolved_real, &task.masks, mut
+			stack)
+		if stack.len >= 2 && stdatomic.load_u32(&pstate.need_work) != 0 {
+			donate_n := stack.len >> 1
+			mut to_wake := 0
+			pstate.mu.lock()
+			// Push shallowest entries in reverse so largest subtrees pop first from the back.
+			for di := donate_n - 1; di >= 0; di-- {
+				pstate.shared_tasks << stack[di]
+			}
+			rem_n := stack.len - donate_n
+			for ri in 0 .. rem_n {
+				stack[ri] = stack[ri + donate_n]
+			}
+			unsafe {
+				stack.len = rem_n
+			}
+			stdatomic.store_u32(&pstate.need_work, if pstate.shared_tasks.len < nw_cap {
+				u32(1)
+			} else {
+				u32(0)
+			})
+			if pstate.idle_waiters > 0 {
+				to_wake = if pstate.shared_tasks.len < pstate.idle_waiters {
+					pstate.shared_tasks.len
+				} else {
+					pstate.idle_waiters
+				}
+				pstate.idle_waiters -= to_wake
+			}
+			pstate.mu.unlock()
+			for _ in 0 .. to_wake {
+				pstate.wake_sem.post()
+			}
+		}
+	}
+	unsafe {
+		stack.free()
+	}
+	for bi in 0 .. pstate.bucket_count {
+		if wv.results[bi].len > 1 {
+			wv.results[bi].sort()
+		}
 	}
 	pstate.out_buckets[wi] = wv.results
 }
@@ -1144,8 +1276,7 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 	}
 	v.visited[canon] = true
 
-	mut mut_host := unsafe { v.host }
-	entries := mut_host.get_accessible_entries(abs_path)
+	entries := v.fetch_entries(abs_path)
 	path_prefix := fs.ensure_trailing_directory_separator(path)
 	abs_prefix := fs.ensure_trailing_directory_separator(abs_path)
 	real_prefix := fs.ensure_trailing_directory_separator(real_path)
@@ -1201,6 +1332,7 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 	}
 
 	has_symlinks := entries.symlinks.len > 0
+	sym_sorted := v.symlinks_are_sorted()
 	for dir in entries.directories {
 		if v.use_masks {
 			mut excluded := false
@@ -1236,7 +1368,7 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 			for i, ex in v.file_matcher.excludes {
 				next_file_ex[i] = step_glob_mask(&ex, file_ex_masks[i], dir)
 			}
-			child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir) {
+			child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir, sym_sorted) {
 				''
 			} else {
 				real_prefix + dir
@@ -1248,7 +1380,7 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 			if !v.dir_matcher.match_directory(full_dir) {
 				continue
 			}
-			child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir) {
+			child_real := if has_symlinks && symlink_list_contains(entries.symlinks, dir, sym_sorted) {
 				''
 			} else {
 				real_prefix + dir
@@ -1261,6 +1393,13 @@ fn (mut v GlobVisitor) visit(path string, abs_path string, depth int, resolved_r
 
 @[noinline]
 pub fn read_directory(host fs.VFS, current_dir string, path_in string, extensions []string, excludes []string, includes []string, depth int) []string {
+	return read_directory_ex(host, current_dir, path_in, extensions, excludes, includes,
+		depth, true, DirEntriesHook{})
+}
+
+// read_directory_ex recursively matches files under `path_in` with optional parallelism and unsorted entry hook.
+@[noinline]
+pub fn read_directory_ex(host fs.VFS, current_dir string, path_in string, extensions []string, excludes []string, includes []string, depth int, allow_parallel bool, entries_hook DirEntriesHook) []string {
 	path := fs.normalize_path(path_in)
 	cur_dir := fs.normalize_path(current_dir)
 	case_sensitive := host.use_case_sensitive_file_names()
@@ -1273,6 +1412,7 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 	bucket_count := if includes.len > 0 { includes.len } else { 1 }
 	mut visitor := GlobVisitor{
 		host:               host
+		entries_hook:       entries_hook
 		file_matcher:       file_matcher
 		dir_matcher:        dir_matcher
 		extensions:         extensions
@@ -1284,7 +1424,7 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 
 	base_paths := get_base_paths(path, includes, case_sensitive)
 	nr_cpus := runtime.nr_cpus()
-	can_parallel := use_masks && depth == unlimited_depth && nr_cpus > 1
+	can_parallel := allow_parallel && use_masks && depth == unlimited_depth && nr_cpus > 1
 		&& (host is fs.OsFS || host.type_name() == 'ShardedDirCache')
 	mut seed_tasks := []GlobDirTask{}
 	for bp in base_paths {
@@ -1320,6 +1460,7 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 			visitor.visit(bp, abs_bp, depth, '', []u64{}, []u64{}, []u64{})
 		}
 	}
+	mut buckets_sorted := false
 	if seed_tasks.len > 0 {
 		mut head := 0
 		for head < seed_tasks.len && (seed_tasks.len - head) < 32 {
@@ -1330,8 +1471,9 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 		}
 		rem := seed_tasks.len - head
 		if rem >= 24 {
-			run_glob_parallel_and_merge(mut visitor, host, file_matcher, dir_matcher,
-				extensions, case_sensitive, bucket_count, nr_cpus, unsafe { seed_tasks[head..] })
+			run_glob_parallel_and_merge(mut visitor, host, entries_hook, file_matcher,
+				dir_matcher, extensions, case_sensitive, bucket_count, nr_cpus, unsafe { seed_tasks[head..] })
+			buckets_sorted = true
 		} else {
 			for i in head .. seed_tasks.len {
 				t := unsafe { &seed_tasks[i] }
@@ -1339,11 +1481,16 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 					&t.masks)
 			}
 		}
+		unsafe {
+			seed_tasks.free()
+		}
 	}
 
 	if visitor.results.len == 1 {
 		mut res := visitor.results[0]
-		res.sort()
+		if !buckets_sorted && res.len > 1 {
+			res.sort()
+		}
 		unsafe {
 			(&array(voidptr(&visitor.results))).free()
 		}
@@ -1355,7 +1502,9 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 	}
 	mut out := []string{cap: total}
 	for i in 0 .. visitor.results.len {
-		visitor.results[i].sort()
+		if !buckets_sorted && visitor.results[i].len > 1 {
+			visitor.results[i].sort()
+		}
 		for item in visitor.results[i] {
 			out << item
 		}
@@ -1369,19 +1518,54 @@ pub fn read_directory(host fs.VFS, current_dir string, path_in string, extension
 	return out
 }
 
+@[direct_array_access]
+fn merge_sorted_string_runs(runs [][]string, total int) []string {
+	mut out := []string{cap: total}
+	mut pos := [9]int{}
+	n_runs := runs.len
+	for {
+		mut best := -1
+		mut best_s := ''
+		for ri in 0 .. n_runs {
+			pi := pos[ri]
+			if pi < runs[ri].len {
+				cand := runs[ri][pi]
+				if best < 0 || cand < best_s {
+					best = ri
+					best_s = cand
+				}
+			}
+		}
+		if best < 0 {
+			break
+		}
+		out << best_s
+		pos[best]++
+	}
+	return out
+}
+
 @[noinline]
-fn run_glob_parallel_and_merge(mut visitor GlobVisitor, host fs.VFS, file_matcher SpecMatcher, dir_matcher SpecMatcher, extensions []string, case_sensitive bool, bucket_count int, nr_cpus int, tasks []GlobDirTask) {
+fn run_glob_parallel_and_merge(mut visitor GlobVisitor, host fs.VFS, entries_hook DirEntriesHook, file_matcher SpecMatcher, dir_matcher SpecMatcher, extensions []string, case_sensitive bool, bucket_count int, nr_cpus int, tasks []GlobDirTask) {
 	max_w := if nr_cpus > 8 { 8 } else { nr_cpus }
 	nw := if tasks.len < max_w { tasks.len } else { max_w }
+	mut shared_init := []GlobDirTask{cap: tasks.len * 2}
+	for i := tasks.len - 1; i >= 0; i-- {
+		shared_init << tasks[i]
+	}
 	mut pstate := &GlobParallelState{
 		host:               host
+		entries_hook:       entries_hook
 		file_matcher:       file_matcher
 		dir_matcher:        dir_matcher
 		extensions:         extensions
 		fast_ext_mode:      visitor.fast_ext_mode
 		use_case_sensitive: case_sensitive
 		bucket_count:       bucket_count
-		tasks:              tasks
+		nw:                 nw
+		wake_sem:           sync.new_semaphore()
+		shared_tasks:       shared_init
+		need_work:          if shared_init.len < nw * 4 { u32(1) } else { u32(0) }
 		out_buckets:        [][][]string{len: nw}
 	}
 	for k, v_flag in visitor.visited {
@@ -1401,26 +1585,55 @@ fn run_glob_parallel_and_merge(mut visitor GlobVisitor, host fs.VFS, file_matche
 	for th in threads {
 		th.wait()
 	}
+	unsafe {
+		threads.free()
+	}
+	if !isnil(pstate.wake_sem) {
+		pstate.wake_sem.destroy()
+	}
+	unsafe {
+		pstate.shared_tasks.free()
+	}
+	mut runs := [][]string{cap: nw + 1}
 	for bi in 0 .. bucket_count {
-		mut b_add := 0
-		for wi in 0 .. nw {
-			b_add += pstate.out_buckets[wi][bi].len
-		}
-		if b_add > 0 {
-			mut merged := []string{cap: visitor.results[bi].len + b_add}
-			for item in visitor.results[bi] {
-				merged << item
+		runs.clear()
+		mut total := 0
+		if visitor.results[bi].len > 0 {
+			if visitor.results[bi].len > 1 {
+				visitor.results[bi].sort()
 			}
-			for wi in 0 .. nw {
-				for item in pstate.out_buckets[wi][bi] {
-					merged << item
+			runs << visitor.results[bi]
+			total += visitor.results[bi].len
+		}
+		for wi in 0 .. nw {
+			if pstate.out_buckets[wi][bi].len > 0 {
+				runs << pstate.out_buckets[wi][bi]
+				total += pstate.out_buckets[wi][bi].len
+			}
+		}
+		if runs.len == 1 {
+			if visitor.results[bi].len == 0 {
+				unsafe {
+					(&array(voidptr(&visitor.results[bi]))).free()
+				}
+				visitor.results[bi] = runs[0]
+				for wi in 0 .. nw {
+					if pstate.out_buckets[wi][bi].data == visitor.results[bi].data {
+						pstate.out_buckets[wi][bi] = []string{}
+						break
+					}
 				}
 			}
+		} else if runs.len > 1 {
+			merged := merge_sorted_string_runs(runs, total)
 			unsafe {
 				(&array(voidptr(&visitor.results[bi]))).free()
 			}
 			visitor.results[bi] = merged
 		}
+	}
+	unsafe {
+		runs.free()
 	}
 	for wi in 0 .. nw {
 		for bi in 0 .. bucket_count {
@@ -1507,6 +1720,12 @@ pub fn (p &ParsedCommandLine) has_errors() bool {
 // ============================================================================
 
 pub fn parse_tsconfig(config_file_name string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache) ParsedCommandLine {
+	return parse_tsconfig_ex(config_file_name, host, current_dir, existing_options,
+		ext_cache, DirEntriesHook{})
+}
+
+// parse_tsconfig_ex loads and parses a tsconfig file using an optional unsorted directory entries hook.
+pub fn parse_tsconfig_ex(config_file_name string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache, entries_hook DirEntriesHook) ParsedCommandLine {
 	abs_config := fs.get_normalized_absolute_path(config_file_name, current_dir)
 	text := host.read_file(abs_config) or {
 		return ParsedCommandLine{
@@ -1515,8 +1734,8 @@ pub fn parse_tsconfig(config_file_name string, host fs.VFS, current_dir string, 
 			errors:           [diag.new_diagnostic_by_code(0, abs_config, 0, 0, 5083, abs_config)]
 		}
 	}
-	return parse_tsconfig_from_text(abs_config, text, host, current_dir, existing_options,
-		ext_cache)
+	return parse_tsconfig_from_text_ex(abs_config, text, host, current_dir, existing_options,
+		ext_cache, entries_hook)
 }
 
 @[noinline]
@@ -1710,6 +1929,12 @@ fn report_tsconfig_no_inputs_cold(raw_include []string, raw_exclude []string, ab
 }
 
 pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache) ParsedCommandLine {
+	return parse_tsconfig_from_text_ex(config_file_name, json_text, host, current_dir,
+		existing_options, ext_cache, DirEntriesHook{})
+}
+
+// parse_tsconfig_from_text_ex parses tsconfig JSONC text using an optional unsorted directory entries hook.
+pub fn parse_tsconfig_from_text_ex(config_file_name string, json_text string, host fs.VFS, current_dir string, existing_options ?CompilerOptions, ext_cache ?&ExtendedConfigCache, entries_hook DirEntriesHook) ParsedCommandLine {
 	abs_config := fs.get_normalized_absolute_path(config_file_name, current_dir)
 	base_path := fs.get_directory_path(abs_config)
 	parsed := parse_jsonc(json_text, JsonParseOptions{
@@ -1771,7 +1996,7 @@ pub fn parse_tsconfig_from_text(config_file_name string, json_text string, host 
 		abs_config, base_path, raw_files, mut specs, mut errors)
 
 	file_names, literal_len := get_file_names_from_config_specs(&specs, base_path, &compiler_opts,
-		host)
+		host, entries_hook)
 	if file_names.len == 0 && !specs.has_files && refs.len == 0 {
 		report_tsconfig_no_inputs_cold(raw_include, raw_exclude, abs_config, mut errors)
 	}
@@ -2983,7 +3208,6 @@ fn collect_wildcard_with_literals(matched []string, json_matcher ?SpecMatcher, g
 struct WildcardStemSlot {
 mut:
 	hash u64
-	key  string
 	val  u64
 }
 
@@ -3043,31 +3267,70 @@ fn (mut t WildcardStemTable) rehash(new_cap int) {
 }
 
 @[direct_array_access; inline]
+fn hash_ptr64(ptr &u8, n int) u64 {
+	if n == 0 {
+		return u64(14695981039346656037)
+	}
+	mut h := u64(0x9e37_79b9_7f4a_7c15) ^ u64(n)
+	mut i := 0
+	for i + 8 <= n {
+		mut w := u64(0)
+		unsafe {
+			C.memcpy(&w, ptr + i, 8)
+		}
+		h = mem.hash_u64(h ^ w)
+		i += 8
+	}
+	if i < n {
+		mut tail := u64(0)
+		unsafe {
+			C.memcpy(&tail, ptr + i, n - i)
+		}
+		h = mem.hash_u64(h ^ tail)
+	}
+	return h
+}
+
+@[direct_array_access; inline]
 fn hash_stem_str64(s string) u64 {
 	return hash_str64(s) | u64(1)
 }
 
 @[direct_array_access; inline]
-fn (mut t WildcardStemTable) find_or_insert(key string, new_val u64) (u64, int) {
+fn (mut t WildcardStemTable) find_or_insert(h u64, stem string, wildcard_files &[]string, case_sensitive bool, new_val u64) (u64, int) {
 	if t.len >= t.grow {
 		t.rehash(t.slots.len * 2)
 	}
-	h := hash_stem_str64(key)
 	mut idx := u32(h) & t.mask
 	for {
 		s := t.slots[idx]
 		if s.hash == 0 {
 			t.slots[idx] = WildcardStemSlot{
 				hash: h
-				key:  key
 				val:  new_val
 			}
 			t.len++
 			return 0, int(idx)
 		}
-		if s.hash == h && s.key.len == key.len
-			&& unsafe { mem.mem_eq_simd(s.key.str, key.str, key.len) } {
-			return s.val, int(idx)
+		if s.hash == h {
+			old_idx := int(s.val >> 8) - 1
+			old_file := unsafe { (*wildcard_files)[old_idx] }
+			_, old_ext_len := classify_ts_js_ext(old_file)
+			if old_ext_len > 0 {
+				old_stem_len := old_file.len - old_ext_len
+				if case_sensitive {
+					if old_stem_len == stem.len
+						&& unsafe { mem.mem_eq_simd(old_file.str, stem.str, stem.len) } {
+						return s.val, int(idx)
+					}
+				} else {
+					old_canon := fs.get_canonical_file_name(old_file[..old_stem_len], false)
+					if old_canon.len == stem.len
+						&& unsafe { mem.mem_eq_simd(old_canon.str, stem.str, stem.len) } {
+						return s.val, int(idx)
+					}
+				}
+			}
 		}
 		idx = (idx + 1) & t.mask
 	}
@@ -3096,21 +3359,24 @@ fn resolve_wildcard_stem_collision_tbl(file string, slot_idx int, prev u64, grou
 	remove_lower_priority_wildcard_files(file, mut wildcard_map, mut wildcard_idx, mut
 		wildcard_files, mut had_tombstone, groups, case_sensitive)
 	if key !in wildcard_map {
+		new_idx := wildcard_files.len
 		wildcard_map[key] = file
-		wildcard_idx[key] = wildcard_files.len
+		wildcard_idx[key] = new_idx
 		wildcard_files << file
-		stem_tbl.slots[slot_idx].val |= gbit
+		// Point the stem slot at the surviving file so later same-stem entries never see a tombstone.
+		stem_tbl.slots[slot_idx].val = (u64(new_idx + 1) << 8) | (stem_tbl.slots[slot_idx].val & 0x7f) | gbit
 	}
 }
 
 @[noinline]
-fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &CompilerOptions, host fs.VFS, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut json_map map[string]string, mut json_order []string) ([]string, bool) {
+fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &CompilerOptions, host fs.VFS, entries_hook DirEntriesHook, case_sensitive bool, literal_map &map[string]string, mut wildcard_map map[string]string, mut wildcard_idx map[string]int, mut json_map map[string]string, mut json_order []string) ([]string, bool) {
 	allow_js := opts.get_allow_js()
 	mt := get_module_static_tables()
 	groups := if allow_js { mt.ts_js_ext_groups } else { mt.ts_ext_groups }
 	all_exts := get_flat_supported_extensions(allow_js, opts.get_resolve_json_module())
-	matched := read_directory(host, base_path, base_path, all_exts, specs.validated_exclude_specs,
-		specs.validated_include_specs, unlimited_depth)
+	matched := read_directory_ex(host, base_path, base_path, all_exts, specs.validated_exclude_specs,
+		specs.validated_include_specs, unlimited_depth, !opts.single_threaded.is_true(),
+		entries_hook)
 	mut wildcard_files := []string{cap: matched.len}
 	mut had_tombstone := false
 	json_matcher := build_wildcard_json_matcher(specs, base_path, case_sensitive)
@@ -3127,16 +3393,53 @@ fn collect_wildcard_root_files(specs &ConfigFileSpecs, base_path string, opts &C
 				mem.free_unmanaged_array(mut stem_tbl.slots)
 			}
 		}
+		mut last_dir_ptr := unsafe { &u8(nil) }
+		mut last_dir_len := 0
+		mut last_dir_h := u64(0)
 		for file in matched {
 			ext_group, ext_len := classify_ts_js_ext(file)
 			if ext_group >= 0 {
-				stem_src := if case_sensitive {
-					file[..file.len - ext_len]
+				stem_len := file.len - ext_len
+				mut stem_src := ''
+				mut h := u64(0)
+				if case_sensitive {
+					stem_src = unsafe {
+						string{
+							str:    file.str
+							len:    stem_len
+							is_lit: 1
+						}
+					}
+					mut slash := -1
+					for si := stem_len - 1; si >= 0; si-- {
+						if unsafe { file.str[si] } == `/` {
+							slash = si
+							break
+						}
+					}
+					dir_len := slash + 1
+					if dir_len == last_dir_len && dir_len > 0
+						&& unsafe { mem.mem_eq_simd(file.str, last_dir_ptr, dir_len) } {
+						h = last_dir_h
+					} else {
+						h = if dir_len > 0 {
+							hash_ptr64(file.str, dir_len)
+						} else {
+							u64(14695981039346656037)
+						}
+						last_dir_ptr = file.str
+						last_dir_len = dir_len
+						last_dir_h = h
+					}
+					base_h := hash_ptr64(unsafe { file.str + dir_len }, stem_len - dir_len)
+					h = mem.hash_u64(h ^ base_h) | u64(1)
 				} else {
-					fs.get_canonical_file_name(file, false)[..file.len - ext_len]
+					stem_src = fs.get_canonical_file_name(file[..stem_len], false)
+					h = hash_stem_str64(stem_src)
 				}
 				gbit := u64(1) << u64(ext_group)
-				prev, slot_idx := stem_tbl.find_or_insert(stem_src, (u64(wildcard_files.len + 1) << 8) | gbit)
+				prev, slot_idx := stem_tbl.find_or_insert(h, stem_src, &wildcard_files,
+					case_sensitive, (u64(wildcard_files.len + 1) << 8) | gbit)
 				if prev == 0 {
 					wildcard_files << file
 					continue
@@ -3191,7 +3494,7 @@ fn build_combined_root_file_list(literal_map &map[string]string, mut literal_ord
 }
 
 @[noinline]
-fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string, opts &CompilerOptions, host fs.VFS) ([]string, int) {
+fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string, opts &CompilerOptions, host fs.VFS, entries_hook DirEntriesHook) ([]string, int) {
 	base_path := fs.normalize_path(base_path_in)
 	case_sensitive := host.use_case_sensitive_file_names()
 	literal_map, mut literal_order := collect_literal_root_files(specs.validated_files_spec,
@@ -3206,7 +3509,7 @@ fn get_file_names_from_config_specs(specs &ConfigFileSpecs, base_path_in string,
 
 	if specs.validated_include_specs.len > 0 {
 		wildcard_files, had_tombstone = collect_wildcard_root_files(specs, base_path, opts,
-			host, case_sensitive, &literal_map, mut wildcard_map, mut wildcard_idx, mut
+			host, entries_hook, case_sensitive, &literal_map, mut wildcard_map, mut wildcard_idx, mut
 			json_map, mut json_order)
 	}
 
