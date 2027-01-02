@@ -240,7 +240,7 @@ fn test_pr0_trace_resolution_deterministic_order() {
 			current_dir: tmp
 		})
 		joined := p.trace_lines.join('\n')
-		assert joined.contains("Found 'package.json'")
+		assert joined.contains('exists according to earlier cached lookups')
 		p.free()
 	}
 }

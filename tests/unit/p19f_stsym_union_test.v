@@ -278,7 +278,7 @@ fn test_p19f_st_cur_sym_unused_and_parity_and_fast_nil() {
 	assert res_st.diagnostics.len > 0
 	assert res_st.diagnostics.len == res_fast.diagnostics.len
 
-	// Verify --fast mode never allocates st_cur_sym.
+	// Verify --fast mode lazily allocates gen-stamped st_cur_sym on lookup.
 	mut st_shared := checker.new_type_store_sized(true, prog.atoms, 10_000)
 	mut rels := [5]checker.RelationCache{}
 	for i in 0 .. 5 {
@@ -294,7 +294,7 @@ fn test_p19f_st_cur_sym_unused_and_parity_and_fast_nil() {
 	refs := collect_ident_nodes(prog.sfs[0], 'usedLocal')
 	assert refs.len >= 2
 	_ = c_fast.get_resolved_symbol(refs[refs.len - 1])
-	assert isnil(c_fast.st_cur_sym)
+	assert !isnil(c_fast.st_cur_sym)
 	c_fast.free()
 	unsafe {
 		free(c_fast)
