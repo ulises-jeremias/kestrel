@@ -272,7 +272,7 @@ fn test_w68_bind_uninit_bound_file_clears_flow_alias_bloom_and_flags() {
 	mut sf2 := parser.parse_source_file_with(ast.SourceFileParseOptions{
 		file_name: '/w68/with_alias.ts'
 		path:      '/w68/with_alias.ts'
-	}, 'export const w68AliasSym = 42;\n', .ts, atoms, unsafe { nil })
+	}, 'export const w68AliasSym = 1 + 2;\n', .ts, atoms, unsafe { nil })
 	mut bf2 := unsafe { &binder.BoundFile(C.malloc(sizeof(binder.BoundFile))) }
 	unsafe {
 		C.memset(voidptr(bf2), 0xBE, sizeof(binder.BoundFile))

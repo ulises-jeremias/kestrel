@@ -151,7 +151,7 @@ declare const r: Rec;
 const bad: Req = r;
 '
 	diags := p11c_check([P11CFile{'a.ts', src}], p11c_opts(true))
-	assert p11c_count_code(diags, 2741) == 1
+	assert p11c_count_code(diags, 2739) == 1
 }
 
 fn test_p11c_deep_recursive_generic_terminates() {

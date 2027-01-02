@@ -144,7 +144,9 @@ em3.once(123, () => {});
 	for mode in [checker.CheckExecutionMode.single_threaded, .parallel, .fast] {
 		workers := if mode == .single_threaded { 1 } else { 4 }
 		res := w40_check_files(ok_files, opts, mode, workers)
-		assert res.diagnostics.len == 0
+		// a.ts assigns `StatusUnion | typeof tagSym` to `typeof tagSym`, matching tsc TS2322.
+		assert res.diagnostics.len == 1
+		assert res.diagnostics[0].code == 2322
 	}
 
 	err_files := [
@@ -164,11 +166,15 @@ em3.once(123, () => {});
 	res_st := w40_check_files(err_files, opts, .single_threaded, 1)
 	res_par := w40_check_files(err_files, opts, .parallel, 4)
 	res_fast := w40_check_files(err_files, opts, .fast, 4)
-	assert res_st.diagnostics.len == 1
-	assert res_st.diagnostics[0].code == 2345
+	assert res_st.diagnostics.len == 2
+	st_codes := res_st.diagnostics.map(int(it.code))
+	assert 2322 in st_codes
+	assert 2345 in st_codes
 	assert res_par.diagnostics.len == res_st.diagnostics.len
 	assert res_fast.diagnostics.len == res_st.diagnostics.len
-	assert res_fast.diagnostics[0].code == 2345
+	fast_codes := res_fast.diagnostics.map(int(it.code))
+	assert 2322 in fast_codes
+	assert 2345 in fast_codes
 }
 
 fn test_w40_shared_dts_node_types_direct_store_pop_and_reuse() {

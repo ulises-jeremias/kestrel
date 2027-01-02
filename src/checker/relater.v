@@ -3771,6 +3771,18 @@ fn (mut c Checker) relate_simplifiable_types_slow(source mem.TypeId, target mem.
 		if resolved != target && resolved != mem.nil_type_id {
 			return c.relate_types(source, resolved, mut state)
 		}
+		if !c.in_variance_probe && state.depth < 16
+			&& !c.type_contains_outer_type_parameter(td.type1)
+			&& c.object_could_contain_type_vars(td.type1)
+			&& c.store.kind(td.type0) == .object && c.store.kind(td.type1) == .object {
+			t_true := c.cond_true_type(target)
+			if t_true != mem.nil_type_id {
+				if ev := c.try_evaluate_structural_infer_conditional(td.type0, td.type1,
+					t_true) {
+					return c.relate_types(source, ev, mut state)
+				}
+			}
+		}
 		if c.in_variance_probe
 			&& (c.type_contains_variance_marker(td.type0, 0)
 				|| c.type_contains_variance_marker(td.type1, 0)) {
@@ -7377,6 +7389,12 @@ fn (mut c Checker) relate_structured_lazy_source_slow(source mem.TypeId, target 
 	tm_lazy_ptr := c.store.props.view_ptr(tm.props_start, tm.props_len)
 	exact_opt := c.exact_optional_property_types()
 	strict_null := c.strict_null_checks()
+	mut t_this_mapper := nil_mapper_id
+	if td.kind == .interface && c.store.has_this_type(target) {
+		if t_this := c.get_this_type_if_present(target) {
+			t_this_mapper = c.store.create_simple_type_mapper(t_this, target)
+		}
+	}
 	mut lazy_ok := true
 	mut lazy_res := Ternary.true_
 	for ti in 0 .. tm.props_len {
@@ -7449,7 +7467,11 @@ fn (mut c Checker) relate_structured_lazy_source_slow(source mem.TypeId, target 
 			}
 			return .false_
 		}
-		mut t_prop_ty := tp.prop_type
+		mut t_base_prop_ty := tp.prop_type
+		if t_this_mapper != nil_mapper_id && (c.store.get_tp_var_bits(t_base_prop_ty) & 3) != 1 {
+			t_base_prop_ty = c.instantiate_type(t_base_prop_ty, t_this_mapper)
+		}
+		mut t_prop_ty := t_base_prop_ty
 		if sp_opt && strict_null && !exact_opt {
 			s_prop_ty = c.get_optional_type(s_prop_ty, true)
 		}
@@ -7472,13 +7494,13 @@ fn (mut c Checker) relate_structured_lazy_source_slow(source mem.TypeId, target 
 		if exact_opt && tp.is_optional() && !sp_opt {
 			sp_raw_ty := if sp_ov != mem.nil_type_id { sp_ov } else { sp.prop_type }
 			if c.type_includes_undefined(sp_raw_ty)
-				&& !c.type_includes_undefined(tp.prop_type) {
+				&& !c.type_includes_undefined(t_base_prop_ty) {
 				if state.error_node != mem.nil_node_id && state.error_code == 0 {
 					state.error_code = 2375
 					state.error_src_ty = source
 					state.error_tgt_ty = target
 				}
-				c.push_prop_error_chain(tp.name_atom, sp_raw_ty, tp.prop_type,
+				c.push_prop_error_chain(tp.name_atom, sp_raw_ty, t_base_prop_ty,
 					prev_chain_len_lsrc, mut state)
 				return .false_
 			}
@@ -7508,6 +7530,8 @@ fn (mut c Checker) report_extra_fresh_obj_prop_incompat_slow(source mem.TypeId, 
 			t_this_mapper = c.store.create_simple_type_mapper(t_this, target)
 		}
 	}
+	ov_pos := c.sf.pos(reported_override)
+	ov_end := c.sf.end(reported_override)
 	for ti in 0 .. tm.props_len {
 		tp := c.store.prop_at(tm.props_start + ti)
 		sp := c.store.find_property_in_members(sm, tp.name_atom) or { continue }
@@ -7516,6 +7540,10 @@ fn (mut c Checker) report_extra_fresh_obj_prop_incompat_slow(source mem.TypeId, 
 			|| sp.decl_file() != c.sf.file_id || sp.is_private() || tp.is_private()
 			|| sp.is_protected() || tp.is_protected()
 			|| (sp.is_optional() && !tp.is_optional()) {
+			continue
+		}
+		// Skip ancestor property whose subtree already contains reported_override.
+		if ov_end > ov_pos && c.sf.pos(sp_dn) <= ov_pos && ov_end <= c.sf.end(sp_dn) {
 			continue
 		}
 		mut s_prop_ty := sp.prop_type

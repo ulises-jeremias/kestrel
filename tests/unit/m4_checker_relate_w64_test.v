@@ -70,6 +70,7 @@ interface Box<A, B, C> {
 }
 declare function mapBox1<A, B, C>(x: Box<A, B, C>, f: (v: A) => B): Box<A, B, C>;
 declare function mapBox2<P, Q, R>(x: Box<P, Q, R>, f: (v: P) => R): Box<P, Q, R>;
+declare function String(v: any): string;
 
 declare const b1: Box<number, string, boolean>;
 declare const b2: Box<string, number, boolean>;

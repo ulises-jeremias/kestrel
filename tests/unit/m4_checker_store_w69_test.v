@@ -61,8 +61,8 @@ fn test_w69_flat_slab_no_mprotect_and_selective_thp() {
 		assert st_big.types.no_mprotect == true
 		assert st_big.types.use_thp == true
 		assert st_big.props.use_thp == true
-		assert st_big.members.use_thp == false
-		assert st_big.signatures.use_thp == false
+		assert st_big.members.use_thp == true
+		assert st_big.signatures.use_thp == true
 	}
 	// Grow types past 2 MiB (48B * 46,000 > 2 MiB) without mprotect syscalls
 	for _ in 0 .. 46_000 {

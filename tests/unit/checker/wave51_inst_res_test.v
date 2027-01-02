@@ -235,8 +235,8 @@ const c2: ConcreteIface<unknown> = { left: 2, right: "x" };
 	}]
 	res_1t := w51_check_files(files, opts, .single_threaded, 1)
 	codes_1t := w51_diag_codes(res_1t)
-	// r1Bad (TS2322), r2Bad (TS2322), c2 (TS2322)
-	assert codes_1t == [2322, 2322, 2322]
+	// r1Bad (TS2322), r2Bad (4x TS2322 per element), c2 (2x TS2322 per property)
+	assert codes_1t == [2322, 2322, 2322, 2322, 2322, 2322, 2322]
 
 	for _ in 0 .. 4 {
 		res_fast := w51_check_files(files, opts, .fast, 4)

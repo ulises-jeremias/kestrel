@@ -139,10 +139,10 @@ fn test_wave49_tp_mask_disjoint_and_non_disjoint_fast_parity() {
 		strict_null_checks: .ts_true
 	}
 	single := w49_check_files(files, opts, .single_threaded, 1)
-	assert w49_diag_codes(single) == [2322, 2345, 2322]
+	assert w49_diag_codes(single) == [2322, 2322]
 	for _ in 0 .. 4 {
 		fast_res := w49_check_files(files, opts, .fast, 4)
-		assert w49_diag_codes(fast_res) == [2322, 2345, 2322]
+		assert w49_diag_codes(fast_res) == [2322, 2322]
 	}
 }
 

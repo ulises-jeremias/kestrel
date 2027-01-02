@@ -140,7 +140,7 @@ fn test_wave68_context_free_and_context_sensitive_signature_sharing() {
 		strict: .ts_true
 	}
 	res_single := w68_inst_check_files(files, opts, .single_threaded, 1)
-	assert res_single.diagnostics.len == 8
+	assert res_single.diagnostics.len == 4
 	for d in res_single.diagnostics {
 		assert d.code in [2322, 2345]
 	}

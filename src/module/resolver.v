@@ -3269,8 +3269,10 @@ pub fn (mut r ModuleResolver) get_package_scope_for_path(directory string) ?&Inf
 		}
 	}
 	mut state := ResolutionState{
-		resolver:         unsafe { r }
-		compiler_options: unsafe { &r.compiler_options }
+		resolver:             unsafe { r }
+		trace_enabled:        r.compiler_options.trace_resolution.is_true()
+		skip_pkg_cache_write: r.compiler_options.trace_resolution.is_true()
+		compiler_options:     unsafe { &r.compiler_options }
 	}
 	return state.get_package_scope_for_path(directory)
 }
@@ -3501,6 +3503,7 @@ struct ResolutionState {
 mut:
 	resolver                     &ModuleResolver
 	trace_enabled                bool
+	skip_pkg_cache_write         bool
 	traces                       []TraceEntry
 	name                         string
 	containing_directory         string
@@ -6178,6 +6181,11 @@ fn (mut s ResolutionState) load_package_json_info_locked(pkg_dir string, check_d
 				contents:          &PackageJson{
 					fields:    fields
 					parseable: parseable
+				}
+			}
+			if s.skip_pkg_cache_write {
+				return PkgJsonLookup{
+					entry: entry
 				}
 			}
 			if is_clean_dir {

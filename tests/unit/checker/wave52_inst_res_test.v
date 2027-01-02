@@ -131,7 +131,7 @@ const kcBad: KeepConcrete<TopLevelConcrete> = "bad";
 	}]
 	res_1t := w52_check_files(files, opts, .single_threaded, 1)
 	codes_1t := w52_diag_codes(res_1t)
-	assert codes_1t == [2322, 2322, 2322]
+	assert codes_1t == []int{len: 13, init: 2322}
 
 	for _ in 0 .. 4 {
 		res_fast := w52_check_files(files, opts, .fast, 4)
