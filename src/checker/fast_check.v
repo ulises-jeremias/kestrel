@@ -52,13 +52,11 @@ fn atomic_fetch_or_u64(ptr &u64, bits u64) u64 {
 }
 
 pub fn new_facts_in_work() &FactsInWork {
+	// `mem.alloc_noscan_array` uses `C.calloc`, so buffers are already zero-initialized.
 	mut places := mem.alloc_noscan_array[u64](facts_places)
 	mut priv := mem.alloc_noscan_array[u64](facts_words)
 	mut shards := mem.alloc_noscan_array[FactShard](facts_shards)
 	unsafe {
-		C.memset(places, 0, u64(facts_places) * sizeof(u64))
-		C.memset(priv, 0, u64(facts_words) * sizeof(u64))
-		C.memset(shards, 0, u64(facts_shards) * sizeof(FactShard))
 		for i in 0 .. facts_shards {
 			C.pthread_mutex_init(&shards[i].mu, nil)
 			C.pthread_cond_init(&shards[i].cond, nil)
@@ -609,20 +607,6 @@ fn is_heavy_generic_import(spec string) bool {
 		|| spec.starts_with('@tanstack/') || spec == 'yup'
 }
 
-@[direct_array_access; inline]
-fn queue_has_int(arr []int, target int) bool {
-	if arr.len == 0 {
-		return false
-	}
-	ptr := unsafe { &int(arr.data) }
-	for i in 0 .. arr.len {
-		if unsafe { ptr[i] == target } {
-			return true
-		}
-	}
-	return false
-}
-
 struct LibUsers {
 mut:
 	count u8
@@ -644,8 +628,6 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 	n := env.files.len
 	has_plan := !isnil(scc_plan) && scc_plan.file_count == n && scc_plan.scc_count > 0
 	mut weights := []u64{len: n}
-	mut imports := [][]int{len: n}
-	mut importers := [][]int{len: n}
 	mut open_imports := []int{len: n}
 	mut taken := []bool{len: n}
 	mut in_order := []int{len: n}
@@ -666,60 +648,172 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 		}
 	}
 
-	for i, sf in env.files {
-		if skipped[i] {
-			continue
+	// Fast top-down check for large SCC-planned queues (>=2000 active files): avoid
+	// allocating/populating per-file imports[][] and importers[][] adjacency lists that
+	// top-down SCC scheduling immediately discards.
+	mut skip_graph := false
+	mut heavy_count := 0
+	if has_plan && active_indices.len >= 2000 {
+		mut base_heavy := 0
+		mut base_left := u64(0)
+		for i in active_indices {
+			sf := env.files[i]
+			tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
+			mut w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(tlen / 8 + 1) }
+			mut has_heavy_imp := false
+			if !sf.is_declaration_file {
+				for imp_node in sf.imports {
+					mod_spec := if sf.kind(imp_node) == .string_literal {
+						sf.tree.literal_text(imp_node)
+					} else {
+						ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+						if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
+					}
+					if mod_spec != '' && is_heavy_generic_import(mod_spec) {
+						has_heavy_imp = true
+						break
+					}
+				}
+				if has_heavy_imp {
+					is_heavy[i] = true
+					base_heavy++
+					w += u64(16000)
+				} else if sf.file_name.ends_with('.test.ts') || sf.file_name.ends_with('.test.tsx')
+					|| sf.file_name.ends_with('.spec.ts') || sf.file_name.ends_with('.spec.tsx') {
+					w += u64(1200)
+				}
+				if worker_count >= 6
+					&& (sf.file_name.ends_with('.tsx') || sf.file_name.ends_with('.jsx')) {
+					w += u64(sf.node_count >> 2) + u64(400)
+				}
+			}
+			weights[i] = w
+			base_left += w
 		}
-		active_remaining++
-		tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
-		mut w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(tlen / 8 + 1) }
-		mut has_heavy_imp := false
-
-		for imp_node in sf.imports {
-			mod_spec := if sf.kind(imp_node) == .string_literal {
-				sf.tree.literal_text(imp_node)
+		if force_top_down || base_heavy * 16 < active_indices.len {
+			mut one_hop := []int{}
+			if base_heavy > 0 {
+				for i in active_indices {
+					if is_heavy[i] {
+						continue
+					}
+					sf := env.files[i]
+					if sf.is_declaration_file {
+						continue
+					}
+					for imp_node in sf.imports {
+						mod_spec := if sf.kind(imp_node) == .string_literal {
+							sf.tree.literal_text(imp_node)
+						} else {
+							ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+							if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
+						}
+						if mod_spec == '' {
+							continue
+						}
+						target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
+						t_idx := env.file_index(target_fid)
+						if t_idx >= 0 && t_idx != i && is_heavy[t_idx] {
+							one_hop << i
+							break
+						}
+					}
+				}
+				for idx in one_hop {
+					is_heavy[idx] = true
+					weights[idx] += u64(4000)
+					base_left += u64(4000)
+				}
+			}
+			total_heavy := base_heavy + one_hop.len
+			unsafe {
+				one_hop.free()
+			}
+			if force_top_down || total_heavy * 16 < active_indices.len {
+				skip_graph = true
+				active_remaining = active_indices.len
+				left = base_left
+				heavy_count = total_heavy
 			} else {
-				ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
-				if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
-			}
-			if mod_spec != '' {
-				if !sf.is_declaration_file && !has_heavy_imp && is_heavy_generic_import(mod_spec) {
-					has_heavy_imp = true
-				}
-				target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
-				t_idx := env.file_index(target_fid)
-				if t_idx >= 0 && t_idx != i && !skipped[t_idx]
-					&& !queue_has_int(imports[i], t_idx) {
-					imports[i] << t_idx
-					importers[t_idx] << i
+				// Threshold crossed after 1-hop propagation; rebuild full graph cleanly below.
+				for i in 0 .. n {
+					weights[i] = 0
+					is_heavy[i] = false
 				}
 			}
-		}
-		if !sf.is_declaration_file {
-			if has_heavy_imp {
-				is_heavy[i] = true
-				w += u64(16000)
-			} else if sf.file_name.ends_with('.test.ts') || sf.file_name.ends_with('.test.tsx')
-				|| sf.file_name.ends_with('.spec.ts') || sf.file_name.ends_with('.spec.tsx') {
-				w += u64(1200)
-			}
-			if worker_count >= 6
-				&& (sf.file_name.ends_with('.tsx') || sf.file_name.ends_with('.jsx')) {
-				w += u64(sf.node_count >> 2) + u64(400)
+		} else {
+			for i in 0 .. n {
+				weights[i] = 0
+				is_heavy[i] = false
 			}
 		}
-		weights[i] = w
-		left += w
-		open_imports[i] = imports[i].len
 	}
-	for i in 0 .. n {
-		if is_heavy[i] {
-			for imp_idx in importers[i] {
-				if !is_heavy[imp_idx] && !skipped[imp_idx]
-					&& !env.files[imp_idx].is_declaration_file {
-					is_heavy[imp_idx] = true
-					weights[imp_idx] += u64(4000)
-					left += u64(4000)
+
+	mut imports := if skip_graph { [][]int{} } else { [][]int{len: n} }
+	mut importers := if skip_graph { [][]int{} } else { [][]int{len: n} }
+	if !skip_graph {
+		mut seen_imp_stamp := []int{len: n}
+		for i, sf in env.files {
+			if skipped[i] {
+				continue
+			}
+			active_remaining++
+			tlen := if sf.text.len > 0 { sf.text.len } else { int(sf.text_len_cached) }
+			mut w := if sf.node_count > 0 { u64(sf.node_count) } else { u64(tlen / 8 + 1) }
+			mut has_heavy_imp := false
+			stamp := i + 1
+
+			for imp_node in sf.imports {
+				mod_spec := if sf.kind(imp_node) == .string_literal {
+					sf.tree.literal_text(imp_node)
+				} else {
+					ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+					if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
+				}
+				if mod_spec != '' {
+					if !sf.is_declaration_file && !has_heavy_imp
+						&& is_heavy_generic_import(mod_spec) {
+						has_heavy_imp = true
+					}
+					target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
+					t_idx := env.file_index(target_fid)
+					if t_idx >= 0 && t_idx != i && !skipped[t_idx]
+						&& seen_imp_stamp[t_idx] != stamp {
+						seen_imp_stamp[t_idx] = stamp
+						imports[i] << t_idx
+						importers[t_idx] << i
+					}
+				}
+			}
+			if !sf.is_declaration_file {
+				if has_heavy_imp {
+					is_heavy[i] = true
+					w += u64(16000)
+				} else if sf.file_name.ends_with('.test.ts') || sf.file_name.ends_with('.test.tsx')
+					|| sf.file_name.ends_with('.spec.ts') || sf.file_name.ends_with('.spec.tsx') {
+					w += u64(1200)
+				}
+				if worker_count >= 6
+					&& (sf.file_name.ends_with('.tsx') || sf.file_name.ends_with('.jsx')) {
+					w += u64(sf.node_count >> 2) + u64(400)
+				}
+			}
+			weights[i] = w
+			left += w
+			open_imports[i] = imports[i].len
+		}
+		unsafe {
+			seen_imp_stamp.free()
+		}
+		for i in 0 .. n {
+			if is_heavy[i] {
+				for imp_idx in importers[i] {
+					if !is_heavy[imp_idx] && !skipped[imp_idx]
+						&& !env.files[imp_idx].is_declaration_file {
+						is_heavy[imp_idx] = true
+						weights[imp_idx] += u64(4000)
+						left += u64(4000)
+					}
 				}
 			}
 		}
@@ -798,8 +892,7 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 	// - High heavy-generic ratio (>=25%): bottom-up post-order DFS with immediate-release
 	//   priority keeps dependency exports cached before importers while freeing finished
 	//   subtrees promptly.
-	mut heavy_count := 0
-	if has_plan {
+	if has_plan && !skip_graph {
 		for idx in active_indices {
 			if is_heavy[idx] {
 				heavy_count++
@@ -810,8 +903,8 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 	// where AST/BoundFile memory dominates Peak RSS (e.g. vscode). Smaller or tightly-typed repos
 	// (e.g. excalidraw, t3-server, t3-web) use bottom-up DFS + immediate-release priority to preserve
 	// dependency export memoization and avoid recursive top-down member-resolution blowups.
-	use_top_down := has_plan && ((force_top_down && active_remaining > 0)
-		|| (active_remaining >= 2000 && heavy_count * 16 < active_remaining))
+	use_top_down := skip_graph || (has_plan && ((force_top_down && active_remaining > 0)
+		|| (active_remaining >= 2000 && heavy_count * 16 < active_remaining)))
 	use_bu_rel := has_plan && active_remaining > 0 && !use_top_down
 
 	if !use_top_down {
@@ -971,12 +1064,14 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 	}
 
 	unsafe {
-		for i in 0 .. n {
-			imports[i].free()
-			importers[i].free()
+		if !skip_graph {
+			for i in 0 .. n {
+				imports[i].free()
+				importers[i].free()
+			}
+			imports.free()
+			importers.free()
 		}
-		imports.free()
-		importers.free()
 		skipped.free()
 		is_heavy.free()
 	}
@@ -1724,7 +1819,7 @@ pub fn (mut t FilePartTracker) park_or_exit(last_seq u64, cancel &mem.CancelToke
 		if !isnil(cancel) {
 			mut ts := C.timespec{}
 			C.clock_gettime(C.CLOCK_REALTIME, &ts)
-			add_ns := ts.tv_nsec + 500_000
+			add_ns := ts.tv_nsec + 5_000_000
 			if add_ns >= 1_000_000_000 {
 				ts.tv_sec += add_ns / 1_000_000_000
 				ts.tv_nsec = add_ns % 1_000_000_000
@@ -3539,17 +3634,25 @@ mut:
 
 struct SccPlanRegistry {
 mut:
-	mu      C.pthread_mutex_t
-	count   u64
-	entries &SccPlanRegEntry = unsafe { nil }
-	cap     int
+	mu         C.pthread_mutex_t
+	count      u64
+	entries    &SccPlanRegEntry = unsafe { nil }
+	gc_entries []SccPlanRegEntry
+	cap        int
 }
 
 fn new_scc_plan_registry() &SccPlanRegistry {
 	init_cap := 64
 	mut r := &SccPlanRegistry{
-		entries: mem.alloc_noscan_array[SccPlanRegEntry](init_cap)
-		cap:     init_cap
+		cap: init_cap
+	}
+	$if gcboehm ? {
+		// Keep entries GC-scanned under Boehm so stored `plan` pointers remain rooted.
+		r.gc_entries = []SccPlanRegEntry{len: init_cap, init: SccPlanRegEntry{
+			plan: unsafe { nil }
+		}}
+	} $else {
+		r.entries = mem.alloc_noscan_array[SccPlanRegEntry](init_cap)
 	}
 	unsafe {
 		C.pthread_mutex_init(&r.mu, nil)
@@ -3575,39 +3678,74 @@ pub fn register_scc_release_plan(env &ProgramEnv, plan &SccReleasePlan) {
 	key := u64(voidptr(env))
 	mut reg := unsafe { g_scc_plan_registry }
 	unsafe { C.pthread_mutex_lock(&reg.mu) }
-	for i in 0 .. reg.cap {
-		if unsafe { reg.entries[i].env_key == key } {
-			unsafe {
-				reg.entries[i].plan = voidptr(plan)
+	$if gcboehm ? {
+		for i in 0 .. reg.gc_entries.len {
+			if reg.gc_entries[i].env_key == key {
+				reg.gc_entries[i].plan = voidptr(plan)
+				unsafe { C.pthread_mutex_unlock(&reg.mu) }
+				return
 			}
-			unsafe { C.pthread_mutex_unlock(&reg.mu) }
-			return
 		}
-	}
-	for i in 0 .. reg.cap {
-		if unsafe { reg.entries[i].env_key == 0 } {
-			unsafe {
-				reg.entries[i].env_key = key
-				reg.entries[i].plan = voidptr(plan)
+		for i in 0 .. reg.gc_entries.len {
+			if reg.gc_entries[i].env_key == 0 {
+				reg.gc_entries[i].env_key = key
+				reg.gc_entries[i].plan = voidptr(plan)
+				mem.atomic_add_acq_rel_u64(&reg.count, 1)
+				unsafe { C.pthread_mutex_unlock(&reg.mu) }
+				return
 			}
-			mem.atomic_add_acq_rel_u64(&reg.count, 1)
-			unsafe { C.pthread_mutex_unlock(&reg.mu) }
-			return
 		}
-	}
-	old_cap := reg.cap
-	new_cap := old_cap * 2
-	mut next_entries := mem.alloc_noscan_array[SccPlanRegEntry](new_cap)
-	unsafe {
-		C.memcpy(next_entries, reg.entries, u64(old_cap) * sizeof(SccPlanRegEntry))
-		mem.free_noscan(reg.entries)
-		reg.entries = next_entries
+		old_cap := reg.gc_entries.len
+		new_cap := old_cap * 2
+		mut next_entries := []SccPlanRegEntry{len: new_cap, init: SccPlanRegEntry{
+			plan: unsafe { nil }
+		}}
+		for i in 0 .. old_cap {
+			next_entries[i] = reg.gc_entries[i]
+		}
+		next_entries[old_cap] = SccPlanRegEntry{
+			env_key: key
+			plan:    voidptr(plan)
+		}
+		reg.gc_entries = next_entries
 		reg.cap = new_cap
-		reg.entries[old_cap].env_key = key
-		reg.entries[old_cap].plan = voidptr(plan)
+		mem.atomic_add_acq_rel_u64(&reg.count, 1)
+		unsafe { C.pthread_mutex_unlock(&reg.mu) }
+	} $else {
+		for i in 0 .. reg.cap {
+			if unsafe { reg.entries[i].env_key == key } {
+				unsafe {
+					reg.entries[i].plan = voidptr(plan)
+				}
+				unsafe { C.pthread_mutex_unlock(&reg.mu) }
+				return
+			}
+		}
+		for i in 0 .. reg.cap {
+			if unsafe { reg.entries[i].env_key == 0 } {
+				unsafe {
+					reg.entries[i].env_key = key
+					reg.entries[i].plan = voidptr(plan)
+				}
+				mem.atomic_add_acq_rel_u64(&reg.count, 1)
+				unsafe { C.pthread_mutex_unlock(&reg.mu) }
+				return
+			}
+		}
+		old_cap := reg.cap
+		new_cap := old_cap * 2
+		mut next_entries := mem.alloc_noscan_array[SccPlanRegEntry](new_cap)
+		unsafe {
+			C.memcpy(next_entries, reg.entries, u64(old_cap) * sizeof(SccPlanRegEntry))
+			mem.free_noscan(reg.entries)
+			reg.entries = next_entries
+			reg.cap = new_cap
+			reg.entries[old_cap].env_key = key
+			reg.entries[old_cap].plan = voidptr(plan)
+		}
+		mem.atomic_add_acq_rel_u64(&reg.count, 1)
+		unsafe { C.pthread_mutex_unlock(&reg.mu) }
 	}
-	mem.atomic_add_acq_rel_u64(&reg.count, 1)
-	unsafe { C.pthread_mutex_unlock(&reg.mu) }
 }
 
 fn take_scc_release_plan(env &ProgramEnv) ?&SccReleasePlan {
@@ -3617,19 +3755,35 @@ fn take_scc_release_plan(env &ProgramEnv) ?&SccReleasePlan {
 	key := u64(voidptr(env))
 	mut reg := unsafe { g_scc_plan_registry }
 	unsafe { C.pthread_mutex_lock(&reg.mu) }
-	for i in 0 .. reg.cap {
-		if unsafe { reg.entries[i].env_key == key } {
-			ptr := unsafe { reg.entries[i].plan }
-			unsafe {
-				reg.entries[i].env_key = 0
-				reg.entries[i].plan = nil
+	$if gcboehm ? {
+		for i in 0 .. reg.gc_entries.len {
+			if reg.gc_entries[i].env_key == key {
+				ptr := reg.gc_entries[i].plan
+				reg.gc_entries[i].env_key = 0
+				reg.gc_entries[i].plan = unsafe { nil }
+				mem.atomic_sub_acq_rel_u64(&reg.count, 1)
+				unsafe { C.pthread_mutex_unlock(&reg.mu) }
+				if isnil(ptr) {
+					return none
+				}
+				return unsafe { &SccReleasePlan(ptr) }
 			}
-			mem.atomic_sub_acq_rel_u64(&reg.count, 1)
-			unsafe { C.pthread_mutex_unlock(&reg.mu) }
-			if isnil(ptr) {
-				return none
+		}
+	} $else {
+		for i in 0 .. reg.cap {
+			if unsafe { reg.entries[i].env_key == key } {
+				ptr := unsafe { reg.entries[i].plan }
+				unsafe {
+					reg.entries[i].env_key = 0
+					reg.entries[i].plan = nil
+				}
+				mem.atomic_sub_acq_rel_u64(&reg.count, 1)
+				unsafe { C.pthread_mutex_unlock(&reg.mu) }
+				if isnil(ptr) {
+					return none
+				}
+				return unsafe { &SccReleasePlan(ptr) }
 			}
-			return unsafe { &SccReleasePlan(ptr) }
 		}
 	}
 	unsafe { C.pthread_mutex_unlock(&reg.mu) }
