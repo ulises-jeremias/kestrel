@@ -67,7 +67,8 @@ fn test_w62_relation_cache_sizing_and_l1_promotion() {
 	rc_small.free()
 
 	mut rc_other := checker.new_relation_cache_sized(true, 512)
-	assert rc_other.shared_map.alloc_bytes() == u64(16384) * 16
+	assert isnil(rc_other.shared_map)
+	assert rc_other.overflow_map.alloc_bytes() == u64(65536) * 16
 	rc_other.init_l1(2048)
 	assert rc_other.l1_mask == u64(8191)
 	rc_other.set(mem.TypeId(10), mem.TypeId(20), .true_)

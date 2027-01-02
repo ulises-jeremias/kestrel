@@ -3123,7 +3123,8 @@ mut:
 }
 
 const cond_work_places = 16384
-const cond_work_words = 2048
+const cond_work_priv_slots = 16384
+const cond_work_priv_mask = u64(cond_work_priv_slots - 1)
 const cond_work_shards = 16
 const cond_work_max_workers = 64
 const cond_work_fact_mask = (u64(1) << 40) - 1
@@ -3142,7 +3143,7 @@ mut:
 pub struct CondWorkTable {
 mut:
 	places      &u64           = unsafe { nil }
-	priv        &u64           = unsafe { nil }
+	priv_exact  &u64           = unsafe { nil }
 	shards      &CondWorkShard = unsafe { nil }
 	worker_wait [64]u64
 }
@@ -3173,11 +3174,11 @@ fn cond_work_fetch_or_u64(ptr &u64, bits u64) u64 {
 
 pub fn new_cond_work_table() &CondWorkTable {
 	mut places := mem.alloc_noscan_array[u64](cond_work_places)
-	mut priv := mem.alloc_noscan_array[u64](cond_work_words)
+	mut priv_exact := mem.alloc_noscan_array[u64](cond_work_priv_slots)
 	mut shards := mem.alloc_noscan_array[CondWorkShard](cond_work_shards)
 	unsafe {
 		C.memset(places, 0, u64(cond_work_places) * sizeof(u64))
-		C.memset(priv, 0, u64(cond_work_words) * sizeof(u64))
+		C.memset(priv_exact, 0, u64(cond_work_priv_slots) * sizeof(u64))
 		C.memset(shards, 0, u64(cond_work_shards) * sizeof(CondWorkShard))
 		for i in 0 .. cond_work_shards {
 			C.pthread_mutex_init(&shards[i].mu, nil)
@@ -3185,9 +3186,9 @@ pub fn new_cond_work_table() &CondWorkTable {
 		}
 	}
 	return &CondWorkTable{
-		places: places
-		priv:   priv
-		shards: shards
+		places:     places
+		priv_exact: priv_exact
+		shards:     shards
 	}
 }
 
@@ -3208,10 +3209,10 @@ pub fn (mut t CondWorkTable) free() {
 			t.places = nil
 		}
 	}
-	if !isnil(t.priv) {
+	if !isnil(t.priv_exact) {
 		unsafe {
-			mem.free_noscan(t.priv)
-			t.priv = nil
+			mem.free_noscan(t.priv_exact)
+			t.priv_exact = nil
 		}
 	}
 }
@@ -3222,16 +3223,18 @@ fn cond_work_slot_idx(fact u64) u64 {
 }
 
 @[inline]
+fn cond_work_priv_idx(fact u64) u64 {
+	return ((fact * u64(0x9e3779b97f4a7c15)) >> 40) & cond_work_priv_mask
+}
+
+@[inline]
 fn (t &CondWorkTable) place_ptr_slot(slot_idx u64) &u64 {
 	return unsafe { t.places + slot_idx }
 }
 
 @[inline]
 fn (t &CondWorkTable) is_private(fact u64) bool {
-	h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
-	widx := (h >> 6) & u64(cond_work_words - 1)
-	bit := u64(1) << (h & 63)
-	return (mem.atomic_load_acq_u64(unsafe { t.priv + widx }) & bit) != 0
+	return mem.atomic_load_acq_u64(unsafe { t.priv_exact + cond_work_priv_idx(fact) }) == fact
 }
 
 @[direct_array_access]
@@ -3338,10 +3341,7 @@ pub fn (mut t CondWorkTable) end(fact u64, is_private bool) {
 		return
 	}
 	if is_private {
-		h := (fact * u64(0x9e3779b97f4a7c15)) >> 40
-		widx := (h >> 6) & u64(cond_work_words - 1)
-		bit := u64(1) << (h & 63)
-		cond_work_fetch_or_u64(unsafe { t.priv + widx }, bit)
+		mem.atomic_store_rel_u64(unsafe { t.priv_exact + cond_work_priv_idx(fact) }, fact)
 	}
 	slot_idx := cond_work_slot_idx(fact)
 	prev := cond_work_swap_u64(t.place_ptr_slot(slot_idx), 0)

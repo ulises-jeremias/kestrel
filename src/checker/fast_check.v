@@ -5691,7 +5691,12 @@ fn emit_mem_trace_slab_and_caches(store &TypeStore, rels [5]RelationCache, share
 	fast_caches_bytes := store.shared_single_tr_cache.alloc_bytes() + store.shared_pair_tr_cache.alloc_bytes() + store.shared_members_cache_bytes() + store.shared_inst_cache.alloc_bytes() + store.shared_sig_inst_cache.alloc_bytes() + store.fast_pair_union_cache_bytes() + store.fast_pair_isect_cache_bytes() + store.fast_simple_mapper.alloc_bytes() + store.fast_merged_mapper.alloc_bytes() + store.fast_array_mapper.alloc_bytes() + store.shared_resolved_sym_cache.alloc_bytes() + store.shared_dts_node_types_bytes()
 	mut rel_bytes := u64(0)
 	for ri in 0 .. 5 {
-		rel_bytes += rels[ri].shared_map.alloc_bytes()
+		if !isnil(rels[ri].shared_map) {
+			rel_bytes += rels[ri].shared_map.alloc_bytes()
+		}
+		if !isnil(rels[ri].overflow_map) {
+			rel_bytes += rels[ri].overflow_map.alloc_bytes()
+		}
 	}
 	eprintln('  fast_pair_caches_MB=${f64(fast_caches_bytes) / 1048576.0:.2f} (inst=${store.shared_inst_cache.count()} sig_inst=${store.shared_sig_inst_cache.count()} rsym=${store.shared_resolved_sym_cache.count()} dts=${store.shared_dts_node_types_count()}) rel_caches_MB=${f64(rel_bytes) / 1048576.0:.2f}')
 	eprintln('  shared_sets: type_ref=${store.shared_type_ref_set.count()} members=${store.shared_members_set.count()} union=${store.shared_union_set.count()} isect=${store.shared_intersection_set.count()} tuple=${store.shared_tuple_set.count()} alias=${store.shared_alias_inst_set.count()} mapped=${store.shared_mapped_set.count()} cond=${store.shared_cond_set.count()}')
