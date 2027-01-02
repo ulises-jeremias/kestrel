@@ -8287,6 +8287,7 @@ fn (mut c Checker) resolve_intersection_members_slow(ty mem.TypeId, d &TypeData)
 	mut props := []PropertyInfo{}
 	mut prop_idx := mem.FlatMapU64[u32]{}
 	mut use_prop_map := false
+	mut prop_bloom := [4]u64{}
 	mut calls := []mem.SignatureId{}
 	mut ctors := []mem.SignatureId{}
 	mut indices := []IndexInfo{}
@@ -8310,46 +8311,77 @@ fn (mut c Checker) resolve_intersection_members_slow(ty mem.TypeId, d &TypeData)
 				}
 			}
 		}
-		if !use_prop_map && props.len + int(m_rm.props_len) >= 24 {
-			use_prop_map = true
-			prop_idx = mem.new_flat_map_u64[u32]((props.len + int(m_rm.props_len)) * 2)
-			for idx, ep in props {
-				prop_idx.set(u64(ep.name_atom), u32(idx))
-			}
-		} else if props.len == 0 && m_rm.props_len > 0 {
-			unsafe {
-				props.free()
-			}
-			props = []PropertyInfo{cap: int(m_rm.props_len)}
-		}
-		for i in 0 .. m_rm.props_len {
-			mut p := *c.store.props.get(m_rm.props_start + i)
-			if m_this_mapper != nil_mapper_id {
-				pt := c.instantiate_type(p.prop_type, m_this_mapper)
-				p_wt := c.store.prop_write_type(p)
-				wt := if p_wt == p.prop_type {
-					pt
-				} else {
-					c.instantiate_type(p_wt, m_this_mapper)
-				}
-				p = c.store.with_prop_types(p, pt, wt)
-			}
-			if use_prop_map {
-				if existing_i := prop_idx.get(u64(p.name_atom)) {
-					ei := int(existing_i)
-					if props[ei].prop_type != p.prop_type {
-						it := c.get_intersection_type_2(props[ei].prop_type,
-							p.prop_type)
-						props[ei] = c.store.with_prop_types(props[ei], it, it)
+		if m_rm.props_len > 0 {
+			is_last_m := mi + 1 == d.scalar1
+			if props.len == 0 {
+				// ResolvedMembers already deduplicates property names within a single constituent.
+				props = []PropertyInfo{cap: int(m_rm.props_len)}
+				for i in 0 .. m_rm.props_len {
+					mut p := *c.store.props.get(m_rm.props_start + i)
+					if m_this_mapper != nil_mapper_id {
+						pt := c.instantiate_type(p.prop_type, m_this_mapper)
+						p_wt := c.store.prop_write_type(p)
+						wt := if p_wt == p.prop_type {
+							pt
+						} else {
+							c.instantiate_type(p_wt, m_this_mapper)
+						}
+						p = c.store.with_prop_types(p, pt, wt)
 					}
-					props[ei].set_optional(props[ei].is_optional()
-						&& p.is_optional())
-				} else {
-					prop_idx.set(u64(p.name_atom), u32(props.len))
+					if !is_last_m {
+						pa := u32(p.name_atom)
+						prop_bloom[(pa >> 6) & 3] |= u64(1) << (pa & 63)
+					}
 					props << p
 				}
 			} else {
-				c.merge_intersection_property(mut props, p)
+				if !use_prop_map && props.len + int(m_rm.props_len) >= 24
+					&& (!is_last_m
+						|| (m_rm.props_len > 1 && props.len * int(m_rm.props_len) > 256)) {
+					use_prop_map = true
+					prop_idx = mem.new_flat_map_u64[u32]((props.len + int(m_rm.props_len)) * 2)
+					for idx, ep in props {
+						prop_idx.set(u64(ep.name_atom), u32(idx))
+					}
+				}
+				for i in 0 .. m_rm.props_len {
+					mut p := *c.store.props.get(m_rm.props_start + i)
+					if m_this_mapper != nil_mapper_id {
+						pt := c.instantiate_type(p.prop_type, m_this_mapper)
+						p_wt := c.store.prop_write_type(p)
+						wt := if p_wt == p.prop_type {
+							pt
+						} else {
+							c.instantiate_type(p_wt, m_this_mapper)
+						}
+						p = c.store.with_prop_types(p, pt, wt)
+					}
+					if use_prop_map {
+						if existing_i := prop_idx.get(u64(p.name_atom)) {
+							ei := int(existing_i)
+							if props[ei].prop_type != p.prop_type {
+								it := c.get_intersection_type_2(props[ei].prop_type,
+									p.prop_type)
+								props[ei] = c.store.with_prop_types(props[ei], it, it)
+							}
+							props[ei].set_optional(props[ei].is_optional()
+								&& p.is_optional())
+						} else {
+							prop_idx.set(u64(p.name_atom), u32(props.len))
+							props << p
+						}
+					} else {
+						pa := u32(p.name_atom)
+						bw := (pa >> 6) & 3
+						bb := u64(1) << (pa & 63)
+						if (prop_bloom[bw] & bb) == 0 {
+							prop_bloom[bw] |= bb
+							props << p
+						} else {
+							c.merge_intersection_property(mut props, p)
+						}
+					}
+				}
 			}
 		}
 		if calls.len == 0 && m_rm.call_sigs_len > 0 {
@@ -13407,6 +13439,7 @@ fn (mut c Checker) get_property_of_union_ex(ty mem.TypeId, d_head &TypeData, ato
 fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeData, atom mem.AtomId, this_target mem.TypeId, depth int) ?PropertyInfo {
 	eff_this_target := if this_target != mem.nil_type_id { this_target } else { ty }
 	use_lazy_cache := this_target == mem.nil_type_id || this_target == ty
+	can_sh_cache := use_lazy_cache && c.in_progress_props.len == 0 && c.resolving_tr_props_len == 0
 	cache_key := (u64(u32(ty)) << 32) | u64(atom)
 	if use_lazy_cache {
 		if cached := c.lazy_prop_map.get(cache_key) {
@@ -13415,10 +13448,22 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 			}
 			return c.lazy_prop_from_cache_entry(atom, cached)
 		}
+		// Reuse TypeStore's concurrent `(TypeId, AtomId, bool)` cache for `scalar1 >= 3`
+		// intersections; TypeIds are globally disjoint across unions and intersections.
+		if can_sh_cache && c.store.shared && d_head.scalar1 >= 3 {
+			if sp := c.store.get_union_property_cached(ty, atom, false) {
+				c.lazy_props << sp
+				c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+				return sp
+			}
+		}
 	}
 	if c.resolving_lazy_props.contains(cache_key) {
 		return none
 	}
+	seq0 := c.rules.cycle_seq
+	lim0 := c.rules.limit_seq
+	dseq0 := c.def_cycle_seq
 	c.resolving_lazy_props.set(cache_key, 1)
 	n_i := int(d_head.scalar1)
 	mut found_any := false
@@ -13427,8 +13472,8 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 	mut s_wt := [8]mem.TypeId{}
 	mut pt_cnt := 0
 	mut wt_cnt := 0
-	mut h_pt := if n_i > 8 { []mem.TypeId{cap: n_i} } else { empty_view[mem.TypeId]() }
-	mut h_wt := if n_i > 8 { []mem.TypeId{cap: n_i} } else { empty_view[mem.TypeId]() }
+	mut h_pt := empty_view[mem.TypeId]()
+	mut h_wt := empty_view[mem.TypeId]()
 	mut min_read_vis := u8(255)
 	mut best_vis_mp := PropertyInfo{}
 	for i in 0 .. d_head.scalar1 {
@@ -13449,46 +13494,61 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 				found_any = true
 				res_p = mp
 			} else {
-				if n_i <= 8 {
-					if pt_cnt == 0 {
+				mp_wt := c.store.prop_write_type(mp)
+				if pt_cnt == 0 {
+					res_wt := c.store.prop_write_type(res_p)
+					if mp.prop_type != res_p.prop_type || mp_wt != res_wt {
 						s_pt[0] = res_p.prop_type
 						pt_cnt = 1
-						s_wt[0] = c.store.prop_write_type(res_p)
+						s_wt[0] = res_wt
 						wt_cnt = 1
 					}
-					mut seen_p := false
-					for pi in 0 .. pt_cnt {
-						if s_pt[pi] == mp.prop_type {
-							seen_p = true
-							break
-						}
-					}
-					if !seen_p {
-						s_pt[pt_cnt] = mp.prop_type
-						pt_cnt++
-					}
-					mp_wt := c.store.prop_write_type(mp)
-					mut seen_w := false
-					for wi in 0 .. wt_cnt {
-						if s_wt[wi] == mp_wt {
-							seen_w = true
-							break
-						}
-					}
-					if !seen_w {
-						s_wt[wt_cnt] = mp_wt
-						wt_cnt++
-					}
-				} else {
+				}
+				if pt_cnt > 0 {
 					if h_pt.len == 0 {
-						h_pt << res_p.prop_type
-						h_wt << c.store.prop_write_type(res_p)
-					}
-					if !arr_contains_type_id(h_pt, mp.prop_type) {
+						mut seen_p := false
+						for pi in 0 .. pt_cnt {
+							if s_pt[pi] == mp.prop_type {
+								seen_p = true
+								break
+							}
+						}
+						if !seen_p {
+							if pt_cnt < 8 {
+								s_pt[pt_cnt] = mp.prop_type
+								pt_cnt++
+							} else {
+								h_pt = []mem.TypeId{cap: n_i}
+								for pi in 0 .. 8 {
+									h_pt << s_pt[pi]
+								}
+								h_pt << mp.prop_type
+							}
+						}
+					} else if !arr_contains_type_id(h_pt, mp.prop_type) {
 						h_pt << mp.prop_type
 					}
-					mp_wt := c.store.prop_write_type(mp)
-					if !arr_contains_type_id(h_wt, mp_wt) {
+					if h_wt.len == 0 {
+						mut seen_w := false
+						for wi in 0 .. wt_cnt {
+							if s_wt[wi] == mp_wt {
+								seen_w = true
+								break
+							}
+						}
+						if !seen_w {
+							if wt_cnt < 8 {
+								s_wt[wt_cnt] = mp_wt
+								wt_cnt++
+							} else {
+								h_wt = []mem.TypeId{cap: n_i}
+								for wi in 0 .. 8 {
+									h_wt << s_wt[wi]
+								}
+								h_wt << mp_wt
+							}
+						}
+					} else if !arr_contains_type_id(h_wt, mp_wt) {
 						h_wt << mp_wt
 					}
 				}
@@ -13499,22 +13559,20 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 	}
 	c.resolving_lazy_props.delete(cache_key)
 	if found_any {
-		if n_i <= 8 {
-			if pt_cnt > 1 {
-				pt_u := c.get_intersection_type(ptr_view(unsafe { &s_pt[0] }, pt_cnt))
-				wt_u := if wt_cnt == 1 {
-					s_wt[0]
-				} else {
-					c.get_intersection_type(ptr_view(unsafe { &s_wt[0] }, wt_cnt))
-				}
-				res_p = c.store.with_prop_types(res_p, pt_u, wt_u)
-			}
-		} else if h_pt.len > 1 {
-			pt_u := c.get_intersection_type(h_pt)
-			wt_u := if h_wt.len == 1 {
-				h_wt[0]
+		if h_pt.len > 0 || pt_cnt > 1 || h_wt.len > 0 || wt_cnt > 1 {
+			pt_u := if h_pt.len > 0 {
+				c.get_intersection_type(h_pt)
+			} else if pt_cnt == 1 {
+				s_pt[0]
 			} else {
+				c.get_intersection_type(ptr_view(unsafe { &s_pt[0] }, pt_cnt))
+			}
+			wt_u := if h_wt.len > 0 {
 				c.get_intersection_type(h_wt)
+			} else if wt_cnt == 1 {
+				s_wt[0]
+			} else {
+				c.get_intersection_type(ptr_view(unsafe { &s_wt[0] }, wt_cnt))
 			}
 			res_p = c.store.with_prop_types(res_p, pt_u, wt_u)
 		}
@@ -13532,21 +13590,37 @@ fn (mut c Checker) get_property_of_intersection_ex(ty mem.TypeId, d_head &TypeDa
 				res_p.set_protected(min_read_vis == 1)
 			}
 		}
-		if n_i > 8 {
+		if h_pt.len > 0 {
 			unsafe {
 				h_pt.free()
+			}
+		}
+		if h_wt.len > 0 {
+			unsafe {
 				h_wt.free()
 			}
 		}
 		if use_lazy_cache {
-			c.lazy_props << res_p
+			pub_p := if can_sh_cache && c.store.shared && d_head.scalar1 >= 3
+				&& c.resolving_members.count() == 0 && c.rules.cycle_seq == seq0
+				&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 {
+				c.store.set_union_property_cached(ty, atom, false, res_p)
+			} else {
+				res_p
+			}
+			c.lazy_props << pub_p
 			c.lazy_prop_map.set(cache_key, u32(c.lazy_props.len))
+			return pub_p
 		}
 		return res_p
 	}
-	if n_i > 8 {
+	if h_pt.len > 0 {
 		unsafe {
 			h_pt.free()
+		}
+	}
+	if h_wt.len > 0 {
+		unsafe {
 			h_wt.free()
 		}
 	}
