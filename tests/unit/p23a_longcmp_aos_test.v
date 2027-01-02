@@ -247,6 +247,35 @@ fn test_p23a_long_cmp_aos_cache_populates_and_is_deterministic() {
 	u_rev := c.get_union_type(rev)
 	assert u_fwd == u_rev
 
+	wc_shallow := unsafe { st.get_worker_cycle_cache(0) }
+	if !isnil(wc_shallow) {
+		for i in 0 .. checker.worker_long_cmp_slots {
+			assert wc_shallow.long_cmp[i] == 0
+		}
+	}
+
+	// Build a wide type_reference pair (> 64 comparison steps before depth == 3).
+	mut deep_args_a := []mem.TypeId{cap: 70}
+	mut deep_args_b := []mem.TypeId{cap: 70}
+	for i in 0 .. 70 {
+		lk := st.get_number_literal_type(f64(i + 10), false)
+		inner_a := st.create_type_reference(pr, [lk, ia])
+		inner_b := st.create_type_reference(pr, [lk, ib])
+		deep_args_a << st.create_type_reference(bx, [inner_a])
+		deep_args_b << st.create_type_reference(bx, [inner_b])
+	}
+	wide := st.alloc_raw_type(checker.TypeData{
+		flags:        checker.tf_object
+		object_flags: checker.of_interface
+		kind:         .interface
+		symbol:       checker.GlobalSymbolId(203)
+	})
+	wa := st.create_type_reference(wide, deep_args_a)
+	wb := st.create_type_reference(wide, deep_args_b)
+	uw_fwd := c.get_union_type([wa, wb])
+	uw_rev := c.get_union_type([wb, wa])
+	assert uw_fwd == uw_rev
+
 	wc := unsafe { st.get_worker_cycle_cache(0) }
 	assert !isnil(wc)
 	mut populated := 0
