@@ -1514,6 +1514,12 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 	collect_incoming := prog.options.composite.is_true() && prog.options.config_file_path != ''
 	need_path_maps := !(prog.options.no_check.is_true() && prog.options.no_emit.is_true()
 		&& !is_inc && isnil(opts.file_cache))
+	if need_path_maps && total_files_n > 0 {
+		prog.file_by_path.reserve(u32(total_files_n))
+	}
+	if (need_path_maps || collect_incoming) && opts.root_names.len > 0 {
+		prog.root_file_ids.reserve(u32(opts.root_names.len))
+	}
 	mut total_lines := 0
 	mut total_idents := i64(0)
 	mut total_syms := 0
@@ -1569,7 +1575,7 @@ fn finalize_program_graph_cold(opts &ProgramOptions, mut prog Program, cur_dir s
 				prog.file_implied_formats[u32(fid)] = r.implied_format
 			}
 			if r.job.is_lib || (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
-				|| sf.file_name.contains('__kestrel_builtin_lib__') {
+				|| (lib_dir_canon == '' && sf.file_name.contains('__kestrel_builtin_lib__')) {
 				prog.default_lib_files[u32(fid)] = true
 				if r.job.is_replaced_lib {
 					prog.replaced_lib_files[u32(fid)] = true
@@ -1713,6 +1719,15 @@ fn (mut prog Program) wire_program_imports_and_leaves_cold(opts &ProgramOptions,
 	mut edge_dsts := if track_leaf_release { []int{cap: n_files * 2} } else { []int{} }
 	mut seen_stamp := if track_leaf_release { []int{len: n_files} } else { []int{} }
 	if need_resolved_imports || collect_incoming || is_inc || track_leaf_release {
+		if need_resolved_imports && n_files > 0 {
+			mut imp_hint := 0
+			for p_idx in *ordered_pool_idxs {
+				imp_hint += parsed_pool.slot_ptr(p_idx).next_refs.len
+			}
+			if imp_hint > 0 {
+				prog.resolved_imports.reserve(u32(imp_hint))
+			}
+		}
 		for f_idx, p_idx in *ordered_pool_idxs {
 			if track_leaf_release && f_idx < n_files {
 				edge_offs[f_idx] = edge_dsts.len
@@ -1824,7 +1839,8 @@ fn (mut prog Program) wire_program_imports_and_leaves_cold(opts &ProgramOptions,
 	}
 }
 
-fn vfs_unsorted_entries_hook(ctx voidptr, path string) fs.AccessibleEntries {
+// vfs_unsorted_entries_hook returns unsorted cached directory entries from a ShardedDirCache context.
+pub fn vfs_unsorted_entries_hook(ctx voidptr, path string) fs.AccessibleEntries {
 	mut dc := unsafe { &ShardedDirCache(ctx) }
 	return dc.get_accessible_entries_unsorted(path)
 }
@@ -2316,7 +2332,7 @@ fn collect_dfs_job_idx(p_idx int, job PendingFileJob, mut parsed_pool ParsedResu
 	}
 	is_lib_entry := r.job.is_lib
 		|| (lib_dir_canon != '' && r.job.canon_path.starts_with(lib_dir_canon))
-		|| r.sf.file_name.contains('__kestrel_builtin_lib__')
+		|| (lib_dir_canon == '' && r.sf.file_name.contains('__kestrel_builtin_lib__'))
 	if is_lib_entry {
 		st.lib_pool_idxs << p_idx
 	} else {

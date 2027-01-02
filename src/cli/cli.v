@@ -201,8 +201,11 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 	if config_file_name != '' {
 		t_cfg0 := time.sys_mono_now()
 		ext_cache := tsmod.new_extended_config_cache()
-		parsed_cfg = tsmod.parse_tsconfig(config_file_name, cached_fs, cur_dir, opts,
-			ext_cache)
+		parsed_cfg = tsmod.parse_tsconfig_ex(config_file_name, cached_fs, cur_dir, opts,
+			ext_cache, tsmod.DirEntriesHook{
+				ctx:          voidptr(sharded_fs)
+				get_unsorted: program.vfs_unsorted_entries_hook
+			})
 		config_time_ns = time.sys_mono_now() - t_cfg0
 		effective_opts = parsed_cfg.compiler_options
 		if !opts.list_files_only.is_unknown() {
