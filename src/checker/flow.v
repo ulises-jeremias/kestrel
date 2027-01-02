@@ -197,59 +197,183 @@ fn (mut c Checker) intern_ident_fallback(node mem.NodeId) mem.AtomId {
 	return c.intern_atom(c.sf.tree.identifier_text(node))
 }
 
+const flow_memo_slots = 2048
+const flow_memo_tags_bytes = 2048
+const flow_memo_set_mask = u64(1023)
+const flow_memo_file_mask = u32(0x000f_ffff)
+const flow_memo_file_limit = u32(0x0010_0000)
+const flow_memo_prop2_bit = u32(0x0010_0000)
+const flow_memo_key_meta_mask = u32(0x001f_ffff)
+const flow_memo_never_bit = u32(0x0020_0000)
+
+// Packed 32-byte cross-walk flow memo slot (2 slots fit in one 64B cache line).
+// Stored after the 2048-byte L1D tag array inside c.flow_state_entries
+// (2048 * 36B = 73,728B >= 2048B + 2048 * 32B = 67,584B) so checker.v stays untouched.
+struct FlowMemoSlot {
+mut:
+	flow_id       u32
+	target_sym    u32
+	declared_type u32
+	initial_type  u32
+	atom0         u32
+	atom1         u32
+	result_type   u32
+	// bits 0..19: file_idx, bit 20: prop_len == 2, bit 21: narrowed_to_never
+	meta u32
+}
+
+@[inline]
+fn flow_memo_tag(mh u64) u8 {
+	t := u8(mh >> 56)
+	return if t == 0 { u8(1) } else { t }
+}
+
+@[inline]
+fn flow_memo_mix(hash u64) u64 {
+	return hash * u64(0x9e3779b97f4a7c15)
+}
+
+pub fn flow_memo_layout_ok_for_test() bool {
+	return sizeof(FlowMemoSlot) == 32 && sizeof(FlowStateCacheEntry) >= 36
+		&& flow_memo_tags_bytes + flow_memo_slots * int(sizeof(FlowMemoSlot)) <= flow_memo_slots * int(sizeof(FlowStateCacheEntry))
+}
+
 @[direct_array_access; noinline]
 fn (c &Checker) lookup_flow_state_memo(hash u64, flow_id mem.FlowId, target_sym GlobalSymbolId, declared_type mem.TypeId, initial_type mem.TypeId, prop_len int, a0 mem.AtomId, a1 mem.AtomId) mem.TypeId {
-	if c.flow_state_entries.len != 2048 {
-		return mem.nil_type_id
+	ty, _ := c.lookup_flow_state_memo_ex(hash, flow_id, target_sym, declared_type, initial_type,
+		prop_len, a0, a1)
+	return ty
+}
+
+@[direct_array_access; noinline]
+fn (c &Checker) lookup_flow_state_memo_ex(hash u64, flow_id mem.FlowId, target_sym GlobalSymbolId, declared_type mem.TypeId, initial_type mem.TypeId, prop_len int, a0 mem.AtomId, a1 mem.AtomId) (mem.TypeId, bool) {
+	if c.flow_state_entries.len != flow_memo_slots || u32(c.file_idx) >= flow_memo_file_limit {
+		return mem.nil_type_id, false
 	}
-	base := int((hash ^ (hash >> 32)) & 1023) << 1
-	arr := unsafe { &FlowStateCacheEntry(c.flow_state_entries.data) }
-	for off in 0 .. 2 {
-		ent := unsafe { &arr[base + off] }
-		if ent.file_idx == c.file_idx && ent.flow_id == flow_id
-			&& ent.target_sym == target_sym && ent.declared_type == declared_type
-			&& ent.initial_type == initial_type && ent.prop_len == prop_len
-			&& ent.atom0 == a0 && ent.atom1 == a1 {
-			return ent.result_type
+	mh := flow_memo_mix(hash)
+	base := int((mh >> 32) & flow_memo_set_mask) << 1
+	qtag := flow_memo_tag(mh)
+	tags := unsafe { &u8(c.flow_state_entries.data) }
+	// Check both 1-byte L1D tags before loading the 64B cache-line-aligned slot pair.
+	t0 := unsafe { tags[base] }
+	t1 := unsafe { tags[base + 1] }
+	if t0 != qtag && t1 != qtag {
+		return mem.nil_type_id, false
+	}
+	slots := unsafe { &FlowMemoSlot(voidptr(&tags[flow_memo_tags_bytes])) }
+	mut want_meta := u32(c.file_idx)
+	if prop_len == 2 {
+		want_meta |= flow_memo_prop2_bit
+	}
+	if t0 == qtag {
+		ent := unsafe { &slots[base] }
+		if ent.flow_id == u32(flow_id) && ent.target_sym == u32(target_sym)
+			&& ent.declared_type == u32(declared_type) && ent.initial_type == u32(initial_type)
+			&& ent.atom0 == u32(a0) && ent.atom1 == u32(a1)
+			&& (ent.meta & flow_memo_key_meta_mask) == want_meta {
+			return mem.TypeId(ent.result_type), (ent.meta & flow_memo_never_bit) != 0
 		}
 	}
-	return mem.nil_type_id
+	if t1 == qtag {
+		ent := unsafe { &slots[base + 1] }
+		if ent.flow_id == u32(flow_id) && ent.target_sym == u32(target_sym)
+			&& ent.declared_type == u32(declared_type) && ent.initial_type == u32(initial_type)
+			&& ent.atom0 == u32(a0) && ent.atom1 == u32(a1)
+			&& (ent.meta & flow_memo_key_meta_mask) == want_meta {
+			return mem.TypeId(ent.result_type), (ent.meta & flow_memo_never_bit) != 0
+		}
+	}
+	return mem.nil_type_id, false
 }
 
 @[direct_array_access; noinline]
 fn (mut c Checker) store_flow_state_entry(flow_id mem.FlowId, hash u64, target_sym GlobalSymbolId, declared_type mem.TypeId, initial_type mem.TypeId, prop_len int, a0 mem.AtomId, a1 mem.AtomId, result_type mem.TypeId) {
-	if c.flow_state_entries.len != 2048 {
-		if c.flow_state_entries.cap < 2048 {
-			c.flow_state_entries = []FlowStateCacheEntry{len: 2048, cap: 2048, init: FlowStateCacheEntry{
-				file_idx: -1
-			}}
+	c.store_flow_state_entry_ex(flow_id, hash, target_sym, declared_type, initial_type,
+		prop_len, a0, a1, result_type, false)
+}
+
+@[direct_array_access; noinline]
+fn (mut c Checker) store_flow_state_entry_ex(flow_id mem.FlowId, hash u64, target_sym GlobalSymbolId, declared_type mem.TypeId, initial_type mem.TypeId, prop_len int, a0 mem.AtomId, a1 mem.AtomId, result_type mem.TypeId, narrowed_never bool) {
+	if u32(c.file_idx) >= flow_memo_file_limit {
+		return
+	}
+	if c.flow_state_entries.len != flow_memo_slots {
+		if c.flow_state_entries.cap < flow_memo_slots {
+			c.flow_state_entries = []FlowStateCacheEntry{len: flow_memo_slots, cap: flow_memo_slots}
 		} else {
 			unsafe {
-				c.flow_state_entries.len = 2048
+				c.flow_state_entries.len = flow_memo_slots
 			}
 		}
+		unsafe {
+			vmemset(c.flow_state_entries.data, 0, flow_memo_tags_bytes)
+		}
 	}
-	base := int((hash ^ (hash >> 32)) & 1023) << 1
-	arr := unsafe { &FlowStateCacheEntry(c.flow_state_entries.data) }
-	entry := FlowStateCacheEntry{
-		file_idx:      c.file_idx
-		flow_id:       flow_id
-		target_sym:    target_sym
-		declared_type: declared_type
-		initial_type:  initial_type
-		prop_len:      prop_len
-		atom0:         a0
-		atom1:         a1
-		result_type:   result_type
+	mh := flow_memo_mix(hash)
+	base := int((mh >> 32) & flow_memo_set_mask) << 1
+	qtag := flow_memo_tag(mh)
+	tags := unsafe { &u8(c.flow_state_entries.data) }
+	slots := unsafe { &FlowMemoSlot(voidptr(&tags[flow_memo_tags_bytes])) }
+	mut want_meta := u32(c.file_idx)
+	if prop_len == 2 {
+		want_meta |= flow_memo_prop2_bit
+	}
+	mut full_meta := want_meta
+	if narrowed_never {
+		full_meta |= flow_memo_never_bit
+	}
+	slot := FlowMemoSlot{
+		flow_id:       u32(flow_id)
+		target_sym:    u32(target_sym)
+		declared_type: u32(declared_type)
+		initial_type:  u32(initial_type)
+		atom0:         u32(a0)
+		atom1:         u32(a1)
+		result_type:   u32(result_type)
+		meta:          full_meta
 	}
 	unsafe {
-		if arr[base].file_idx != c.file_idx {
-			arr[base] = entry
-		} else if arr[base + 1].file_idx != c.file_idx {
-			arr[base + 1] = entry
+		t0 := tags[base]
+		if t0 == 0 {
+			slots[base] = slot
+			tags[base] = qtag
+			return
+		}
+		if t0 == qtag && slots[base].flow_id == slot.flow_id
+			&& slots[base].target_sym == slot.target_sym
+			&& slots[base].declared_type == slot.declared_type
+			&& slots[base].initial_type == slot.initial_type && slots[base].atom0 == slot.atom0
+			&& slots[base].atom1 == slot.atom1
+			&& (slots[base].meta & flow_memo_key_meta_mask) == want_meta {
+			slots[base] = slot
+			return
+		}
+		t1 := tags[base + 1]
+		if t1 == 0 {
+			slots[base + 1] = slot
+			tags[base + 1] = qtag
+			return
+		}
+		if t1 == qtag && slots[base + 1].flow_id == slot.flow_id
+			&& slots[base + 1].target_sym == slot.target_sym
+			&& slots[base + 1].declared_type == slot.declared_type
+			&& slots[base + 1].initial_type == slot.initial_type
+			&& slots[base + 1].atom0 == slot.atom0 && slots[base + 1].atom1 == slot.atom1
+			&& (slots[base + 1].meta & flow_memo_key_meta_mask) == want_meta {
+			slots[base + 1] = slot
+			return
+		}
+		if (slots[base].meta & flow_memo_file_mask) != u32(c.file_idx) {
+			slots[base] = slot
+			tags[base] = qtag
+		} else if (slots[base + 1].meta & flow_memo_file_mask) != u32(c.file_idx) {
+			slots[base + 1] = slot
+			tags[base + 1] = qtag
 		} else {
-			arr[base + 1] = arr[base]
-			arr[base] = entry
+			slots[base + 1] = slots[base]
+			tags[base + 1] = t0
+			slots[base] = slot
+			tags[base] = qtag
 		}
 	}
 }
@@ -547,7 +671,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 		&& c.active_flow_calls.count() == 0
 	mut raw_hash := u64(0)
 	if can_state_cache && c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
-		&& flow_container == mem.nil_node_id && c.flow_state_entries.len == 2048 {
+		&& flow_container == mem.nil_node_id && c.flow_state_entries.len == flow_memo_slots {
 		raw_hash = flow_state_hash(c.file_idx, flow, target_sym, declared_type, state.initial_type,
 			state.prop_len, state.prop_atoms[0], a1_k)
 		hit := c.lookup_flow_state_memo(raw_hash, flow, target_sym, declared_type,
@@ -627,7 +751,7 @@ pub fn (mut c Checker) get_flow_type_of_reference(reference mem.NodeId, declared
 	if can_memo_base && eff_flow != flow {
 		fs_hash = flow_state_hash(c.file_idx, eff_flow, target_sym, declared_type, state.initial_type,
 			state.prop_len, state.prop_atoms[0], a1_k)
-		if c.flow_state_entries.len == 2048 {
+		if c.flow_state_entries.len == flow_memo_slots {
 			hit := c.lookup_flow_state_memo(fs_hash, eff_flow, target_sym, declared_type,
 				state.initial_type, state.prop_len, state.prop_atoms[0], a1_k)
 			if hit != mem.nil_type_id {
@@ -2529,12 +2653,67 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 		fn_ant := fn_data.antecedent
 		fn_node := fn_data.node
 		if (fn_flags & binder.flow_assignment) != 0 {
+			can_asg_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
+				&& state.in_loop_labels == 0 && !state.is_destructured
+				&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
+			mut asg_hash := u64(0)
+			if can_asg_memo && c.flow_state_entries.len == flow_memo_slots {
+				a1_a := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+				asg_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym,
+					state.declared_type, state.initial_type, state.prop_len, state.prop_atoms[0],
+					a1_a)
+				hit, hit_nev := c.lookup_flow_state_memo_ex(asg_hash, flow_id, state.target_sym,
+					state.declared_type, state.initial_type, state.prop_len, state.prop_atoms[0],
+					a1_a)
+				if hit != mem.nil_type_id {
+					if hit_nev {
+						state.narrowed_to_never = true
+					}
+					return hit
+				}
+			}
+			asg_dseq0 := c.def_cycle_seq
+			asg_cseq0 := c.rules.cycle_seq
+			asg_lim0 := c.rules.limit_seq
+			asg_cyc0 := state.dag_cycle_hits
+			asg_nev0 := state.narrowed_to_never
 			state.depth++
 			res_asg := c.narrow_type_by_assignment(fn_ant, fn_node, mut state)
 			state.depth--
+			if can_asg_memo && state.dag_cycle_hits == asg_cyc0 && c.def_cycle_seq == asg_dseq0
+				&& c.rules.cycle_seq == asg_cseq0 && c.rules.limit_seq == asg_lim0
+				&& (!asg_nev0 || (c.store.flags(res_asg) & tf_never) == 0) {
+				c.save_flow_state_memo_ex(flow_id, asg_hash, &state, res_asg,
+					!asg_nev0 && state.narrowed_to_never)
+			}
 			return res_asg
 		}
 		if (fn_flags & binder.flow_call) != 0 {
+			can_call_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
+				&& state.in_loop_labels == 0 && !state.is_destructured
+				&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
+				&& c.active_call_exprs.count() == 0
+			mut call_hash := u64(0)
+			if can_call_memo && c.flow_state_entries.len == flow_memo_slots {
+				a1_c := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
+				call_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym,
+					state.declared_type, state.initial_type, state.prop_len, state.prop_atoms[0],
+					a1_c)
+				hit, hit_nev := c.lookup_flow_state_memo_ex(call_hash, flow_id, state.target_sym,
+					state.declared_type, state.initial_type, state.prop_len, state.prop_atoms[0],
+					a1_c)
+				if hit != mem.nil_type_id {
+					if hit_nev {
+						state.narrowed_to_never = true
+					}
+					return hit
+				}
+			}
+			call_dseq0 := c.def_cycle_seq
+			call_cseq0 := c.rules.cycle_seq
+			call_lim0 := c.rules.limit_seq
+			call_cyc0 := state.dag_cycle_hits
+			call_nev0 := state.narrowed_to_never
 			state.depth++
 			ant_ty := c.get_type_at_flow_node(fn_ant, mut state)
 			res_call := if (c.store.flags(ant_ty) & tf_never) != 0 {
@@ -2543,32 +2722,16 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 				c.narrow_type_by_call_at_flow(ant_ty, flow_id, fn_node, mut state)
 			}
 			state.depth--
+			if can_call_memo && state.dag_cycle_hits == call_cyc0 && c.def_cycle_seq == call_dseq0
+				&& c.rules.cycle_seq == call_cseq0 && c.rules.limit_seq == call_lim0
+				&& c.active_call_exprs.count() == 0
+				&& (!call_nev0 || (c.store.flags(res_call) & tf_never) == 0) {
+				c.save_flow_state_memo_ex(flow_id, call_hash, &state, res_call,
+					!call_nev0 && state.narrowed_to_never)
+			}
 			return res_call
 		}
 		if (fn_flags & (binder.flow_condition | binder.flow_switch_clause)) != 0 {
-			can_sub_memo := state.can_memo && c.flow_depth == 1 && flow_id != state.entry_flow
-				&& state.in_loop_labels == 0
-				&& c.active_flow_assigns.count() == 0 && c.active_flow_calls.count() == 0
-			mut sub_hash := u64(0)
-			if can_sub_memo && c.flow_state_entries.len == 2048 {
-				a1_s := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
-				sub_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym,
-					state.declared_type, state.initial_type, state.prop_len, state.prop_atoms[0],
-					a1_s)
-				hit := c.lookup_flow_state_memo(sub_hash, flow_id, state.target_sym,
-					state.declared_type, state.initial_type, state.prop_len, state.prop_atoms[0],
-					a1_s)
-				if hit != mem.nil_type_id {
-					if (c.store.flags(hit) & tf_never) != 0 {
-						state.narrowed_to_never = true
-					}
-					return hit
-				}
-			}
-			sub_dseq0 := c.def_cycle_seq
-			sub_cseq0 := c.rules.cycle_seq
-			sub_lim0 := c.rules.limit_seq
-			sub_cyc0 := state.dag_cycle_hits
 			state.depth++
 			mut res_lin := mem.nil_type_id
 			if (fn_flags & binder.flow_condition) != 0 {
@@ -2597,10 +2760,6 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 				}
 			}
 			state.depth--
-			if can_sub_memo && state.dag_cycle_hits == sub_cyc0 && c.def_cycle_seq == sub_dseq0
-				&& c.rules.cycle_seq == sub_cseq0 && c.rules.limit_seq == sub_lim0 {
-				c.save_flow_state_memo(flow_id, sub_hash, &state, res_lin)
-			}
 			return res_lin
 		}
 		if fn_ant == mem.nil_flow_id {
@@ -2642,7 +2801,7 @@ fn (mut c Checker) get_type_at_flow_node_walk(flow_id_in mem.FlowId, mut state F
 		return c.resolve_flow_loop_label(flow_id_in, flow_id, hops, fn_list_len, mut state)
 	}
 	mut lbl_hash := u64(0)
-	if can_lbl_memo && c.flow_state_entries.len == 2048 {
+	if can_lbl_memo && c.flow_state_entries.len == flow_memo_slots {
 		a1_l := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
 		lbl_hash = flow_state_hash(c.file_idx, flow_id, state.target_sym, state.declared_type,
 			state.initial_type, state.prop_len, state.prop_atoms[0], a1_l)
@@ -2772,6 +2931,11 @@ fn (mut c Checker) should_skip_resolved_flow_call(flow_id mem.FlowId, node mem.N
 
 @[noinline]
 fn (mut c Checker) save_flow_state_memo(flow_id mem.FlowId, h_in u64, state &FlowAnalysisState, res mem.TypeId) {
+	c.save_flow_state_memo_ex(flow_id, h_in, state, res, false)
+}
+
+@[noinline]
+fn (mut c Checker) save_flow_state_memo_ex(flow_id mem.FlowId, h_in u64, state &FlowAnalysisState, res mem.TypeId, narrowed_never bool) {
 	if c.flow_depth == 1 && state.in_loop_labels == 0 && c.active_flow_assigns.count() == 0
 		&& c.active_flow_calls.count() == 0 {
 		a1 := if state.prop_len == 2 { state.prop_atoms[1] } else { mem.empty_atom_id }
@@ -2781,8 +2945,8 @@ fn (mut c Checker) save_flow_state_memo(flow_id mem.FlowId, h_in u64, state &Flo
 			flow_state_hash(c.file_idx, flow_id, state.target_sym, state.declared_type,
 				state.initial_type, state.prop_len, state.prop_atoms[0], a1)
 		}
-		c.store_flow_state_entry(flow_id, h, state.target_sym, state.declared_type,
-			state.initial_type, state.prop_len, state.prop_atoms[0], a1, res)
+		c.store_flow_state_entry_ex(flow_id, h, state.target_sym, state.declared_type,
+			state.initial_type, state.prop_len, state.prop_atoms[0], a1, res, narrowed_never)
 	}
 }
 
