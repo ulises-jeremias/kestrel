@@ -1781,7 +1781,9 @@ fn (mut c Checker) check_cached_sym_expando(sym_id GlobalSymbolId, links SymbolL
 				} else {
 					c.active_fn_expr_nodes.len
 				}))
+				exp_pushed := c.rules.push_cycle_frame(cycle_tag_sym, u64(sym_id), 0)
 				merged := c.merge_expando_props_into_type(rty, sym_id, init_sym_id)
+				c.rules.pop_cycle_frame(exp_pushed, cycle_tag_sym, u64(sym_id))
 				c.resolving_symbols.delete(u64(sym_id))
 				if merged != rty {
 					mut ulinks := links
@@ -1949,7 +1951,7 @@ fn (mut c Checker) handle_cyclic_symbol_resolution(sym_id GlobalSymbolId) mem.Ty
 	if ctid := c.active_class_ctors.get(u64(sym_id)) {
 		return ctid
 	}
-	c.rules.note_cycle()
+	c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_sym, u64(sym_id)))
 	c.note_non_rel_cycle()
 	if c.no_implicit_any() && c.in_return_expr {
 		if c.is_cyclic_self_value_ref(sym_id) {
@@ -2027,9 +2029,9 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	if c.resolving_symbols.contains(u64(sym_id)) {
 		return c.handle_cyclic_symbol_resolution(sym_id)
 	}
-	seq0 := c.rules.cycle_seq
 	lim0 := c.rules.limit_seq
 	dseq0 := c.def_cycle_seq
+	rel_entry_clean := c.rel_scratch_used == 0
 	mut fw_claimed := false
 	mut fw_ptr := unsafe { &FactsInWork(nil) }
 	allow_shared_val := !c.is_part_worker
@@ -2072,8 +2074,12 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 	} else {
 		c.active_fn_expr_nodes.len
 	}))
+	sym_scope := c.rules.enter_cycle_scope(cycle_tag_sym, u64(sym_id), dseq0)
 	ty := c.compute_type_of_symbol(sym_id)
+	outer_cyc_tainted, outer_def_tainted := c.rules.exit_cycle_scope(sym_scope, c.def_cycle_seq,
+		rel_entry_clean)
 	c.resolving_symbols.delete(u64(sym_id))
+	outer_tainted := outer_cyc_tainted || outer_def_tainted
 	hit_limit := c.current_inst_count > max_instantiation_count || c.rules.limit_seq != lim0
 		|| ty == c.store.error_type
 	if did_reset_budget {
@@ -2094,8 +2100,8 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 			can_publish_in_rm = true
 		}
 	}
-	if !isnil(c.shared_sym_types) && allow_shared_val && c.rules.cycle_seq == seq0
-		&& c.rules.limit_seq == lim0 && c.def_cycle_seq == dseq0 && !hit_limit
+	if !isnil(c.shared_sym_types) && allow_shared_val && !outer_tainted
+		&& c.rules.limit_seq == lim0 && !hit_limit
 		&& !c.in_variance_probe
 		&& ty != c.store.resolving_type && ty != c.store.any_type && can_publish_in_rm {
 		final_ty = mem.TypeId(c.shared_sym_types.cas_slot(c.shared_sym_types.resolved_types,
@@ -2111,8 +2117,7 @@ pub fn (mut c Checker) get_type_of_symbol(sym_id_in GlobalSymbolId) mem.TypeId {
 			fw_ptr.end(u64(sym_id), false)
 		} else if !hit_limit && c.rules.limit_seq == lim0 && ty != c.store.error_type
 			&& ty != c.store.resolving_type && ty != c.store.any_type
-			&& (c.in_variance_probe || !can_publish_in_rm || c.rules.cycle_seq != seq0
-				|| c.def_cycle_seq != dseq0) {
+			&& (c.in_variance_probe || !can_publish_in_rm || outer_tainted) {
 			fw_ptr.end_transient(u64(sym_id))
 		} else {
 			fw_ptr.end(u64(sym_id), true)
@@ -2533,6 +2538,8 @@ pub fn (mut c Checker) get_declared_type_of_symbol(sym_id_in GlobalSymbolId) mem
 			if c.resolving_declared_symbols.contains(u64(sym_id)) {
 				c.note_non_rel_cycle()
 				if c.store.shared {
+					c.rules.note_def_only_cycle_at(c.rules.cycle_scope_depth(cycle_tag_rds,
+						u64(sym_id)))
 					c.def_cycle_seq++
 				}
 			}
@@ -2591,13 +2598,13 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 	if (flags & binder.sym_type_alias) != 0 {
 		if c.resolving_declared_symbols.contains(u64(sym_id)) {
 			c.def_cycle_seq++
-			c.rules.note_cycle()
+			c.rules.note_def_cycle_at(c.rules.cycle_scope_depth(cycle_tag_rds, u64(sym_id)))
 			// Circular type alias: return resolving marker (or error on direct self-cycle)
 			return c.store.resolving_type
 		}
 		dseq0 := c.def_cycle_seq
-		seq0 := c.rules.cycle_seq
 		lim0 := c.rules.limit_seq
+		ta_rel_clean := c.rel_scratch_used == 0
 		mut ta_fw_claimed := false
 		mut ta_fw_ptr := unsafe { &FactsInWork(nil) }
 		ta_fact := u64(sym_id) | (u64(1) << 39)
@@ -2628,7 +2635,10 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 			c.instantiation_depth = 0
 		}
 		c.resolving_declared_symbols.set(u64(sym_id), 1)
+		ta_scope := c.rules.enter_cycle_scope(cycle_tag_rds, u64(sym_id), dseq0)
 		ty := c.get_declared_type_of_type_alias(sym_id)
+		ta_cyc_tainted, ta_def_tainted := c.rules.exit_cycle_scope(ta_scope, c.def_cycle_seq,
+			ta_rel_clean)
 		c.resolving_declared_symbols.delete(u64(sym_id))
 		hit_limit := c.current_inst_count > max_instantiation_count
 			|| c.rules.limit_seq != lim0 || ty == c.store.error_type
@@ -2639,8 +2649,8 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 		}
 		mut final_ty := ty
 		mut ta_did_publish := false
-		cycle_tainted := c.def_cycle_seq != dseq0
-		if !isnil(c.shared_sym_types) && !cycle_tainted && c.rules.cycle_seq == seq0
+		cycle_tainted := ta_cyc_tainted || ta_def_tainted
+		if !isnil(c.shared_sym_types) && !cycle_tainted
 			&& c.rules.limit_seq == lim0 && !hit_limit && ty != c.store.resolving_type {
 			// Verify all own type parameters of this type alias are published in shared_sym_types
 			// with the exact same TypeId; otherwise another worker allocating fresh TypeParameter
@@ -2699,7 +2709,9 @@ fn (mut c Checker) get_declared_type_of_symbol_miss(sym_id GlobalSymbolId) mem.T
 		}
 		seq0 := c.rules.cycle_seq
 		c.resolving_declared_symbols.set(u64(sym_id), 1)
+		enum_pushed := c.rules.push_cycle_frame(cycle_tag_rds, u64(sym_id), 0)
 		et := c.get_declared_type_of_enum(sym_id)
+		c.rules.pop_cycle_frame(enum_pushed, cycle_tag_rds, u64(sym_id))
 		c.resolving_declared_symbols.delete(u64(sym_id))
 		mut final_et := et
 		if !isnil(c.shared_sym_types) && c.rules.cycle_seq == seq0 {
@@ -2742,6 +2754,8 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 					if cur_re < 255 {
 						c.resolving_declared_symbols.set(u64(sym_id), cur_re + 1)
 					}
+					c.rules.note_def_only_cycle_at(c.rules.cycle_scope_depth(cycle_tag_rds,
+						u64(sym_id)))
 					c.def_cycle_seq++
 				}
 			}
@@ -2769,7 +2783,7 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 			c.resolving_declared_symbols.set(u64(sym_id), cur_re + 1)
 		}
 		c.def_cycle_seq++
-		c.rules.note_cycle()
+		c.rules.note_def_cycle_at(c.rules.cycle_scope_depth(cycle_tag_rds, u64(sym_id)))
 		mut re_def := mem.nil_type_id
 		tp_decl_cnt := c.env.symbol_decl_count(sym_id)
 		for di in 0 .. tp_decl_cnt {
@@ -2810,6 +2824,7 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 	dseq0 := c.def_cycle_seq
 	lim0 := c.rules.limit_seq
 	c.resolving_declared_symbols.set(u64(sym_id), 1)
+	tp_pushed := c.rules.push_cycle_frame(cycle_tag_rds, u64(sym_id), 0)
 	mut con := mem.nil_type_id
 	mut def := mem.nil_type_id
 	tp_decl_cnt2 := c.env.symbol_decl_count(sym_id)
@@ -2834,6 +2849,7 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 		}
 	}
 	self_reentries := int(c.resolving_declared_symbols.get_or_default(u64(sym_id), 1)) - 1
+	c.rules.pop_cycle_frame(tp_pushed, cycle_tag_rds, u64(sym_id))
 	c.resolving_declared_symbols.delete(u64(sym_id))
 	only_self_reentry := self_reentries >= 0 && self_reentries < 254
 		&& (c.def_cycle_seq - dseq0) == u32(self_reentries)
@@ -2844,7 +2860,15 @@ fn (mut c Checker) get_declared_type_of_type_parameter(sym_id GlobalSymbolId) me
 	if existing := c.symbol_links.get(u64(sym_id)) {
 		if existing.declared_type != mem.nil_type_id {
 			tid = existing.declared_type
-			c.store.set_type_parameter_bounds(tid, con, def)
+			already_shared := !isnil(c.shared_sym_types)
+				&& c.shared_sym_types.load_slot(c.shared_sym_types.declared_types,
+					sym_id) == u64(tid)
+			if !already_shared {
+				cur_td := c.store.get(tid)
+				if cur_td.type0 != con || cur_td.type1 != def {
+					c.store.set_type_parameter_bounds(tid, con, def)
+				}
+			}
 		}
 	}
 	if tid == mem.nil_type_id {
@@ -3769,6 +3793,8 @@ fn (mut c Checker) get_declared_type_of_enum_member(sym_id GlobalSymbolId) mem.T
 			if c.resolving_declared_symbols.contains(u64(sym_id)) {
 				c.note_non_rel_cycle()
 				if c.store.shared {
+					c.rules.note_def_only_cycle_at(c.rules.cycle_scope_depth(cycle_tag_rds,
+						u64(sym_id)))
 					c.def_cycle_seq++
 				}
 			}
@@ -4952,7 +4978,7 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	}
 	if c.resolving_type_nodes.contains(kkey) {
 		c.def_cycle_seq++
-		c.rules.note_cycle()
+		c.rules.note_def_cycle_at(c.rules.cycle_scope_depth(cycle_tag_rtn, kkey))
 		c.note_non_rel_cycle()
 		return c.store.any_type
 	}
@@ -4960,7 +4986,9 @@ pub fn (mut c Checker) get_type_from_type_node(node mem.NodeId) mem.TypeId {
 	n_cseq0 := c.rules.cycle_seq
 	n_lim0 := c.rules.limit_seq
 	c.resolving_type_nodes.set(kkey, 1)
+	rtn_pushed := c.rules.push_cycle_frame(cycle_tag_rtn, kkey, 0)
 	ty := c.get_type_from_type_node_worker(node)
+	c.rules.pop_cycle_frame(rtn_pushed, cycle_tag_rtn, kkey)
 	c.resolving_type_nodes.delete(kkey)
 	n_cycle_tainted := c.def_cycle_seq != n_dseq0
 		&& (c.resolving_declared_symbols.count() > 0 || c.resolving_members.count() > 0
@@ -5506,7 +5534,19 @@ fn (mut c Checker) get_type_from_type_reference(node mem.NodeId) mem.TypeId {
 }
 
 @[noinline]
-fn (mut c Checker) fill_merged_decl_tp_defaults(resolved_sym GlobalSymbolId, tp_list []mem.TypeId) {
+fn (mut c Checker) collect_merged_decl_tp_defaults(resolved_sym GlobalSymbolId, tp_list []mem.TypeId) []mem.TypeId {
+	mut defs := []mem.TypeId{len: tp_list.len}
+	mut missing := 0
+	for ti, tp in tp_list {
+		dt := c.store.get(tp).type1
+		defs[ti] = dt
+		if dt == mem.nil_type_id {
+			missing++
+		}
+	}
+	if missing == 0 {
+		return defs
+	}
 	decl_cnt := c.env.symbol_decl_count(resolved_sym)
 	for di in 0 .. decl_cnt {
 		dm := c.env.symbol_decl_at(resolved_sym, di) or { continue }
@@ -5518,15 +5558,19 @@ fn (mut c Checker) fill_merged_decl_tp_defaults(resolved_sym GlobalSymbolId, tp_
 		}
 		d_tps := c.get_type_parameters_of_declaration_in_file(dm.file_id, dm.node)
 		for ti := 0; ti < tp_list.len && ti < d_tps.len; ti++ {
-			if c.store.get(tp_list[ti]).type1 == mem.nil_type_id {
+			if defs[ti] == mem.nil_type_id {
 				def_ty := c.store.get(d_tps[ti]).type1
 				if def_ty != mem.nil_type_id {
-					c.store.set_type_parameter_bounds(tp_list[ti], c.store.get(tp_list[ti]).type0,
-						def_ty)
+					defs[ti] = def_ty
+					missing--
 				}
 			}
 		}
+		if missing == 0 {
+			break
+		}
 	}
+	return defs
 }
 
 fn (mut c Checker) is_unresolved_external_module_alias(sym_id GlobalSymbolId) bool {
@@ -5656,9 +5700,28 @@ fn (mut c Checker) report_unresolved_type_name_error(tname mem.NodeId) mem.TypeI
 
 @[noinline]
 fn (mut c Checker) fill_type_ref_default_args_slow(resolved_sym GlobalSymbolId, sym &CompactGlobalSymbol, target mem.TypeId, tp_list []mem.TypeId, targs []mem.TypeId) mem.TypeId {
-	// Ensure merged declarations (e.g. lib.es5.d.ts Uint8Array<T = ArrayBufferLike>) populate defaults
+	// Resolve merged declaration defaults (e.g. lib.es5.d.ts Uint8Array<T = ArrayBufferLike>)
+	// without mutating already-published type parameter bounds.
 	if sym.decl_len > 1 && tp_list.any(c.store.get(it).type1 == mem.nil_type_id) {
-		c.fill_merged_decl_tp_defaults(resolved_sym, tp_list)
+		defs := c.collect_merged_decl_tp_defaults(resolved_sym, tp_list)
+		has_all := defs.all(it != mem.nil_type_id)
+		if targs.len > 0 || has_all {
+			eff_args := c.fill_default_type_arguments_with_defs(tp_list, defs, targs)
+			unsafe {
+				defs.free()
+			}
+			res_tr := c.create_type_reference_fast(target, eff_args)
+			if eff_args.data != targs.data {
+				unsafe {
+					eff_args.free()
+				}
+			}
+			return res_tr
+		}
+		unsafe {
+			defs.free()
+		}
+		return mem.nil_type_id
 	}
 	if targs.len > 0 || tp_list.all(c.store.get(it).type1 != mem.nil_type_id) {
 		eff_args := c.fill_default_type_arguments(tp_list, targs)
@@ -5955,6 +6018,7 @@ fn (mut c Checker) push_alias_frame(key u64, sym_id GlobalSymbolId, args []mem.T
 		arg_len:   u16(args.len)
 		result:    res
 	}
+	_ = c.rules.push_cycle_frame(cycle_tag_alias, u64(sym_id), 0)
 }
 
 fn (mut c Checker) pop_alias_frame() {
@@ -5962,6 +6026,7 @@ fn (mut c Checker) pop_alias_frame() {
 		return
 	}
 	f := c.active_alias_frames[c.active_alias_frames.len - 1]
+	c.rules.pop_cycle_frame(true, cycle_tag_alias, u64(f.sym_id))
 	unsafe {
 		c.active_alias_frames.len--
 		c.active_alias_args.len = int(f.arg_start)
@@ -6140,7 +6205,7 @@ fn (mut c Checker) expand_deferred_alias_type_ref(ty mem.TypeId) mem.TypeId {
 		return cached_al
 	}
 	if _ := c.lookup_alias_frame(akey, asym, eff_args) {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_alias, u64(asym)))
 		if eff_heap {
 			unsafe {
 				eff_args.free()
@@ -6149,7 +6214,7 @@ fn (mut c Checker) expand_deferred_alias_type_ref(ty mem.TypeId) mem.TypeId {
 		return ty
 	}
 	if c.active_alias_sym_count(asym) >= 4 {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_alias, u64(asym)))
 		c.note_non_rel_cycle()
 		if eff_heap {
 			unsafe {
@@ -6436,6 +6501,27 @@ fn (mut c Checker) fill_default_type_arguments_into(tp_list []mem.TypeId, targs 
 	return c.fill_default_type_arguments(tp_list, targs)
 }
 
+fn (mut c Checker) fill_default_type_arguments_with_defs(tp_list []mem.TypeId, defs []mem.TypeId, targs []mem.TypeId) []mem.TypeId {
+	if targs.len >= tp_list.len {
+		return targs
+	}
+	mut eff := targs.clone()
+	for eff.len < tp_list.len {
+		def := defs[eff.len]
+		if def != mem.nil_type_id {
+			if eff.len > 0 {
+				sub_mapper := c.store.create_type_mapper(tp_list[..eff.len], eff)
+				eff << c.instantiate_type(def, sub_mapper)
+			} else {
+				eff << def
+			}
+		} else {
+			eff << c.store.any_type
+		}
+	}
+	return eff
+}
+
 fn (mut c Checker) fill_default_type_arguments(tp_list []mem.TypeId, targs []mem.TypeId) []mem.TypeId {
 	if targs.len >= tp_list.len {
 		return targs
@@ -6657,7 +6743,7 @@ fn (mut c Checker) evaluate_mapped_type(mapped_id mem.TypeId) mem.TypeId {
 		return c.store.error_type
 	}
 	if c.resolving_mapped_types.contains(u64(mapped_id)) {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_rmt, u64(mapped_id)))
 		c.note_non_rel_cycle()
 		return mapped_id
 	}
@@ -6666,7 +6752,9 @@ fn (mut c Checker) evaluate_mapped_type(mapped_id mem.TypeId) mem.TypeId {
 	lim0 := c.rules.limit_seq
 	c.mapped_eval_depth++
 	c.resolving_mapped_types.set(u64(mapped_id), 1)
+	rmt_pushed := c.rules.push_cycle_frame(cycle_tag_rmt, u64(mapped_id), 0)
 	res := c.evaluate_mapped_type_worker(mapped_id)
+	c.rules.pop_cycle_frame(rmt_pushed, cycle_tag_rmt, u64(mapped_id))
 	c.resolving_mapped_types.delete(u64(mapped_id))
 	c.mapped_eval_depth--
 	if c.in_variance_probe && c.type_contains_variance_marker(mapped_id, 0)
@@ -15778,6 +15866,7 @@ fn (mut c Checker) push_active_inst(ikey u64, val mem.TypeId) {
 		c.push_active_inst_spill(ikey, val)
 	}
 	c.inst_stack_len++
+	_ = c.rules.push_cycle_frame(cycle_tag_inst, ikey, 0)
 }
 
 @[inline]
@@ -15796,6 +15885,7 @@ fn (mut c Checker) push_active_inst_update(ikey u64, val mem.TypeId) {
 
 @[inline]
 fn (mut c Checker) pop_active_inst(ikey u64) {
+	c.rules.pop_cycle_frame(true, cycle_tag_inst, ikey)
 	c.inst_stack_len--
 	if c.inst_stack_len >= 8 {
 		c.pop_active_inst_spill(ikey)
@@ -15843,10 +15933,12 @@ fn (mut c Checker) push_active_sig_inst(skey u64, sig_id mem.SignatureId, _reent
 		c.active_sig_inst_ids.set(u64(sig_id), ov + 1)
 	}
 	c.sig_inst_stack_len++
+	_ = c.rules.push_cycle_frame(cycle_tag_sig, skey, u32(sig_id))
 }
 
 @[inline]
 fn (mut c Checker) pop_active_sig_inst(skey u64, sig_id mem.SignatureId, _reentry u8) {
+	c.rules.pop_cycle_frame(true, cycle_tag_sig, skey)
 	c.sig_inst_stack_len--
 	if c.sig_inst_stack_len >= 8 {
 		c.active_sig_insts.delete(skey)
@@ -16479,7 +16571,7 @@ fn (mut c Checker) instantiate_type_slow(ty mem.TypeId, mapper MapperId, d0 &Typ
 		return c.instantiate_limit_error(false)
 	}
 	if active := c.get_active_inst(ikey) {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_inst, ikey))
 		c.note_non_rel_cycle()
 		return active
 	}
@@ -16671,12 +16763,12 @@ fn (mut c Checker) instantiate_type_reference_alias_eval_slow(asym GlobalSymbolI
 		}
 	}
 	if active := c.lookup_alias_frame(akey, asym, eff_args) {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_alias, u64(asym)))
 		return active
 	}
 	alias_cnt := c.active_alias_sym_count(asym)
 	if !force_eval_alias && c.resolving_members.count() > 0 && alias_cnt >= 4 {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_alias, u64(asym)))
 		c.note_non_rel_cycle()
 		return c.create_type_reference_fast(c.get_or_alloc_alias_target(asym), eff_args)
 	}
@@ -16696,7 +16788,11 @@ fn (mut c Checker) instantiate_type_reference_alias_eval_slow(asym GlobalSymbolI
 			&& (alias_cnt >= 5
 				|| (c.instantiation_depth >= 28 && alias_cnt >= 3)
 				|| (c.instantiation_depth >= 34 && alias_cnt >= 2)) {
-			c.rules.note_cycle()
+			if alias_cnt >= 5 {
+				c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_alias, u64(asym)))
+			} else {
+				c.rules.note_cycle()
+			}
 			c.note_non_rel_cycle()
 			return c.create_type_reference_fast(c.get_or_alloc_alias_target(asym), eff_args)
 		}
@@ -21185,7 +21281,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 		}
 	}
 	if active := c.get_active_sig_inst(skey) {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth(cycle_tag_sig, skey))
 		c.note_non_rel_cycle()
 		return active
 	}
@@ -21202,7 +21298,7 @@ fn (mut c Checker) instantiate_signature_entry_slow(sig_id mem.SignatureId, sig0
 	}
 	sig_reentry := c.active_sig_reentry_count(sig_id)
 	if sig_reentry >= 4 {
-		c.rules.note_cycle()
+		c.rules.note_cycle_at(c.rules.cycle_scope_depth_aux(cycle_tag_sig, u32(sig_id)))
 		c.note_non_rel_cycle()
 		return sig_id
 	}
