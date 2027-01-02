@@ -9219,6 +9219,164 @@ fn (mut c Checker) resolve_iface_rev_sigs_slow(sym_decls []SymbolDecl, canonical
 	return prop_idx_active
 }
 
+fn (mut c Checker) collect_simple_block_returns(node mem.NodeId, allow_jsx bool, mut out []mem.TypeId) bool {
+	if node == mem.nil_node_id {
+		return true
+	}
+	k := c.sf.kind(node)
+	if k == .return_statement {
+		expr := c.sf.tree.expression_of(node)
+		if expr == mem.nil_node_id {
+			out << c.store.undefined_type
+			return true
+		}
+		mut ret_e := expr
+		for ret_e != mem.nil_node_id && c.sf.kind(ret_e) == .parenthesized_expression {
+			ret_e = c.sf.tree.expression_of(ret_e)
+		}
+		if ret_e == mem.nil_node_id {
+			return false
+		}
+		rk := c.sf.kind(ret_e)
+		match rk {
+			.true_keyword, .false_keyword {
+				out << c.store.boolean_type
+				return true
+			}
+			.null_keyword {
+				out << c.store.null_type
+				return true
+			}
+			.string_literal, .no_substitution_template_literal {
+				out << c.store.string_type
+				return true
+			}
+			.numeric_literal {
+				out << c.store.number_type
+				return true
+			}
+			.big_int_literal {
+				out << c.store.big_int_type
+				return true
+			}
+			.jsx_element, .jsx_self_closing_element, .jsx_fragment {
+				if allow_jsx && c.resolving_type_nodes.count() == 0
+					&& c.instantiation_depth == 0 {
+					jsx_elem := c.get_jsx_element_type()
+					if jsx_elem != mem.nil_type_id
+						&& (c.store.flags(jsx_elem) & tf_any) == 0
+						&& !c.resolving_members.contains(u64(jsx_elem)) {
+						out << jsx_elem
+						return true
+					}
+				}
+				return false
+			}
+			else {
+				return false
+			}
+		}
+	}
+	if ast.is_function_like_kind(k) || k in [.class_declaration, .class_expression] {
+		return true
+	}
+	if k == .with_statement {
+		return false
+	}
+	if k == .block {
+		for st in c.sf.tree.list_slice(c.sf.tree.statements_of(node)) {
+			if !c.collect_simple_block_returns(st, allow_jsx, mut out) {
+				return false
+			}
+		}
+		return true
+	}
+	if k == .if_statement {
+		return c.collect_simple_block_returns(c.sf.tree.get_node_field_row(node,
+			&ast.slot_then_statement), allow_jsx, mut out)
+			&& c.collect_simple_block_returns(c.sf.tree.get_node_field_row(node,
+				&ast.slot_else_statement), allow_jsx, mut out)
+	}
+	if k == .try_statement {
+		if !c.collect_simple_block_returns(c.sf.tree.get_node_field_row(node,
+			&ast.slot_try_block), allow_jsx, mut out) {
+			return false
+		}
+		cc := c.sf.tree.get_node_field_row(node, &ast.slot_catch_clause)
+		if cc != mem.nil_node_id
+			&& !c.collect_simple_block_returns(c.sf.tree.get_node_field_row(cc,
+				&ast.slot_block), allow_jsx, mut out) {
+			return false
+		}
+		return c.collect_simple_block_returns(c.sf.tree.get_node_field_row(node,
+			&ast.slot_finally_block), allow_jsx, mut out)
+	}
+	if k in [.for_statement, .for_in_statement, .for_of_statement, .while_statement,
+		.do_statement, .labeled_statement] {
+		return c.collect_simple_block_returns(c.sf.tree.get_node_field_row(node,
+			&ast.slot_statement), allow_jsx, mut out)
+	}
+	if k == .switch_statement {
+		cb := c.sf.tree.get_node_field_row(node, &ast.slot_case_block)
+		if cb != mem.nil_node_id {
+			for cl in c.sf.tree.list_slice(c.sf.tree.get_list_field_row(cb, &ast.slot_clauses)) {
+				for st in c.sf.tree.list_slice(c.sf.tree.statements_of(cl)) {
+					if !c.collect_simple_block_returns(st, allow_jsx, mut out) {
+						return false
+					}
+				}
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// try_infer_deferred_block_fn_type avoids running full check_function_body (or
+// type-checking large JSX return trees) during class member resolution when an
+// unannotated block-body function member only has absent/bare returns, pure
+// literal returns, or direct JSX returns. Full body checking still runs later
+// in check_class_member_item outside resolving_members.
+fn (mut c Checker) try_infer_deferred_block_fn_type(fn_node mem.NodeId) mem.TypeId {
+	if fn_node == mem.nil_node_id || c.sf.is_js() {
+		return mem.nil_type_id
+	}
+	fk := c.sf.kind(fn_node)
+	if fk !in [.arrow_function, .function_expression, .method_declaration] {
+		return mem.nil_type_id
+	}
+	if c.sf.tree.type_of(fn_node) != mem.nil_node_id {
+		return mem.nil_type_id
+	}
+	if c.sf.tree.get_node_field_row(fn_node, &ast.slot_asterisk_token) != mem.nil_node_id {
+		return mem.nil_type_id
+	}
+	body := c.sf.tree.body_of(fn_node)
+	if body == mem.nil_node_id || c.sf.kind(body) != .block {
+		return mem.nil_type_id
+	}
+	allow_jsx := !binder.is_async_function(c.sf, fn_node)
+	mut ret_types := []mem.TypeId{}
+	ok := c.collect_simple_block_returns(body, allow_jsx, mut ret_types)
+	if !ok {
+		unsafe {
+			ret_types.free()
+		}
+		return mem.nil_type_id
+	}
+	ret_ty := c.finalize_inferred_block_return_type(fn_node, empty_view[mem.TypeId](),
+		ret_types)
+	unsafe {
+		ret_types.free()
+	}
+	if ret_ty == mem.nil_type_id {
+		return mem.nil_type_id
+	}
+	sig := c.get_signature_from_declaration_worker(fn_node, empty_view[SignatureParam](),
+		ret_ty, true)
+	return c.create_function_type_from_sig(sig)
+}
+
 @[noinline]
 fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_props []SymbolDecl, deferred_methods []SymbolDecl, mut props []PropertyInfo, mut prop_idx mem.FlatMapU32, prop_idx_active_in bool) bool {
 	mut prop_idx_active := prop_idx_active_in
@@ -9296,7 +9454,13 @@ fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_p
 			if dp_k != .get_accessor {
 				c.resolving_type_nodes.set(mkey, 1)
 			}
-			pty := c.get_type_of_property_or_accessor_decl(m)
+			mut pty := mem.nil_type_id
+			if dp_k == .property_declaration && c.sf.tree.type_of(m) == mem.nil_node_id {
+				pty = c.try_infer_deferred_block_fn_type(c.sf.tree.initializer_of(m))
+			}
+			if pty == mem.nil_type_id {
+				pty = c.get_type_of_property_or_accessor_decl(m)
+			}
 			if dp_k != .get_accessor {
 				c.resolving_type_nodes.delete(mkey)
 			}
@@ -9324,8 +9488,11 @@ fn (mut c Checker) resolve_iface_deferred_members_slow(ty mem.TypeId, deferred_p
 		}
 		ptxt := c.get_property_name_text(pname)
 		if ptxt != '' {
-			sig := c.get_signature_from_declaration(m)
-			mty := c.create_function_type_from_sig(sig)
+			mut mty := c.try_infer_deferred_block_fn_type(m)
+			if mty == mem.nil_type_id {
+				sig := c.get_signature_from_declaration(m)
+				mty = c.create_function_type_from_sig(sig)
+			}
 			dm_pi := make_simple_prop(c.intern_atom(ptxt), nil_global_symbol_id, mty,
 				pack_prop_flags(is_opt, false, true, false, is_priv, is_prot, false), dm.file_id,
 				m)
@@ -10285,7 +10452,11 @@ fn (mut c Checker) resolve_interface_or_class_members(ty mem.TypeId, sym_id Glob
 		} else {
 			res_rm = c.store.alloc_temp_members_for_cycle_full(props, calls, ctors, indices)
 			if rm_fw_claimed {
-				rm_fw_ptr.end(rm_fact, true)
+				if c.rules.limit_seq != limit0 {
+					rm_fw_ptr.end(rm_fact, true)
+				} else {
+					rm_fw_ptr.end_transient(rm_fact)
+				}
 			}
 		}
 	} else {
@@ -10715,7 +10886,17 @@ fn (mut c Checker) get_type_of_property_or_accessor_decl(node mem.NodeId) mem.Ty
 					get_did_publish = true
 				}
 				if get_fw_claimed {
-					get_fw_ptr.end(get_fact, !get_did_publish)
+					if get_did_publish {
+						get_fw_ptr.end(get_fact, false)
+					} else if c.rules.limit_seq == get_lim0
+						&& ret_ty != mem.nil_type_id && ret_ty != c.store.resolving_type
+						&& c.type_safe_for_shared_dts_depth(ret_ty, 0)
+						&& (c.in_variance_probe || c.resolving_declared_symbols.count() > 0
+							|| c.def_cycle_seq != get_dseq0 || c.rules.cycle_seq != get_cseq0) {
+						get_fw_ptr.end_transient(get_fact)
+					} else {
+						get_fw_ptr.end(get_fact, true)
+					}
 				}
 				if ret_ty != mem.nil_type_id {
 					return ret_ty
@@ -11696,7 +11877,17 @@ fn (mut c Checker) get_signature_from_declaration_worker(decl mem.NodeId, ctx_pa
 		}
 	}
 	if sig_fw_claimed {
-		sig_fw_ptr.end(sig_fact, !sig_did_publish)
+		if sig_did_publish {
+			sig_fw_ptr.end(sig_fact, false)
+		} else if c.rules.limit_seq == n_lim0
+			&& c.sig_safe_for_shared_dts_depth(final_sig, 0)
+			&& (c.suppress_errors || c.in_variance_probe
+				|| c.resolving_declared_symbols.count() > 0
+				|| c.def_cycle_seq != n_dseq0 || c.rules.cycle_seq != n_cseq0) {
+			sig_fw_ptr.end_transient(sig_fact)
+		} else {
+			sig_fw_ptr.end(sig_fact, true)
+		}
 	}
 	return final_sig
 }
@@ -11966,7 +12157,19 @@ fn (mut c Checker) build_signature_from_declaration_worker(decl mem.NodeId, ctx_
 						ret_did_publish = true
 					}
 					if ret_fw_claimed {
-						ret_fw_ptr.end(ret_fact, !ret_did_publish)
+						if ret_did_publish {
+							ret_fw_ptr.end(ret_fact, false)
+						} else if c.rules.limit_seq == ret_lim0
+							&& ret_ty != mem.nil_type_id && ret_ty != c.store.resolving_type
+							&& c.type_safe_for_shared_dts_depth(ret_ty, 0)
+							&& ((c.is_part_worker && c.sf.kind(body) != .block)
+								|| c.suppress_errors || c.in_variance_probe
+								|| c.resolving_declared_symbols.count() > 0
+								|| c.def_cycle_seq != ret_dseq0 || c.rules.cycle_seq != ret_cseq0) {
+							ret_fw_ptr.end_transient(ret_fact)
+						} else {
+							ret_fw_ptr.end(ret_fact, true)
+						}
 					}
 				}
 			}
@@ -16161,10 +16364,19 @@ fn (mut c Checker) resolve_in_progress_deferred_prop(ty mem.TypeId, atom mem.Ato
 			prev_sup := c.suppress_errors
 			prev_hit := c.suppressed_diag_hit
 			c.suppress_errors = true
-			pty := if mk == .method_declaration {
-				c.create_function_type_from_sig(c.get_signature_from_declaration(m))
+			mut pty := mem.nil_type_id
+			if mk == .method_declaration {
+				pty = c.try_infer_deferred_block_fn_type(m)
+				if pty == mem.nil_type_id {
+					pty = c.create_function_type_from_sig(c.get_signature_from_declaration(m))
+				}
 			} else {
-				c.get_type_of_property_or_accessor_decl(m)
+				if mk == .property_declaration && c.sf.tree.type_of(m) == mem.nil_node_id {
+					pty = c.try_infer_deferred_block_fn_type(c.sf.tree.initializer_of(m))
+				}
+				if pty == mem.nil_type_id {
+					pty = c.get_type_of_property_or_accessor_decl(m)
+				}
 			}
 			c.suppress_errors = prev_sup
 			c.suppressed_diag_hit = prev_hit || c.suppressed_diag_hit
