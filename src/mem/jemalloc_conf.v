@@ -80,6 +80,18 @@ pub fn configure_allocator_decay(dirty_ms i64, muzzy_ms i64) bool {
 	return false
 }
 
+// configure_allocator_decay_if_unset updates jemalloc default and per-arena decay
+// timers only when MALLOC_CONF is unset in the environment, preserving explicit
+// operator overrides on long-lived watch/LSP/API entry points.
+pub fn configure_allocator_decay_if_unset(dirty_ms i64, muzzy_ms i64) bool {
+	$if linux && !freestanding && !syscalls {
+		if !isnil(unsafe { C.getenv(c'MALLOC_CONF') }) {
+			return false
+		}
+	}
+	return configure_allocator_decay(dirty_ms, muzzy_ms)
+}
+
 // purge_allocator_pages flushes the caller's tcache and unused dirty pages across all jemalloc arenas.
 pub fn purge_allocator_pages() bool {
 	$if linux && !freestanding && !syscalls {

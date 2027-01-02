@@ -249,7 +249,7 @@ pub fn run_with_io(args []string, current_dir string, fsys fs.VFS, io CliIo) int
 
 	// 5. Watch mode
 	if effective_opts.watch.is_true() {
-		_ = mem.configure_allocator_decay(200, 0)
+		_ = mem.configure_allocator_decay_if_unset(200, 0)
 		mut cancel := unsafe { cli_watch_cancel }
 		cancel.reset()
 		mut ws := program.new_watch_session(program.WatchSessionConfig{
@@ -407,7 +407,7 @@ fn run_build_cli(raw_args []string, cur_dir string, fsys fs.VFS, io CliIo) int {
 	}
 
 	if bcmd.compiler_options.watch.is_true() {
-		_ = mem.configure_allocator_decay(200, 0)
+		_ = mem.configure_allocator_decay_if_unset(200, 0)
 		mut cancel := unsafe { cli_watch_cancel }
 		cancel.reset()
 		mut ws := program.new_watch_session(program.WatchSessionConfig{
@@ -1221,7 +1221,7 @@ fn parse_server_cli_flags(raw_args []string, default_cwd string) ServerCliFlags 
 
 @[noinline]
 fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
-	_ = mem.configure_allocator_decay(200, 0)
+	_ = mem.configure_allocator_decay_if_unset(200, 0)
 	flags := parse_server_cli_flags(raw_args, cur_dir)
 	if flags.err_msg != '' {
 		io.write_err(flags.err_msg)
@@ -1246,7 +1246,7 @@ fn run_lsp_cli(raw_args []string, cur_dir string, io CliIo) int {
 
 @[noinline]
 fn run_api_cli(raw_args []string, cur_dir string, io CliIo) int {
-	_ = mem.configure_allocator_decay(200, 0)
+	_ = mem.configure_allocator_decay_if_unset(200, 0)
 	flags := parse_server_cli_flags(raw_args, cur_dir)
 	if flags.err_msg != '' {
 		io.write_err(flags.err_msg)
