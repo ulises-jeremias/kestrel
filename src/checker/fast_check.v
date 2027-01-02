@@ -24,7 +24,7 @@ const facts_fact_mask = (u64(1) << 40) - 1
 const facts_thread_mask = ((u64(1) << 16) - 1) << 40
 const facts_waited_bit = u64(1) << 63
 const facts_wait_step_ns = i64(2_000_000)
-const facts_longest_wait_ms = i64(50)
+const facts_longest_wait_ms = i64(5000)
 
 struct FactShard {
 mut:
@@ -693,29 +693,104 @@ fn new_file_queue_for_plan_mode(env &ProgramEnv, worker_count int, scc_plan &Scc
 		if force_top_down || base_heavy * 16 < active_indices.len {
 			mut one_hop := []int{}
 			if base_heavy > 0 {
-				for i in active_indices {
-					if is_heavy[i] {
-						continue
-					}
-					sf := env.files[i]
-					if sf.is_declaration_file {
-						continue
-					}
-					for imp_node in sf.imports {
-						mod_spec := if sf.kind(imp_node) == .string_literal {
-							sf.tree.literal_text(imp_node)
-						} else {
-							ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
-							if ms != mem.nil_node_id { sf.tree.literal_text(ms) } else { '' }
+				if !isnil(env.resolved_import_pairs) && env.resolved_import_pairs_len > 0 {
+					mut min_hfid := u32(0xffffffff)
+					mut max_hfid := u32(0)
+					for i in active_indices {
+						if is_heavy[i] {
+							fid := u32(env.files[i].file_id)
+							if fid < min_hfid {
+								min_hfid = fid
+							}
+							if fid > max_hfid {
+								max_hfid = fid
+							}
 						}
-						if mod_spec == '' {
+					}
+					span := u64(max_hfid) - u64(min_hfid) + 1
+					use_bits := min_hfid <= max_hfid && span <= u64(n) * 4 + 1024
+					mut hbits := if use_bits {
+						[]u64{len: int((span + 63) >> 6)}
+					} else {
+						[]u64{}
+					}
+					if use_bits {
+						for i in active_indices {
+							if is_heavy[i] {
+								off := u32(env.files[i].file_id) - min_hfid
+								hbits[off >> 6] |= u64(1) << (off & 63)
+							}
+						}
+					}
+					mut marked_one_hop := []bool{len: n}
+					pairs := env.resolved_import_pairs
+					plen := env.resolved_import_pairs_len
+					for pi in 0 .. plen {
+						pair := unsafe { pairs[pi] }
+						dst := u32(pair.dst)
+						if use_bits {
+							if dst < min_hfid || dst > max_hfid {
+								continue
+							}
+							off := dst - min_hfid
+							if (hbits[off >> 6] & (u64(1) << (off & 63))) == 0 {
+								continue
+							}
+						} else {
+							t_idx := env.file_index(pair.dst)
+							if t_idx < 0 || !is_heavy[t_idx] {
+								continue
+							}
+						}
+						from_fid := mem.FileId(u32(pair.key >> 32))
+						f_idx := env.file_index(from_fid)
+						if f_idx >= 0 && !skipped[f_idx] && !is_heavy[f_idx]
+							&& !marked_one_hop[f_idx]
+							&& !env.files[f_idx].is_declaration_file {
+							marked_one_hop[f_idx] = true
+							one_hop << f_idx
+						}
+					}
+					unsafe {
+						hbits.free()
+						marked_one_hop.free()
+					}
+				} else {
+					for i in active_indices {
+						if is_heavy[i] {
 							continue
 						}
-						target_fid := env.resolve_import_node(sf.file_id, imp_node, mod_spec)
-						t_idx := env.file_index(target_fid)
-						if t_idx >= 0 && t_idx != i && is_heavy[t_idx] {
-							one_hop << i
-							break
+						sf := env.files[i]
+						if sf.is_declaration_file {
+							continue
+						}
+						for imp_node in sf.imports {
+							mut target_fid := env.resolved_import_nodes.get_or_default((u64(sf.file_id) << 32) | u64(imp_node),
+								mem.nil_file_id)
+							if target_fid == mem.nil_file_id && !sf.tree_freed
+								&& !isnil(sf.tree.pool.words.data) {
+								if sf.kind(imp_node) != .string_literal {
+									ms := sf.tree.get_node_field_row(imp_node, &ast.slot_module_specifier)
+									if ms != mem.nil_node_id {
+										target_fid = env.resolved_import_nodes.get_or_default((u64(sf.file_id) << 32) | u64(ms),
+											mem.nil_file_id)
+									}
+								} else {
+									par := sf.tree.parent(imp_node)
+									if par != mem.nil_node_id {
+										target_fid = env.resolved_import_nodes.get_or_default((u64(sf.file_id) << 32) | u64(par),
+											mem.nil_file_id)
+									}
+								}
+							}
+							if target_fid == mem.nil_file_id {
+								continue
+							}
+							t_idx := env.file_index(target_fid)
+							if t_idx >= 0 && t_idx != i && is_heavy[t_idx] {
+								one_hop << i
+								break
+							}
 						}
 					}
 				}
